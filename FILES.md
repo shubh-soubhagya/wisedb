@@ -7,10 +7,16 @@ Nayi file add karo to yahan bhi ek line jod dena.
 
 ```
 wisedb/
+├── .gitattributes
 ├── .gitignore
+├── .github/
+│   └── workflows/
+│       └── ci.yml
 ├── Cargo.toml
 ├── Cargo.lock
 ├── FILES.md
+├── rust-toolchain.toml
+├── rustfmt.toml
 ├── docs/
 │   ├── README.md
 │   ├── WiseDB_1_Month_Build_Plan.pdf
@@ -23,16 +29,25 @@ wisedb/
         ├── Cargo.toml
         └── src/
             ├── lib.rs
-            └── memtable.rs
+            ├── error.rs
+            ├── batch.rs
+            ├── engine.rs
+            ├── memtable.rs
+            ├── wal.rs
+            └── db.rs
 ```
 
 ## Root level
 
 | File | Kaam | Kyun hai |
 |---|---|---|
-| [.gitignore](.gitignore) | Git ko batati hai ki kin files ko track nahi karna. Abhi sirf `/target` hai. | `target/` mein build ke compiled artifacts hote hain. Ye bahut bade hote hain aur har machine par dobara ban jaate hain, isliye repo mein nahi jaane chahiye. |
-| [Cargo.toml](Cargo.toml) | **Workspace ka root manifest.** Batata hai ki kaun se crates is workspace ka hissa hain (`members`), aur sabke liye common `version`, `edition`, `license`. | Ek workspace mein kai crates (storage, WAL, query, ...) ek saath build/test hote hain, aur ek hi `Cargo.lock` aur `target/` share karte hain. Common settings ek jagah rakhne se baar-baar copy nahi karni padti. |
-| [Cargo.lock](Cargo.lock) | Cargo khud banata hai. Isme har dependency ka **exact** version aur checksum likha hota hai. | Isse har machine par (aur CI mein) bilkul wahi versions install hote hain, to "mere yahan chal raha hai" wali dikkat nahi aati. Hand se edit mat karo. WiseDB ek binary/server banega, isliye ise commit karna recommended hai. |
+| [.gitignore](.gitignore) | Git ko batati hai ki kin files ko track nahi karna: `/target`, `/data/`, `*.log`, `.vscode/`, `.idea/`. | `target/` bahut bada build output hai. `/data/` aur `*.log` (jisme `wal.log` bhi aata hai) runtime ka data hai, code nahi. Editor folders personal hote hain. |
+| [.gitattributes](.gitattributes) | `* text=auto eol=lf` aur `*.pdf binary`. | Windows (CRLF) aur Linux (LF) par line endings ek jaise rahein, warna `cargo fmt --check` CI par fail ho sakta hai. PDF ko text samajh kar badla na jaaye. |
+| [.github/workflows/ci.yml](.github/workflows/ci.yml) | GitHub Actions: Windows aur Ubuntu par `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test`. | Har push par automatic check, aur dono OS par, kyunki file-handling ke bugs aksar ek hi OS par dikhte hain. |
+| [Cargo.toml](Cargo.toml) | **Workspace ka root manifest.** `members = ["crates/*"]`, common `version`/`edition`/`license`, aur `[workspace.dependencies]` (saare dependency versions ek jagah). | Ek workspace mein kai crates ek saath build/test hote hain. Versions ek jagah rehne se do crates alag version nahi kheench sakte. |
+| [Cargo.lock](Cargo.lock) | Cargo khud banata hai. Har dependency ka **exact** version aur checksum. | Har machine aur CI par bilkul wahi versions. Hand se edit mat karo. WiseDB ek server banega, isliye commit karna recommended hai. |
+| [rust-toolchain.toml](rust-toolchain.toml) | `stable` toolchain, saath mein `rustfmt` aur `clippy`. | Jo bhi repo kholta hai, rustup usi toolchain aur components ko laga deta hai. |
+| [rustfmt.toml](rustfmt.toml) | `edition = "2021"`. | `rustfmt` ko batata hai ki kis edition ke hisaab se format kare. |
 | [FILES.md](FILES.md) | Ye file. Repo ka naksha. | Naye contributor (ya kuch din baad khud aap) ko jaldi samajh aaye ki kya kahan hai. |
 
 ## docs/
@@ -42,14 +57,17 @@ Docs intent ke hisaab se folders mein baante gaye hain. Index: [docs/README.md](
 | File | Kaam | Kyun hai |
 |---|---|---|
 | [docs/README.md](docs/README.md) | Docs ka index: "mujhe ye chahiye to kahan dekhun". | Sab docs ka ek entry point. |
-| [docs/WiseDB_1_Month_Build_Plan.pdf](docs/WiseDB_1_Month_Build_Plan.pdf) | 1 mahine ka build plan: din-ba-din kya banana hai (Day 1 workspace, Day 2 MemTable, Day 3 WAL, ...). | Roadmap ek jagah rahe, taaki pata rahe ki aaj ka kaam bade plan mein kahan fit hota hai. |
-| [docs/setup/01-windows-rust-environment.md](docs/setup/01-windows-rust-environment.md) | Windows par rustup, MSVC Build Tools, clippy, rustfmt, rust-analyzer ka step-wise setup. | Naye machine par wahi environment dobara bana sako, aur jo dikkatein aayi unse bach sako. |
-| [docs/setup/02-cargo-workspace.md](docs/setup/02-cargo-workspace.md) | Cargo workspace aur pehla crate kaise bana. | Workspace ki structure ke peeche ki wajah samajhne ke liye. |
+| [docs/WiseDB_1_Month_Build_Plan.pdf](docs/WiseDB_1_Month_Build_Plan.pdf) | 1 mahine ka build plan: din-ba-din kya banana hai. | Roadmap ek jagah rahe, taaki pata rahe ki aaj ka kaam bade plan mein kahan fit hota hai. |
+| [docs/setup/01-windows-rust-environment.md](docs/setup/01-windows-rust-environment.md) | Windows par rustup, MSVC Build Tools, clippy, rustfmt, rust-analyzer ka step-wise setup. | Naye machine par wahi environment dobara bana sako. |
+| [docs/setup/02-cargo-workspace.md](docs/setup/02-cargo-workspace.md) | Cargo workspace aur pehla crate kaise bana. | Workspace ke structure ke peeche ki wajah samajhne ke liye. |
 | [docs/concepts/skiplist-and-tombstone.md](docs/concepts/skiplist-and-tombstone.md) | Skiplist, MemTable, tombstone ki simple vyakhya. | Design ke "kyun" ko yaad rakhne ke liye. |
 | [docs/concepts/atomics-and-ordering.md](docs/concepts/atomics-and-ordering.md) | Interior mutability, `AtomicUsize`, `Ordering::Relaxed`. | Concurrency ke concepts Rust seekhte waqt aksar uljhate hain. |
 | [docs/concepts/bytes-and-lifetimes.md](docs/concepts/bytes-and-lifetimes.md) | `Bytes` ka cheap clone, `impl Iterator + 'a`, `RangeBounds` ki gotcha. | Lifetimes aur iterators ka asli udaharan. |
-| [docs/daily-log/day-02-memtable.md](docs/daily-log/day-02-memtable.md) | Day 2 ka kaam: steps, tests, error aur fix, Day 3 ke liye notes. | Roz ka record, taaki kal kaam wahin se shuru ho. |
+| [docs/concepts/wal-and-fsync.md](docs/concepts/wal-and-fsync.md) | WAL, `flush` vs `sync_all`, `SyncMode`, crc32, torn write, batch atomicity, Mutex vs lock-free. | Durability ke concepts ek jagah, simple bhasha mein. |
+| [docs/daily-log/day-02-memtable.md](docs/daily-log/day-02-memtable.md) | Day 2 ka kaam: steps, tests, error aur fix. | Roz ka record, taaki kal kaam wahin se shuru ho. |
+| [docs/daily-log/day-03-wal.md](docs/daily-log/day-03-wal.md) | Day 3 ka kaam: Day 1 ke chhoote hue kaam, WAL, tests, Day 4 ke notes. | Roz ka record. |
 | [docs/decisions/0001-crate-name-wisedb-storage.md](docs/decisions/0001-crate-name-wisedb-storage.md) | Crate rename ka faisla aur wajah. | Faisle ke peeche ka context kho na jaaye. |
+| [docs/decisions/0002-wal-design-choices.md](docs/decisions/0002-wal-design-choices.md) | WAL ke design faisle: torn tukda kaatna, har append par flush, lock ka daayra, seemayein. | Jo cheezein code se nahi dikhtin (kyun aisa, aur kya nahi hota) unka record. |
 
 ## crates/
 
@@ -59,12 +77,18 @@ Docs intent ke hisaab se folders mein baante gaye hain. Index: [docs/README.md](
 
 | File | Kaam | Kyun hai |
 |---|---|---|
-| [crates/wisedb-storage/Cargo.toml](crates/wisedb-storage/Cargo.toml) | Is crate ka manifest: naam (`wisedb-storage`), aur dependencies. Version/edition/license root se aate hain (`.workspace = true`). | Cargo ko batata hai ki crate kya hai aur kya chahiye: `bytes` (cheap-clone byte buffer), `crossbeam-skiplist` (lock-free sorted map), aur sirf tests ke liye `proptest` (random-input testing). |
-| [crates/wisedb-storage/src/lib.rs](crates/wisedb-storage/src/lib.rs) | Crate ka entry point. `mod memtable;` se module jodta hai aur `pub use` se `MemTable` aur `Entry` bahar ke code ko deta hai. | Rust mein `lib.rs` hi library ka root hota hai. Yahan se tay hota hai ki bahar se kya dikhega (public API) aur kya andar chhupa rahega. |
-| [crates/wisedb-storage/src/memtable.rs](crates/wisedb-storage/src/memtable.rs) | In-memory sorted table (LSM tree ka pehla hissa). `Entry` enum (`Put` / `Delete` tombstone) aur `MemTable` (put, delete, get, range, approx_size, is_empty, len), saath mein unke tests. | Naye writes pehle RAM mein jaate hain kyunki wo tez hai. Jab `approx_size` ek limit paar kare, tab ise disk par SSTable ke roop mein flush kiya jaayega (Day 4). |
+| [Cargo.toml](crates/wisedb-storage/Cargo.toml) | Crate ka manifest. Dependencies `.workspace = true` se root se aati hain: `bytes`, `crc32fast`, `crossbeam-skiplist`, `thiserror`; sirf tests ke liye `proptest`, `tempfile`. | Cargo ko batata hai ki crate ko kya chahiye. Versions root mein tay hain. |
+| [src/lib.rs](crates/wisedb-storage/src/lib.rs) | Crate ka entry point. Modules jodta hai aur public API `pub use` se deta hai. | Yahan se tay hota hai ki bahar se kya dikhega aur kya andar chhupa rahega. |
+| [src/error.rs](crates/wisedb-storage/src/error.rs) | `StorageError { Io, Corruption }` aur `Result<T>`. | Poora crate ek hi error type use kare, to `?` se errors aasani se aage jaate hain. |
+| [src/batch.rs](crates/wisedb-storage/src/batch.rs) | `BatchOp` aur `WriteBatch`: kai operations ki ordered list. | Kai writes ko ek unit ki tarah likhne ke liye (WAL mein ek record, atomic). |
+| [src/engine.rs](crates/wisedb-storage/src/engine.rs) | `Engine` trait (put, get, delete, scan, write_batch) aur `Key`/`Value` types. | Upar ki layers ek hi interface se baat karein, andar kaun sa engine hai ye unhe na pata ho. |
+| [src/memtable.rs](crates/wisedb-storage/src/memtable.rs) | In-memory sorted table (`SkipMap`): `Entry` (`Put`/`Delete` tombstone) aur `MemTable` (put, delete, get, range, iter, approx_size, is_empty, len), tests samet. | Naye writes pehle RAM mein jaate hain kyunki wo tez hai. Day 4 mein ise disk par SSTable ke roop mein flush kiya jaayega. |
+| [src/wal.rs](crates/wisedb-storage/src/wal.rs) | Write-Ahead Log: record format (crc32 + len + type + payload), `encode_record`/`decode_record`, `SyncMode`, `Wal` (append/sync), `replay`. | Crash par RAM ka data ud jaata hai. Har write pehle disk par log hoti hai, replay se MemTable wapas banta hai. |
+| [src/db.rs](crates/wisedb-storage/src/db.rs) | `Db` = `Mutex<Wal>` + `MemTable`, `Engine` implement karta hai. `open` par WAL replay karta hai. | WAL aur MemTable ko jodkar pehla crash-safe engine. SSTable Day 4 mein judegi. |
 
 ## Jo repo mein nahi hai (par folder mein ban jaata hai)
 
 | Path | Kya hai | Kyun commit nahi hota |
 |---|---|---|
 | `target/` | `cargo build` / `cargo test` ka output (compiled code). | `.gitignore` mein hai: bahut bada aur har machine par regenerate ho jaata hai. |
+| `wal.log` (kisi data directory ke andar) | Runtime ka WAL. | `*.log` ignore hai: ye data hai, code nahi. |

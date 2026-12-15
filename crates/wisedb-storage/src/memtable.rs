@@ -117,6 +117,18 @@ impl MemTable {
             .map(|e| (e.key().clone(), e.value().clone()))
     }
 
+    /// Poori MemTable sorted order mein deta hai (`range` ki tarah, par bina bounds ke).
+    ///
+    /// Tombstones (`Entry::Delete`) bhi aate hain. Day 4 mein flush isi se
+    /// MemTable ko SSTable file mein likhega.
+    pub fn iter(&self) -> impl Iterator<Item = (Bytes, Entry)> + '_ {
+        // `SkipMap::iter` pehli key se aakhri tak chalta hai, aur skiplist sorted hai.
+        // Owned (key, entry) bahar dete hain; Bytes clone sasta hai (sirf refcount).
+        self.map
+            .iter()
+            .map(|e| (e.key().clone(), e.value().clone()))
+    }
+
     /// Ab tak likhe gaye key+value bytes ka andaaza.
     ///
     /// Overwrite ya delete par purani entry ke bytes ghataye nahi jaate, isliye
@@ -131,7 +143,11 @@ impl MemTable {
         self.map.is_empty()
     }
 
-    /// Entries ki ginti (tombstones milakar). Ye O(n) hai, isliye hot path mein mat bulao.
+    /// Entries ki ginti (tombstones milakar).
+    ///
+    /// Ye O(1) hai: `SkipMap` andar ek atomic counter rakhta hai, ginne ke liye
+    /// list par chalna nahi padta. Dhyan: jab doosre threads ek saath likh rahe hon
+    /// tab ye sirf andaaza hai (counter `Relaxed` hai); likhna rukne par exact hota hai.
     pub fn len(&self) -> usize {
         self.map.len()
     }
@@ -198,6 +214,27 @@ mod tests {
         assert_eq!(keys, vec![b("b"), b("c")]);
         // start >= end par khaali iterator aur koi panic nahi.
         assert_eq!(mt.range(b"d", b"b").count(), 0);
+    }
+
+    // Test 5b: iter() poori table sorted order mein de, tombstone samet.
+    #[test]
+    fn iter_returns_everything_sorted() {
+        let mt = MemTable::new();
+        // Ulte order mein daalo; sorting MemTable ko karni hai.
+        mt.put(b("c"), b("3"));
+        mt.put(b("a"), b("1"));
+        mt.delete(b("b"));
+        let all: Vec<(Bytes, Entry)> = mt.iter().collect();
+        assert_eq!(
+            all,
+            vec![
+                (b("a"), Entry::Put(b("1"))),
+                (b("b"), Entry::Delete),
+                (b("c"), Entry::Put(b("3"))),
+            ]
+        );
+        // Khaali table par iter() bhi khaali.
+        assert_eq!(MemTable::new().iter().count(), 0);
     }
 
     // Test 6: size put ke baad badhe; naya MemTable khaali ho.
