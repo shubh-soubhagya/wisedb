@@ -1,0 +1,300 @@
+//! WiseDB MemTable: LSM tree ka pehla hissa, ek in-memory sorted map.
+//!
+//! Naye writes pehle yahan aate hain (RAM mein, fast). Jab ye bhar jaata hai
+//! tab isse disk par SSTable bana kar flush kiya jaayega (wo Day 4 ka kaam hai).
+
+// Bound: range ka ek kinara inclusive hai ya exclusive, ye batane ke liye.
+use std::ops::Bound;
+// AtomicUsize: lock ke bina thread-safe counter; Ordering: batata hai memory ordering kitni strict ho.
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+// Bytes: cheap-clone wala byte buffer (clone par sirf refcount badhta hai, copy nahi hoti).
+use bytes::Bytes;
+// SkipMap: lock-free concurrent sorted map.
+use crossbeam_skiplist::SkipMap;
+
+/// MemTable ke andar ek key ki value ka roop: ya to asli value, ya delete ka nishaan.
+///
+/// `Delete` ek *tombstone* hai. Hum delete par key ko map se hatate nahi, balki
+/// ye marker likhte hain.
+///
+/// KYON key hata dena galat hoga: maan lo key `"a"` purani SSTable (disk) mein
+/// pehle se maujood hai. Agar hum MemTable se `"a"` bas hata dein, to read par
+/// MemTable mein `"a"` milega hi nahi, aur read neeche SSTable tak chali jaayegi
+/// jahan purani value mil jaayegi. Yaani deleted key wapas zinda dikhne lagegi.
+/// Tombstone ka matlab hai "yahin ruko, ye key delete ho chuki hai".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Entry {
+    /// Key ki asli value.
+    Put(Bytes),
+    /// Tombstone: key delete ho chuki hai.
+    Delete,
+}
+
+/// In-memory sorted key-value table (LSM tree ki MemTable).
+///
+/// Saare methods `&self` lete hain, isliye `Arc<MemTable>` ko kai threads
+/// ke beech bina `Mutex` ke share kiya ja sakta hai.
+///
+/// KYON `SkipMap` aur `BTreeMap + RwLock` nahi:
+/// - `BTreeMap` thread-safe nahi hai, to use `RwLock` mein lapetna padta.
+/// - `RwLock` mein har write poora map lock karta hai, to writers ek doosre
+///   ko rokte hain aur readers bhi writer ke saath ruk jaate hain.
+/// - `SkipMap` lock-free hai: kai threads ek saath insert/read kar sakte hain
+///   bina ek doosre ka intezaar kiye, aur data phir bhi sorted rehta hai
+///   (range scan ke liye zaroori).
+#[derive(Debug, Default)]
+pub struct MemTable {
+    // Sorted map: key (bytes) -> Entry. Key ordering bytes ke lexicographic order se hoti hai.
+    map: SkipMap<Bytes, Entry>,
+    // Ab tak likhe gaye key+value bytes ka andaaza; flush kab karna hai ye isse decide hoga.
+    approx_size: AtomicUsize,
+}
+
+impl MemTable {
+    /// Ek naya khaali MemTable banata hai.
+    pub fn new() -> Self {
+        // Default mein map khaali aur size 0 hota hai, to alag se likhne ki zaroorat nahi.
+        Self::default()
+    }
+
+    /// `key` ke liye `value` likhta hai. Key pehle se ho to value overwrite ho jaati hai.
+    pub fn put(&self, key: Bytes, value: Bytes) {
+        // Size pehle hi nikaal lete hain kyunki neeche key/value move ho jaayenge.
+        let added = key.len() + value.len();
+        // `insert` &self par chalta hai (interior mutability), purani value replace kar deta hai.
+        self.map.insert(key, Entry::Put(value));
+        // Counter badhao. Relaxed kaafi hai: ye sirf ek andaaza hai, kisi doosre data ko
+        // is counter ke saath order mein dikhana zaroori nahi.
+        self.approx_size.fetch_add(added, Ordering::Relaxed);
+    }
+
+    /// `key` ko delete karta hai, tombstone likh kar (key map se hatayi nahi jaati).
+    pub fn delete(&self, key: Bytes) {
+        // Tombstone mein value nahi hoti, isliye sirf key ki length judti hai.
+        let added = key.len();
+        // Key ke saamne `Delete` marker rakh do, purani entry overwrite ho jaayegi.
+        self.map.insert(key, Entry::Delete);
+        // Same Relaxed logic jo `put` mein samjhaya.
+        self.approx_size.fetch_add(added, Ordering::Relaxed);
+    }
+
+    /// `key` ki current entry lautata hai: `Some(Put)`, `Some(Delete)` (tombstone), ya `None`.
+    ///
+    /// `None` ka matlab hai MemTable ko is key ke baare mein kuch nahi pata, isliye
+    /// caller ko neeche SSTables mein dhoondhna chahiye. `Some(Delete)` ka matlab
+    /// hai key pakka delete hai, aage dhoondhne ki zaroorat nahi.
+    pub fn get(&self, key: &[u8]) -> Option<Entry> {
+        // `Bytes: Borrow<[u8]>` hai, isliye &[u8] se seedha lookup ho jaata hai (alloc nahi).
+        // `.value().clone()` isliye ki skiplist ke andar ki value ka reference bahar nahi de sakte.
+        self.map.get(key).map(|e| e.value().clone())
+    }
+
+    /// `start` (inclusive) se `end` (exclusive) tak ki entries sorted order mein deta hai.
+    ///
+    /// Tombstones bhi yahan dikhte hain (`Entry::Delete`), kyunki merge karte waqt
+    /// upar wale layers ko neeche ki purani values dabani hoti hain.
+    /// Agar `start >= end` ho to khaali iterator milta hai.
+    ///
+    /// Lifetime `'a` isliye explicit hai ki iterator `self` ke saath-saath `start`
+    /// aur `end` slices ko bhi borrow karta hai; teeno itne der tak zinda rehne chahiye.
+    pub fn range<'a>(
+        &'a self,
+        start: &'a [u8],
+        end: &'a [u8],
+    ) -> impl Iterator<Item = (Bytes, Entry)> + 'a {
+        // `start > end` par skiplist range panic kar sakti hai, isliye khaali range yahin rok do.
+        // `start..end` yahan nahi chalta: Range<&T> ka RangeBounds impl sirf Sized T ke liye hai
+        // aur [u8] unsized hai. Isliye Bound ka tuple use karte hain (start inclusive, end exclusive).
+        let bounds = (Bound::Included(start), Bound::Excluded(end));
+        let inner = (start < end).then(|| self.map.range::<[u8], _>(bounds));
+        // Option -> iterator (0 ya 1 item), phir flatten se andar ka range iterator mil jaata hai.
+        // Is tarah dono raaste (khaali / non-khaali) ek hi type ke hote hain.
+        inner
+            .into_iter()
+            .flatten()
+            // Owned (key, entry) bahar dete hain; Bytes clone sasta hai (sirf refcount).
+            .map(|e| (e.key().clone(), e.value().clone()))
+    }
+
+    /// Ab tak likhe gaye key+value bytes ka andaaza.
+    ///
+    /// Overwrite ya delete par purani entry ke bytes ghataye nahi jaate, isliye
+    /// ye asli memory se zyada ho sakta hai. Flush ka faisla lene ke liye ye theek hai.
+    pub fn approx_size(&self) -> usize {
+        // Relaxed load: ek thoda purana andaaza bhi chalega.
+        self.approx_size.load(Ordering::Relaxed)
+    }
+
+    /// `true` agar MemTable mein koi entry (tombstone bhi) nahi hai.
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    /// Entries ki ginti (tombstones milakar). Ye O(n) hai, isliye hot path mein mat bulao.
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+    use std::collections::BTreeMap;
+
+    // Test mein baar-baar &str se Bytes banane ka chhota helper.
+    fn b(s: &str) -> Bytes {
+        // copy_from_slice: str ke bytes ki apni copy banata hai.
+        Bytes::copy_from_slice(s.as_bytes())
+    }
+
+    // Test 1: put karo, phir wahi value wapas milni chahiye.
+    #[test]
+    fn put_then_get() {
+        let mt = MemTable::new();
+        mt.put(b("k"), b("v"));
+        assert_eq!(mt.get(b"k"), Some(Entry::Put(b("v"))));
+    }
+
+    // Test 2: same key do baar likho, aakhri value jeetni chahiye.
+    #[test]
+    fn overwrite_returns_last_value() {
+        let mt = MemTable::new();
+        mt.put(b("k"), b("pehli"));
+        mt.put(b("k"), b("doosri"));
+        assert_eq!(mt.get(b"k"), Some(Entry::Put(b("doosri"))));
+        // Ek hi key hai, isliye len 1 hi rehni chahiye.
+        assert_eq!(mt.len(), 1);
+    }
+
+    // Test 3: delete ke baad get ko tombstone milna chahiye, None nahi.
+    #[test]
+    fn delete_leaves_tombstone() {
+        let mt = MemTable::new();
+        mt.put(b("k"), b("v"));
+        mt.delete(b("k"));
+        assert_eq!(mt.get(b"k"), Some(Entry::Delete));
+    }
+
+    // Test 4: jo key kabhi likhi hi nahi, uspar None.
+    #[test]
+    fn missing_key_is_none() {
+        let mt = MemTable::new();
+        mt.put(b("a"), b("1"));
+        assert_eq!(mt.get(b"zzz"), None);
+    }
+
+    // Test 5: range scan sorted order mein ho aur end exclusive ho.
+    #[test]
+    fn range_is_sorted_and_end_exclusive() {
+        let mt = MemTable::new();
+        // Jaan-boojh kar ulte/ahe-chhote order mein daal rahe hain, sorting MemTable ko karni hai.
+        for k in ["d", "a", "c", "b", "e"] {
+            mt.put(b(k), b(k));
+        }
+        // "b" se "d" tak: "b" aur "c" aane chahiye, "d" nahi (end exclusive).
+        let keys: Vec<Bytes> = mt.range(b"b", b"d").map(|(k, _)| k).collect();
+        assert_eq!(keys, vec![b("b"), b("c")]);
+        // start >= end par khaali iterator aur koi panic nahi.
+        assert_eq!(mt.range(b"d", b"b").count(), 0);
+    }
+
+    // Test 6: size put ke baad badhe; naya MemTable khaali ho.
+    #[test]
+    fn approx_size_grows_and_new_is_empty() {
+        let mt = MemTable::new();
+        assert!(mt.is_empty());
+        assert_eq!(mt.approx_size(), 0);
+        mt.put(b("key"), b("value"));
+        assert!(!mt.is_empty());
+        // 3 (key) + 5 (value) = 8 bytes.
+        assert_eq!(mt.approx_size(), 8);
+        // Delete par sirf key ke 3 bytes aur judte hain.
+        mt.delete(b("key"));
+        assert_eq!(mt.approx_size(), 11);
+    }
+
+    // Test 7: 8 threads, har ek 1000 unique keys; baad mein saari 8000 milni chahiye.
+    #[test]
+    fn concurrent_puts_from_many_threads() {
+        const THREADS: usize = 8;
+        const PER_THREAD: usize = 1000;
+        let mt = MemTable::new();
+        // scope: threads scope ke andar hi join ho jaate hain, isliye &mt seedha borrow ho sakta hai.
+        std::thread::scope(|s| {
+            for t in 0..THREADS {
+                // Reference alag variable mein, taaki `move` closure sirf reference le jaaye.
+                let mt = &mt;
+                s.spawn(move || {
+                    for i in 0..PER_THREAD {
+                        // Thread id key mein hai, isliye kisi do threads ki key takrati nahi.
+                        mt.put(b(&format!("t{t}-k{i}")), b("v"));
+                    }
+                });
+            }
+        });
+        // Koi write kho nahi gaya: total ginti poori.
+        assert_eq!(mt.len(), THREADS * PER_THREAD);
+        // Aur har ek key sach mein padhi ja sakti hai.
+        for t in 0..THREADS {
+            for i in 0..PER_THREAD {
+                assert_eq!(
+                    mt.get(format!("t{t}-k{i}").as_bytes()),
+                    Some(Entry::Put(b("v")))
+                );
+            }
+        }
+    }
+
+    // Test 8 (bonus): random operations ke baad MemTable ka output BTreeMap model se match kare.
+    // Ek simple operation: key ke saath put (value ke saath) ya delete.
+    #[derive(Clone, Debug)]
+    enum Op {
+        Put(Vec<u8>, Vec<u8>),
+        Delete(Vec<u8>),
+    }
+
+    // Operations banane ki strategy.
+    fn op_strategy() -> impl Strategy<Value = Op> {
+        // Key ke bytes 0..8 aur length 0..4: chhota space, taaki keys bar-bar takrayein
+        // (overwrite aur delete-after-put jaise interesting cases milein).
+        let key = proptest::collection::vec(0u8..8, 0..4);
+        let val = proptest::collection::vec(any::<u8>(), 0..8);
+        prop_oneof![
+            (key.clone(), val).prop_map(|(k, v)| Op::Put(k, v)),
+            key.prop_map(Op::Delete),
+        ]
+    }
+
+    proptest! {
+        #[test]
+        fn matches_btreemap_model(ops in proptest::collection::vec(op_strategy(), 0..100)) {
+            let mt = MemTable::new();
+            // Model: seedha-saadha BTreeMap, jo sahi jawab ka reference hai.
+            let mut model: BTreeMap<Vec<u8>, Entry> = BTreeMap::new();
+            for op in ops {
+                match op {
+                    Op::Put(k, v) => {
+                        model.insert(k.clone(), Entry::Put(Bytes::from(v.clone())));
+                        mt.put(Bytes::from(k), Bytes::from(v));
+                    }
+                    Op::Delete(k) => {
+                        model.insert(k.clone(), Entry::Delete);
+                        mt.delete(Bytes::from(k));
+                    }
+                }
+            }
+            // Saari keys ke bytes < 8 hain, isliye [0xFF] har key se bada hai: ye poori range cover karta hai.
+            let actual: Vec<(Vec<u8>, Entry)> =
+                mt.range(&[], &[0xFF]).map(|(k, e)| (k.to_vec(), e)).collect();
+            let expected: Vec<(Vec<u8>, Entry)> =
+                model.iter().map(|(k, e)| (k.clone(), e.clone())).collect();
+            prop_assert_eq!(actual, expected);
+            // Point lookups bhi model se match karein.
+            for (k, e) in &model {
+                prop_assert_eq!(mt.get(k), Some(e.clone()));
+            }
+        }
+    }
+}

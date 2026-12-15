@@ -1,0 +1,35 @@
+# WiseDB docs
+
+Docs intent ke hisaab se alag folders mein hain. Kuch dhoondhna ho to pehle apna sawaal dekho:
+
+| Sawaal | Folder | Kya milega |
+|---|---|---|
+| "Machine par Rust kaise set up karun?" | [setup/](setup/) | Step-wise guide: kya install kiya, kaun si command, kyun. |
+| "Ye concept kya hota hai?" | [concepts/](concepts/) | Simple Hinglish mein: skiplist, tombstone, atomics, lifetimes. |
+| "Aaj kya banaya, kaise verify kiya?" | [daily-log/](daily-log/) | Roz ka kaam: goal, steps, commands, results, agle din ke liye notes. |
+| "Ye faisla kyun liya?" | [decisions/](decisions/) | Chhote decision records: kya chuna, kya chhoda, kyun. |
+| "Poora plan kya hai?" | [WiseDB_1_Month_Build_Plan.pdf](WiseDB_1_Month_Build_Plan.pdf) | 1 mahine ka roadmap. |
+
+Repo ki har file ka kaam [../FILES.md](../FILES.md) mein hai.
+
+## Index
+
+### setup/
+1. [01-windows-rust-environment.md](setup/01-windows-rust-environment.md): rustup, MSVC Build Tools, clippy, rustfmt, rust-analyzer.
+2. [02-cargo-workspace.md](setup/02-cargo-workspace.md): workspace aur pehla crate.
+
+### concepts/
+- [skiplist-and-tombstone.md](concepts/skiplist-and-tombstone.md)
+- [atomics-and-ordering.md](concepts/atomics-and-ordering.md)
+- [bytes-and-lifetimes.md](concepts/bytes-and-lifetimes.md)
+
+### daily-log/
+- [day-02-memtable.md](daily-log/day-02-memtable.md)
+
+### decisions/
+- [0001-crate-name-wisedb-storage.md](decisions/0001-crate-name-wisedb-storage.md)
+
+## Likhne ke niyam
+- Har naye kaam ke saath uska doc update karo (setup, daily-log, ya decision).
+- Commands **PowerShell-friendly** likho.
+- Concept doc mein "kya" ke saath "kyun" zaroor ho.
