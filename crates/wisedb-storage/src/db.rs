@@ -426,23 +426,29 @@ impl Inner {
                 if self.shutdown.load(Ordering::SeqCst) {
                     return;
                 }
-                match self.flush_oldest() {
-                    Ok(true) => {}
-                    // Flush ka kaam nahi: L0 zyada bhar gaya ho to compaction.
-                    Ok(false) => match self.compact(false) {
-                        Ok(true) => {}
-                        Ok(false) => break,
-                        Err(e) => {
-                            self.set_error(&e);
-                            return;
-                        }
-                    },
+                // Pehle ek flush.
+                let flushed = match self.flush_oldest() {
+                    Ok(flushed) => flushed,
                     Err(e) => {
                         // Fail-stop: error yaad rakho (writes ab Err denge) aur thread ruk jaaye.
                         // Data surakshit hai: WAL abhi bhi maujood hai.
                         self.set_error(&e);
                         return;
                     }
+                };
+                // Har flush ke turant baad compaction check: lagataar writes mein naya immutable hamesha
+                // ready rehta hai, to "flush ka kaam khatam hone par" check karne se compaction starve ho jaati.
+                // Isse L0 kabhi trigger + 1 se upar nahi jaata.
+                let compacted = match self.compact(false) {
+                    Ok(compacted) => compacted,
+                    Err(e) => {
+                        self.set_error(&e);
+                        return;
+                    }
+                };
+                // Na flush hua na compaction: kaam khatam.
+                if !flushed && !compacted {
+                    break;
                 }
             }
             // Kaam khatam: signal ka intezaar. Check lock ke andar hota hai, isliye signal chhootta nahi.

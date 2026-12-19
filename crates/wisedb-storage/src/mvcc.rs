@@ -1,0 +1,587 @@
+//! MVCC: har key ke kai versions (timestamp ke saath), aur "ts par kya dikhta tha" padhna.
+//!
+//! `MvccDb` ek patla wrapper hai jo [`Db`] ke upar chalta hai. `Db` aur uska disk format bilkul nahi badla:
+//! har version ek alag normal key-value hai, jiski key mein timestamp juda hai.
+//!
+//! # Internal key
+//! `escape(user_key) ++ 0x00 0x00 ++ (u64::MAX - ts).to_be_bytes()`
+//!
+//! - **`u64::MAX - ts`**: bade `ts` ka matlab chhota number, to same key ke **naye versions pehle** sort hote hain.
+//!   Isliye "ts par sabse nayi value" = seek karke pehla item.
+//! - **escape**: user key ke har `0x00` byte ko `0x00 0xFF` likhte hain, aur end `0x00 0x00` se. Plan mein
+//!   "length-prefix" ka sujhav tha, par length pehle rakhne se keys ka sorted order tut jaata hai (chhoti keys pehle,
+//!   chahe bytes kuch bhi hon) aur `scan` range kaam nahi karti. Ye escaping order **bachaati** hai:
+//!   `"a" < "a\0" < "ab"` internal keys mein bhi waisa hi rehta hai.
+//!
+//! # Value
+//! Pehla byte tag: `1` = Put (baaki bytes value), `0` = Delete (MVCC tombstone, ye ek asli version hai
+//! jo purane versions ko us ts ke baad chhupata hai).
+//!
+//! # Seemayein
+//! Purane versions abhi kabhi nahi hatte (compaction version-unaware hai). Garbage collection Day 11 mein, watermark ke saath.
+
+use bytes::Bytes;
+
+use crate::batch::{BatchOp, WriteBatch};
+use crate::db::Db;
+use crate::engine::{Engine, ScanIter, Value};
+use crate::error::{Result, StorageError};
+
+/// Ek logical timestamp. Bada ts = baad ka. Koi bhi `u64` valid hai.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Ts(pub u64);
+
+/// Value ka tag: tombstone.
+const TAG_DELETE: u8 = 0;
+/// Value ka tag: asli value.
+const TAG_PUT: u8 = 1;
+/// Key ke aakhir mein ts ke bytes.
+const TS_LEN: usize = 8;
+
+/// Multi-version engine ka interface.
+pub trait MvccEngine: Send + Sync {
+    /// `key` ki wo value jo `read_ts` par dikhti thi (`ts <= read_ts` wala sabse naya version).
+    /// Us version ka delete hona ya koi version na hona: `None`.
+    fn get_at(&self, key: &[u8], read_ts: Ts) -> Result<Option<Value>>;
+
+    /// `[start, end)` ke live key-value jode, sorted, jaise `read_ts` par dikhte the.
+    fn scan_at(&self, start: &[u8], end: &[u8], read_ts: Ts) -> Result<ScanIter<'_>>;
+
+    /// Batch ke saare operations ek saath, ek hi `commit_ts` par, atomically likhta hai.
+    fn write_batch_at(&self, batch: WriteBatch, commit_ts: Ts) -> Result<()>;
+}
+
+// Order-preserving escape: 0x00 -> 0x00 0xFF.
+fn push_escaped(out: &mut Vec<u8>, user_key: &[u8]) {
+    for &byte in user_key {
+        out.push(byte);
+        if byte == 0 {
+            out.push(0xFF);
+        }
+    }
+}
+
+/// `(user_key, ts)` ki internal key.
+pub fn encode_key(user_key: &[u8], ts: Ts) -> Vec<u8> {
+    let mut out = Vec::with_capacity(user_key.len() + 2 + TS_LEN);
+    push_escaped(&mut out, user_key);
+    out.extend_from_slice(&[0, 0]);
+    out.extend_from_slice(&(u64::MAX - ts.0).to_be_bytes());
+    out
+}
+
+// `user_key` ke saare versions se pehle aane wali sabse chhoti internal key (ts = u64::MAX par). Sirf tests mein.
+#[cfg(test)]
+fn first_version(user_key: &[u8]) -> Vec<u8> {
+    encode_key(user_key, Ts(u64::MAX))
+}
+
+// `user_key` ke saare versions ke baad, par agli user key se pehle ki internal key.
+// `0x00 0x01` > har version ke `0x00 0x00`, aur < kisi bhi bade user key ke escaped roop.
+fn after_versions(user_key: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(user_key.len() + 2);
+    push_escaped(&mut out, user_key);
+    out.extend_from_slice(&[0, 1]);
+    out
+}
+
+// Range ki start/end ke liye: `user_key` ke versions se pehle (inclusive start) / ya us key se pehle (exclusive end).
+fn range_bound(user_key: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(user_key.len() + 2);
+    push_escaped(&mut out, user_key);
+    out.extend_from_slice(&[0, 0]);
+    out
+}
+
+/// Internal key ko `(user_key, ts)` mein todta hai. Format galat ho to `Corruption`.
+pub fn decode_key(internal: &[u8]) -> Result<(Vec<u8>, Ts)> {
+    let bad = || StorageError::Corruption("mvcc internal key ka format galat hai".into());
+    if internal.len() < TS_LEN + 2 {
+        return Err(bad());
+    }
+    let (body, ts_bytes) = internal.split_at(internal.len() - TS_LEN);
+    let Some(escaped) = body.strip_suffix(&[0, 0]) else {
+        return Err(bad());
+    };
+    let mut user = Vec::with_capacity(escaped.len());
+    let mut i = 0;
+    while i < escaped.len() {
+        user.push(escaped[i]);
+        if escaped[i] == 0 {
+            // Escaped 0x00 ke baad hamesha 0xFF aata hai.
+            if escaped.get(i + 1) != Some(&0xFF) {
+                return Err(bad());
+            }
+            i += 1;
+        }
+        i += 1;
+    }
+    let mut raw = [0u8; TS_LEN];
+    raw.copy_from_slice(ts_bytes);
+    Ok((user, Ts(u64::MAX - u64::from_be_bytes(raw))))
+}
+
+fn encode_put(value: &[u8]) -> Bytes {
+    let mut out = Vec::with_capacity(value.len() + 1);
+    out.push(TAG_PUT);
+    out.extend_from_slice(value);
+    Bytes::from(out)
+}
+
+// Value ko `Some(value)` (Put) ya `None` (Delete) mein kholo.
+fn decode_value(stored: &Bytes) -> Result<Option<Value>> {
+    match stored.first() {
+        Some(&TAG_PUT) => Ok(Some(stored.slice(1..))),
+        Some(&TAG_DELETE) if stored.len() == 1 => Ok(None),
+        _ => Err(StorageError::Corruption(
+            "mvcc value ka tag galat hai".into(),
+        )),
+    }
+}
+
+/// `Db` ke upar multi-version layer.
+pub struct MvccDb {
+    db: Db,
+}
+
+impl std::fmt::Debug for MvccDb {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MvccDb").finish_non_exhaustive()
+    }
+}
+
+impl MvccDb {
+    /// Ek khule `Db` ko MVCC wrapper deta hai. Us `Db` mein sirf MVCC keys honi chahiye.
+    pub fn new(db: Db) -> Self {
+        Self { db }
+    }
+
+    /// `dir` mein `Db` kholkar wrap karta hai.
+    pub fn open(dir: impl AsRef<std::path::Path>) -> Result<Self> {
+        Ok(Self::new(Db::open(dir)?))
+    }
+
+    /// Neeche ka `Db` (flush, compact, stats jaise kaam ke liye).
+    pub fn inner(&self) -> &Db {
+        &self.db
+    }
+}
+
+impl MvccEngine for MvccDb {
+    fn get_at(&self, key: &[u8], read_ts: Ts) -> Result<Option<Value>> {
+        // `key` ke versions mein se `ts <= read_ts` wala sabse naya: seek `(key, read_ts)` se, pehla item.
+        // Scan lazy hai, isliye sirf pehla item padhna sasta hai. Range is key ke versions tak seemit hai.
+        let start = encode_key(key, read_ts);
+        let end = after_versions(key);
+        let mut found = self.db.scan(&start, &end)?;
+        match found.next() {
+            None => Ok(None),
+            Some(item) => decode_value(&item?.1),
+        }
+    }
+
+    fn scan_at(&self, start: &[u8], end: &[u8], read_ts: Ts) -> Result<ScanIter<'_>> {
+        let inner = self.db.scan(&range_bound(start), &range_bound(end))?;
+        Ok(Box::new(VisibleScan {
+            inner,
+            read_ts,
+            resolved: None,
+        }))
+    }
+
+    fn write_batch_at(&self, batch: WriteBatch, commit_ts: Ts) -> Result<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        // Har op ek version ban jaata hai; saare ek Db batch mein, to WAL ka ek record: atomic.
+        let mut out = WriteBatch::new();
+        for op in batch.iter() {
+            match op {
+                BatchOp::Put { key, value } => {
+                    out.put(Bytes::from(encode_key(key, commit_ts)), encode_put(value));
+                }
+                BatchOp::Delete { key } => {
+                    out.put(
+                        Bytes::from(encode_key(key, commit_ts)),
+                        Bytes::from_static(&[TAG_DELETE]),
+                    );
+                }
+            }
+        }
+        self.db.write_batch(out)
+    }
+}
+
+// Internal keys ke stream (user key ke baad naye version pehle) se wo version chunta hai jo `read_ts` par dikhta tha.
+struct VisibleScan<'a> {
+    inner: ScanIter<'a>,
+    read_ts: Ts,
+    // Jis user key ka visible version mil chuka (value ho ya tombstone), uske baaki versions skip.
+    resolved: Option<Vec<u8>>,
+}
+
+impl Iterator for VisibleScan<'_> {
+    type Item = Result<(Bytes, Value)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        for item in self.inner.by_ref() {
+            let (internal, stored) = match item {
+                Ok(pair) => pair,
+                Err(e) => return Some(Err(e)),
+            };
+            let (user, ts) = match decode_key(&internal) {
+                Ok(pair) => pair,
+                Err(e) => return Some(Err(e)),
+            };
+            // Is key ka jawab pehle hi tay ho chuka.
+            if self.resolved.as_deref() == Some(&user[..]) {
+                continue;
+            }
+            // `read_ts` ke baad ka version: abhi dikhna nahi chahiye, aage purane versions dekho.
+            if ts > self.read_ts {
+                continue;
+            }
+            self.resolved = Some(user.clone());
+            match decode_value(&stored) {
+                Ok(Some(value)) => return Some(Ok((Bytes::from(user), value))),
+                // Tombstone: ye key is ts par delete thi.
+                Ok(None) => {}
+                Err(e) => return Some(Err(e)),
+            }
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::DbOptions;
+    use crate::sstable::SsTableOptions;
+    use crate::wal::SyncMode;
+    use proptest::prelude::*;
+    use std::collections::BTreeMap;
+    use tempfile::{tempdir, TempDir};
+
+    fn b(s: &str) -> Bytes {
+        Bytes::copy_from_slice(s.as_bytes())
+    }
+
+    fn opts() -> DbOptions {
+        DbOptions {
+            memtable_size_limit: 512,
+            sync_mode: SyncMode::OsDecides,
+            sstable: SsTableOptions {
+                block_size: 256,
+                bloom_bits_per_key: 10,
+            },
+            l0_compaction_trigger: 2,
+            target_file_size: 2048,
+            ..DbOptions::default()
+        }
+    }
+
+    fn open(dir: &TempDir) -> MvccDb {
+        MvccDb::new(Db::open_with_options(dir.path(), opts()).unwrap())
+    }
+
+    fn put_at(db: &MvccDb, key: &str, value: &str, ts: u64) {
+        let mut batch = WriteBatch::new();
+        batch.put(b(key), b(value));
+        db.write_batch_at(batch, Ts(ts)).unwrap();
+    }
+
+    fn delete_at(db: &MvccDb, key: &str, ts: u64) {
+        let mut batch = WriteBatch::new();
+        batch.delete(b(key));
+        db.write_batch_at(batch, Ts(ts)).unwrap();
+    }
+
+    fn get(db: &MvccDb, key: &str, ts: u64) -> Option<Bytes> {
+        db.get_at(key.as_bytes(), Ts(ts)).unwrap()
+    }
+
+    fn scan(db: &MvccDb, start: &str, end: &str, ts: u64) -> Vec<(String, String)> {
+        db.scan_at(start.as_bytes(), end.as_bytes(), Ts(ts))
+            .unwrap()
+            .map(|r| {
+                let (k, v) = r.unwrap();
+                (
+                    String::from_utf8(k.to_vec()).unwrap(),
+                    String::from_utf8(v.to_vec()).unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    // Plan ka checkpoint: ts=5 aur ts=10 par likho; ts=7 purani, ts=12 nayi.
+    #[test]
+    fn get_at_sees_the_version_as_of_read_ts() {
+        let dir = tempdir().unwrap();
+        let db = open(&dir);
+        put_at(&db, "k", "old", 5);
+        put_at(&db, "k", "new", 10);
+        assert_eq!(get(&db, "k", 4), None, "ts=5 se pehle kuch nahi tha");
+        assert_eq!(get(&db, "k", 5), Some(b("old")));
+        assert_eq!(get(&db, "k", 7), Some(b("old")));
+        assert_eq!(get(&db, "k", 10), Some(b("new")));
+        assert_eq!(get(&db, "k", 12), Some(b("new")));
+        assert_eq!(get(&db, "k", u64::MAX), Some(b("new")));
+        assert_eq!(get(&db, "other", 12), None);
+    }
+
+    // Delete ek version hai: delete ke baad None, par delete se pehle ke ts par purani value.
+    #[test]
+    fn delete_is_a_version() {
+        let dir = tempdir().unwrap();
+        let db = open(&dir);
+        put_at(&db, "k", "v1", 1);
+        delete_at(&db, "k", 5);
+        put_at(&db, "k", "v2", 9);
+        assert_eq!(get(&db, "k", 3), Some(b("v1")));
+        assert_eq!(get(&db, "k", 5), None);
+        assert_eq!(get(&db, "k", 8), None);
+        assert_eq!(get(&db, "k", 9), Some(b("v2")));
+    }
+
+    // Padosi keys (prefix, 0x00 wali) ke versions ek dusre mein na ghuse.
+    #[test]
+    fn neighbouring_keys_do_not_leak_into_each_other() {
+        let dir = tempdir().unwrap();
+        let db = open(&dir);
+        let mut batch = WriteBatch::new();
+        batch.put(Bytes::from_static(b"a"), b("A"));
+        batch.put(Bytes::from_static(b"a\0"), b("A0"));
+        batch.put(Bytes::from_static(b"a\0\0"), b("A00"));
+        batch.put(Bytes::from_static(b"ab"), b("AB"));
+        db.write_batch_at(batch, Ts(3)).unwrap();
+        assert_eq!(db.get_at(b"a", Ts(3)).unwrap(), Some(b("A")));
+        assert_eq!(db.get_at(b"a\0", Ts(3)).unwrap(), Some(b("A0")));
+        assert_eq!(db.get_at(b"a\0\0", Ts(3)).unwrap(), Some(b("A00")));
+        assert_eq!(db.get_at(b"ab", Ts(3)).unwrap(), Some(b("AB")));
+        assert_eq!(db.get_at(b"", Ts(3)).unwrap(), None);
+        // Scan [a, ab): "a", "a\0", "a\0\0" aani chahiye, "ab" nahi.
+        let got: Vec<Vec<u8>> = db
+            .scan_at(b"a", b"ab", Ts(3))
+            .unwrap()
+            .map(|r| r.unwrap().0.to_vec())
+            .collect();
+        assert_eq!(got, vec![b"a".to_vec(), b"a\0".to_vec(), b"a\0\0".to_vec()]);
+    }
+
+    // Scan ek ts par ek key ka ek hi version dikhaye, aur deleted keys gayab.
+    #[test]
+    fn scan_at_shows_one_visible_version_per_key() {
+        let dir = tempdir().unwrap();
+        let db = open(&dir);
+        put_at(&db, "a", "a1", 1);
+        put_at(&db, "b", "b1", 1);
+        put_at(&db, "c", "c1", 1);
+        put_at(&db, "a", "a2", 5);
+        delete_at(&db, "b", 6);
+        put_at(&db, "d", "d1", 7);
+        assert_eq!(
+            scan(&db, "a", "z", 1),
+            vec![
+                ("a".into(), "a1".into()),
+                ("b".into(), "b1".into()),
+                ("c".into(), "c1".into())
+            ]
+        );
+        assert_eq!(
+            scan(&db, "a", "z", 5),
+            vec![
+                ("a".into(), "a2".into()),
+                ("b".into(), "b1".into()),
+                ("c".into(), "c1".into())
+            ]
+        );
+        assert_eq!(
+            scan(&db, "a", "z", 9),
+            vec![
+                ("a".into(), "a2".into()),
+                ("c".into(), "c1".into()),
+                ("d".into(), "d1".into())
+            ]
+        );
+        // Bounds: [b, d).
+        assert_eq!(scan(&db, "b", "d", 9), vec![("c".into(), "c1".into())]);
+        assert!(scan(&db, "a", "z", 0).is_empty());
+    }
+
+    // Ek batch ke saare ops ek ts par, ek saath dikhte hain.
+    #[test]
+    fn batch_is_visible_all_at_once() {
+        let dir = tempdir().unwrap();
+        let db = open(&dir);
+        let mut batch = WriteBatch::new();
+        batch.put(b("x"), b("1"));
+        batch.put(b("y"), b("2"));
+        batch.delete(b("z"));
+        // Ek hi key do baar: aakhri op jeete.
+        batch.put(b("x"), b("1b"));
+        db.write_batch_at(batch, Ts(4)).unwrap();
+        assert_eq!(get(&db, "x", 3), None);
+        assert_eq!(get(&db, "x", 4), Some(b("1b")));
+        assert_eq!(get(&db, "y", 4), Some(b("2")));
+        // Khaali batch kuch nahi karta.
+        db.write_batch_at(WriteBatch::new(), Ts(5)).unwrap();
+    }
+
+    // Versions flush, compaction aur reopen ke baad bhi.
+    #[test]
+    fn versions_survive_flush_compaction_and_reopen() {
+        let dir = tempdir().unwrap();
+        {
+            let db = open(&dir);
+            for ts in 1..=60u64 {
+                put_at(&db, "k", &format!("v{ts}"), ts);
+                put_at(&db, &format!("pad{ts:03}"), "p", ts);
+            }
+            db.inner().flush().unwrap();
+            db.inner().compact().unwrap();
+            assert_eq!(get(&db, "k", 30), Some(b("v30")));
+        }
+        let db = open(&dir);
+        assert_eq!(get(&db, "k", 1), Some(b("v1")));
+        assert_eq!(get(&db, "k", 30), Some(b("v30")));
+        assert_eq!(get(&db, "k", 1000), Some(b("v60")));
+        assert_eq!(scan(&db, "pad", "pae", 10).len(), 10);
+    }
+
+    // Kharab internal key / value saaf Corruption de.
+    #[test]
+    fn decode_rejects_malformed_input() {
+        assert!(decode_key(b"").is_err());
+        assert!(decode_key(&[0u8; 9]).is_err());
+        // Terminator nahi.
+        assert!(decode_key(b"abcdefghijkl").is_err());
+        // 0x00 ke baad 0xFF ke bajay kuch aur.
+        let mut bad = vec![b'a', 0, 7, 0, 0];
+        bad.extend_from_slice(&[0u8; 8]);
+        assert!(decode_key(&bad).is_err());
+        assert!(decode_value(&Bytes::new()).is_err());
+        assert!(decode_value(&Bytes::from_static(&[7, 1])).is_err());
+        assert!(decode_value(&Bytes::from_static(&[0, 1])).is_err());
+    }
+
+    proptest! {
+        // encode -> decode wapas wahi, har user key aur ts ke liye.
+        #[test]
+        fn key_roundtrip(key in proptest::collection::vec(any::<u8>(), 0..12), ts in any::<u64>()) {
+            let enc = encode_key(&key, Ts(ts));
+            prop_assert_eq!(decode_key(&enc).unwrap(), (key, Ts(ts)));
+        }
+
+        // Internal order: pehle user key (bytewise), phir ts bada = pehle.
+        #[test]
+        fn internal_order_is_user_key_then_newest_first(
+            k1 in proptest::collection::vec(0u8..3, 0..5),
+            k2 in proptest::collection::vec(0u8..3, 0..5),
+            t1 in any::<u64>(),
+            t2 in any::<u64>(),
+        ) {
+            let a = encode_key(&k1, Ts(t1));
+            let c = encode_key(&k2, Ts(t2));
+            let expected = k1.cmp(&k2).then(t2.cmp(&t1));
+            prop_assert_eq!(a.cmp(&c), expected);
+            // Bounds: first_version <= har version < after_versions.
+            prop_assert!(first_version(&k1) <= a && a < after_versions(&k1));
+            if k1 < k2 {
+                prop_assert!(after_versions(&k1) <= first_version(&k2));
+            }
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    enum Op {
+        Put(u8, u8),
+        Delete(u8),
+        Flush,
+        Compact,
+        Reopen,
+    }
+
+    fn op_strategy() -> impl Strategy<Value = Op> {
+        prop_oneof![
+            8 => (0u8..8, any::<u8>()).prop_map(|(k, v)| Op::Put(k, v)),
+            3 => (0u8..8).prop_map(Op::Delete),
+            1 => Just(Op::Flush),
+            1 => Just(Op::Compact),
+            1 => Just(Op::Reopen),
+        ]
+    }
+
+    // Keys mein 0x00 bhi (key 0 = "\0"), taaki escaping test ho.
+    fn user_key(k: u8) -> Vec<u8> {
+        match k % 4 {
+            0 => vec![0],
+            1 => vec![0, 0, k],
+            2 => vec![b'a', k],
+            _ => vec![k],
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(24))]
+
+        // Model: har key ke (ts -> Option<value>). Har ts par get_at/scan_at model se milna chahiye.
+        #[test]
+        fn matches_versioned_model(ops in proptest::collection::vec(op_strategy(), 0..60)) {
+            let dir = tempdir().unwrap();
+            let mut db = Some(open(&dir));
+            let mut model: BTreeMap<Vec<u8>, BTreeMap<u64, Option<Vec<u8>>>> = BTreeMap::new();
+            let mut ts = 0u64;
+            for op in ops {
+                match op {
+                    Op::Put(k, v) => {
+                        ts += 2;
+                        let key = user_key(k);
+                        let mut batch = WriteBatch::new();
+                        batch.put(Bytes::from(key.clone()), Bytes::from(vec![v]));
+                        db.as_ref().unwrap().write_batch_at(batch, Ts(ts)).unwrap();
+                        model.entry(key).or_default().insert(ts, Some(vec![v]));
+                    }
+                    Op::Delete(k) => {
+                        ts += 2;
+                        let key = user_key(k);
+                        let mut batch = WriteBatch::new();
+                        batch.delete(Bytes::from(key.clone()));
+                        db.as_ref().unwrap().write_batch_at(batch, Ts(ts)).unwrap();
+                        model.entry(key).or_default().insert(ts, None);
+                    }
+                    Op::Flush => db.as_ref().unwrap().inner().flush().unwrap(),
+                    Op::Compact => db.as_ref().unwrap().inner().compact().unwrap(),
+                    Op::Reopen => {
+                        drop(db.take());
+                        db = Some(open(&dir));
+                    }
+                }
+            }
+            let db = db.unwrap();
+            // Har ts par (beech ke odd ts bhi) saari keys aur poora scan.
+            for read_ts in 0..=ts + 1 {
+                let mut expected: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+                for (key, versions) in &model {
+                    let visible = versions.range(..=read_ts).next_back().and_then(|(_, v)| v.clone());
+                    prop_assert_eq!(
+                        db.get_at(key, Ts(read_ts)).unwrap().map(|v| v.to_vec()),
+                        visible.clone()
+                    );
+                    if let Some(v) = visible {
+                        expected.push((key.clone(), v));
+                    }
+                }
+                let got: Vec<(Vec<u8>, Vec<u8>)> = db
+                    .scan_at(&[], &[0xFF, 0xFF], Ts(read_ts))
+                    .unwrap()
+                    .map(|r| {
+                        let (k, v) = r.unwrap();
+                        (k.to_vec(), v.to_vec())
+                    })
+                    .collect();
+                prop_assert_eq!(got, expected);
+            }
+        }
+    }
+}
