@@ -27,6 +27,7 @@ Repo ki har file ka kaam [../FILES.md](../FILES.md) mein hai.
 - [sstable-layout.md](concepts/sstable-layout.md): SSTable file layout (v2), blocks, index, checksums, footer.
 - [bloom-filter.md](concepts/bloom-filter.md): Bloom filter, false positive, stable hash.
 - [merge-iterator.md](concepts/merge-iterator.md): k-way merge, heap, nayi source jeetti hai, lazy scan.
+- [compaction.md](concepts/compaction.md): L0 -> L1, tombstone kab hatta hai, manifest ka atomic edit.
 
 ### daily-log/
 - [day-02-memtable.md](daily-log/day-02-memtable.md)
@@ -35,6 +36,7 @@ Repo ki har file ka kaam [../FILES.md](../FILES.md) mein hai.
 - [day-05-sstable-reader-bloom.md](daily-log/day-05-sstable-reader-bloom.md)
 - [day-06-lsm-engine.md](daily-log/day-06-lsm-engine.md)
 - [day-07-merge-scan.md](daily-log/day-07-merge-scan.md)
+- [day-08-compaction.md](daily-log/day-08-compaction.md)
 
 ### decisions/
 - [0001-crate-name-wisedb-storage.md](decisions/0001-crate-name-wisedb-storage.md)
@@ -42,6 +44,7 @@ Repo ki har file ka kaam [../FILES.md](../FILES.md) mein hai.
 - [0003-sstable-format-v2.md](decisions/0003-sstable-format-v2.md)
 - [0004-lsm-engine-design.md](decisions/0004-lsm-engine-design.md)
 - [0005-lazy-scan-design.md](decisions/0005-lazy-scan-design.md)
+- [0006-compaction-design.md](decisions/0006-compaction-design.md)
 
 ## Likhne ke niyam
 - Har naye kaam ke saath uska doc update karo (setup, daily-log, ya decision).

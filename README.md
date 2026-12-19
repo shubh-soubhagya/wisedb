@@ -2,7 +2,7 @@
 
 Rust mein bana ek hybrid multi-model database (learning project). Abhi storage engine (LSM tree) ban raha hai.
 
-## Status (Week 1 poora)
+## Status (Day 8)
 
 | Hissa | Kya hai |
 |---|---|
@@ -11,8 +11,9 @@ Rust mein bana ek hybrid multi-model database (learning project). Abhi storage e
 | SSTable | Checksummed blocks, index, Bloom filter, footer |
 | Engine (`Db`) | put/get/delete/batch, background flush, manifest, recovery |
 | Scan | Lazy k-way merge (`MergeIterator`) over MemTables + SSTables |
+| Compaction | L0 -> L1 (sorted, non-overlapping), tombstones drop, atomic manifest edit |
 
-Compaction, MVCC aur query layer aage ke hisse hain.
+MVCC, transactions aur query layer aage ke hisse hain.
 
 ## Build aur test (Windows PowerShell)
 
@@ -22,10 +23,10 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-Dheema 1 million-key test:
+Dheema checkpoint tests (1M puts, 5M overwrites):
 
 ```powershell
-cargo test --release -p wisedb-storage one_million -- --ignored
+cargo test --release -p wisedb-storage -- --ignored
 ```
 
 ## Docs

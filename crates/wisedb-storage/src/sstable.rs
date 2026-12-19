@@ -156,6 +156,16 @@ impl SsTableBuilder {
         }
     }
 
+    /// Ab tak jama data ka andaaza (bytes): compaction ise dekhkar output file ko ~target size par todta hai.
+    pub fn estimated_size(&self) -> usize {
+        self.blocks.len() + self.cur.len()
+    }
+
+    /// Ab tak kitni entries judi hain.
+    pub fn entry_count(&self) -> u64 {
+        self.entries
+    }
+
     /// Ek entry jodta hai. `key` pichhli key se **strictly badi** honi chahiye, warna error.
     ///
     /// Sorted order isliye zaroori hai ki index ka binary search tabhi chalta hai.
