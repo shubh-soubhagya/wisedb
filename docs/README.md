@@ -28,6 +28,7 @@ Repo ki har file ka kaam [../FILES.md](../FILES.md) mein hai.
 - [bloom-filter.md](concepts/bloom-filter.md): Bloom filter, false positive, stable hash.
 - [merge-iterator.md](concepts/merge-iterator.md): k-way merge, heap, nayi source jeetti hai, lazy scan.
 - [compaction.md](concepts/compaction.md): L0 -> L1, tombstone kab hatta hai, manifest ka atomic edit.
+- [mvcc-keys.md](concepts/mvcc-keys.md): versions, internal key, order-preserving escape, `get_at` / `scan_at`.
 
 ### daily-log/
 - [day-02-memtable.md](daily-log/day-02-memtable.md)
@@ -37,6 +38,7 @@ Repo ki har file ka kaam [../FILES.md](../FILES.md) mein hai.
 - [day-06-lsm-engine.md](daily-log/day-06-lsm-engine.md)
 - [day-07-merge-scan.md](daily-log/day-07-merge-scan.md)
 - [day-08-compaction.md](daily-log/day-08-compaction.md)
+- [day-09-mvcc.md](daily-log/day-09-mvcc.md)
 
 ### decisions/
 - [0001-crate-name-wisedb-storage.md](decisions/0001-crate-name-wisedb-storage.md)
@@ -45,6 +47,7 @@ Repo ki har file ka kaam [../FILES.md](../FILES.md) mein hai.
 - [0004-lsm-engine-design.md](decisions/0004-lsm-engine-design.md)
 - [0005-lazy-scan-design.md](decisions/0005-lazy-scan-design.md)
 - [0006-compaction-design.md](decisions/0006-compaction-design.md)
+- [0007-mvcc-wrapper-design.md](decisions/0007-mvcc-wrapper-design.md)
 
 ## Likhne ke niyam
 - Har naye kaam ke saath uska doc update karo (setup, daily-log, ya decision).

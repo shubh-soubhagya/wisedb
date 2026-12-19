@@ -889,3 +889,30 @@ fn dir_size(dir: &std::path::Path) -> u64 {
         .map(|m| m.len())
         .sum()
 }
+
+// Lagataar writes ke dauran bhi compaction starve na ho: L0 kabhi trigger + 1 se upar nahi jaana chahiye.
+#[test]
+fn compaction_is_not_starved_by_continuous_writes() {
+    let dir = tempdir().unwrap();
+    let options = opts(1024);
+    let limit = options.l0_compaction_trigger + 1;
+    let db = open(&dir, options);
+    let mut worst = 0;
+    for i in 0..20_000u32 {
+        db.put(
+            b(&format!("key{:04}", i % 700)),
+            b(&format!("value-{i:08}")),
+        )
+        .unwrap();
+        // Har kuch writes par L0 ginti dekho (flusher peeche chal raha hota hai).
+        if i % 50 == 0 {
+            worst = worst.max(db.stats().l0_table_ids.len());
+        }
+    }
+    assert!(worst <= limit, "L0 {worst} tak badha, limit {limit}");
+    db.flush().unwrap();
+    assert!(
+        !db.stats().l1_table_ids.is_empty(),
+        "compaction hui hi nahi"
+    );
+}
