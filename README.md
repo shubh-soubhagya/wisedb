@@ -2,7 +2,7 @@
 
 Rust mein bana ek hybrid multi-model database (learning project). Abhi storage engine (LSM tree) ban raha hai.
 
-## Status (Day 9)
+## Status (Day 10)
 
 | Hissa | Kya hai |
 |---|---|
@@ -12,9 +12,10 @@ Rust mein bana ek hybrid multi-model database (learning project). Abhi storage e
 | Engine (`Db`) | put/get/delete/batch, background flush, manifest, recovery |
 | Scan | Lazy k-way merge (`MergeIterator`) over MemTables + SSTables |
 | MVCC | `MvccDb`: versioned keys, `get_at` / `scan_at` / `write_batch_at` |
+| Transactions (`wisedb-txn`) | Snapshot isolation, optimistic write-write conflict check, atomic commit |
 | Compaction | L0 -> L1 (sorted, non-overlapping), tombstones drop, atomic manifest edit |
 
-Transactions aur query layer aage ke hisse hain.
+Snapshot GC, query layer aage ke hisse hain.
 
 ## Build aur test (Windows PowerShell)
 

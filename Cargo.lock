@@ -502,6 +502,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "wisedb-txn"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "proptest",
+ "tempfile",
+ "thiserror",
+ "wisedb-storage",
+]
+
+[[package]]
 name = "xxhash-rust"
 version = "0.8.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"

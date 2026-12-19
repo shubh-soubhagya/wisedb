@@ -17,3 +17,4 @@ proptest = "1.12.0"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
 xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
+wisedb-storage = { path = "crates/wisedb-storage" }
