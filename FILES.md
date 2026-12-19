@@ -40,6 +40,7 @@ wisedb/
             ├── filter.rs
             ├── merge.rs
             ├── mvcc.rs
+            ├── cache.rs
             ├── bloom.rs
             ├── codec.rs
             ├── manifest.rs
@@ -78,6 +79,7 @@ Docs intent ke hisaab se folders mein baante gaye hain. Index: [docs/README.md](
 | [docs/concepts/wal-and-fsync.md](docs/concepts/wal-and-fsync.md) | WAL, `flush` vs `sync_all`, `SyncMode`, crc32, torn write, batch atomicity, Mutex vs lock-free. | Durability ke concepts ek jagah, simple bhasha mein. |
 | [docs/concepts/sstable-layout.md](docs/concepts/sstable-layout.md) | SSTable file layout (v2): data blocks, index, bloom, footer, checksums, magic. | Disk format ek jagah likha rahe. |
 | [docs/concepts/lsm-read-write-path.md](docs/concepts/lsm-read-write-path.md) | LSM ka write/read path, snapshot, flush ka kram, manifest, recovery, backpressure. | Engine kaise jur kar kaam karta hai, ek jagah. |
+| [docs/concepts/performance.md](docs/concepts/performance.md) | Group commit, block cache ka concept aur numbers. | Speed kahan se aayi. |
 | [docs/concepts/mvcc-gc.md](docs/concepts/mvcc-gc.md) | MVCC GC ka concept. | Purane versions kab hat sakte hain. |
 | [docs/concepts/transactions.md](docs/concepts/transactions.md) | Snapshot isolation ka concept. | Conflict kab aur kyun. |
 | [docs/concepts/mvcc-keys.md](docs/concepts/mvcc-keys.md) | MVCC key encoding ka concept. | Order kyun bachana zaroori hai. |
@@ -85,6 +87,7 @@ Docs intent ke hisaab se folders mein baante gaye hain. Index: [docs/README.md](
 | [docs/concepts/merge-iterator.md](docs/concepts/merge-iterator.md) | Merge iterator ka concept. | Scan ka dil samajhne ke liye. |
 | [docs/concepts/bloom-filter.md](docs/concepts/bloom-filter.md) | Bloom filter kya hai, false positive, double hashing, stable hash. | "Nahi hai" ka jawab disk padhe bina. |
 | [docs/daily-log/day-04-sstable-writer.md](docs/daily-log/day-04-sstable-writer.md) | Day 4 ka kaam: writer, tests, plan se alag baatein, Day 5 ke notes. | Roz ka record. |
+| [docs/daily-log/day-12-performance.md](docs/daily-log/day-12-performance.md) | Day 12: benchmarks, group commit, block cache. | Roz ka record. |
 | [docs/daily-log/day-11-snapshots-gc.md](docs/daily-log/day-11-snapshots-gc.md) | Day 11: snapshots aur GC watermark. | Roz ka record. |
 | [docs/daily-log/day-10-transactions.md](docs/daily-log/day-10-transactions.md) | Day 10: `wisedb-txn` crate, snapshot isolation. | Roz ka record. |
 | [docs/daily-log/day-09-mvcc.md](docs/daily-log/day-09-mvcc.md) | Day 9: MVCC wrapper, starvation fix. | Roz ka record. |
@@ -95,6 +98,7 @@ Docs intent ke hisaab se folders mein baante gaye hain. Index: [docs/README.md](
 | [docs/daily-log/day-02-memtable.md](docs/daily-log/day-02-memtable.md) | Day 2 ka kaam: steps, tests, error aur fix. | Roz ka record, taaki kal kaam wahin se shuru ho. |
 | [docs/daily-log/day-03-wal.md](docs/daily-log/day-03-wal.md) | Day 3 ka kaam: Day 1 ke chhoote hue kaam, WAL, tests, Day 4 ke notes. | Roz ka record. |
 | [docs/decisions/0001-crate-name-wisedb-storage.md](docs/decisions/0001-crate-name-wisedb-storage.md) | Crate rename ka faisla aur wajah. | Faisle ke peeche ka context kho na jaaye. |
+| [docs/decisions/0010-performance-choices.md](docs/decisions/0010-performance-choices.md) | Performance ke faisle aur trade-offs. | Wajah yaad rahe. |
 | [docs/decisions/0009-mvcc-gc-design.md](docs/decisions/0009-mvcc-gc-design.md) | GC ke faisle aur seemayein. | Wajah yaad rahe. |
 | [docs/decisions/0008-transaction-design.md](docs/decisions/0008-transaction-design.md) | Transaction ke faisle aur seemayein. | Wajah yaad rahe. |
 | [docs/decisions/0007-mvcc-wrapper-design.md](docs/decisions/0007-mvcc-wrapper-design.md) | MVCC ko alag wrapper mein rakhne ke faisle. | Wajah yaad rahe. |
@@ -113,6 +117,7 @@ Docs intent ke hisaab se folders mein baante gaye hain. Index: [docs/README.md](
 | File | Kaam | Kyun hai |
 |---|---|---|
 | [Cargo.toml](crates/wisedb-storage/Cargo.toml) | Crate ka manifest. Dependencies `.workspace = true` se root se aati hain: `bytes`, `crc32fast`, `crossbeam-skiplist`, `thiserror`, `xxhash-rust`; sirf tests ke liye `proptest`, `tempfile`. | Cargo ko batata hai ki crate ko kya chahiye. Versions root mein tay hain. |
+| [benches/engine.rs](crates/wisedb-storage/benches/engine.rs) | criterion benchmarks: put (seq/random), get, scan 1000, durable put 1 vs 8 threads. | Numbers naapne ke liye (`cargo bench -p wisedb-storage`). |
 | [src/lib.rs](crates/wisedb-storage/src/lib.rs) | Crate ka entry point. Modules jodta hai aur public API `pub use` se deta hai. | Yahan se tay hota hai ki bahar se kya dikhega aur kya andar chhupa rahega. |
 | [src/error.rs](crates/wisedb-storage/src/error.rs) | `StorageError { Io, Corruption }` aur `Result<T>`. | Poora crate ek hi error type use kare, to `?` se errors aasani se aage jaate hain. |
 | [src/batch.rs](crates/wisedb-storage/src/batch.rs) | `BatchOp` aur `WriteBatch`: kai operations ki ordered list. | Kai writes ko ek unit ki tarah likhne ke liye (WAL mein ek record, atomic). |
@@ -124,6 +129,7 @@ Docs intent ke hisaab se folders mein baante gaye hain. Index: [docs/README.md](
 | [src/merge.rs](crates/wisedb-storage/src/merge.rs) | `MergeIterator`: kai sorted sources ka lazy k-way merge (heap), nayi source jeetti hai, tombstone guzarta hai. | `Db::scan` isi par bana hai; Day 8 compaction bhi yahi use karega. |
 | [src/filter.rs](crates/wisedb-storage/src/filter.rs) | `CompactionFilter` / `CompactionSession` traits: upar ki layer compaction mein entries hata sake. | MVCC GC bina `Db` ko MVCC sikhaye. |
 | [src/mvcc.rs](crates/wisedb-storage/src/mvcc.rs) | `Ts`, `MvccEngine` trait, `MvccDb` wrapper: internal key encoding, `get_at` / `scan_at` / `write_batch_at`. | Har key ke kai versions; Day 10 ke transactions isi par bante hain. |
+| [src/cache.rs](crates/wisedb-storage/src/cache.rs) | `BlockCache`: sharded LRU, decoded data blocks RAM mein. | Garam get/scan mein disk read + crc bachta hai. |
 | [src/bloom.rs](crates/wisedb-storage/src/bloom.rs) | Bloom filter (`xxh3` hash, double hashing) aur uska disk format. | "Ye key is file mein nahi hai" ka jawab disk padhe bina. |
 | [src/codec.rs](crates/wisedb-storage/src/codec.rs) | Bounds-checked byte `Reader` (WAL aur SSTable dono use karte hain). | Kharab data par panic ki jagah `Corruption`; ek hi code do jagah. |
 | [src/db.rs](crates/wisedb-storage/src/db.rs) | `Db`, LSM engine: MemTable + immutables + L0 SSTables, background flush, manifest, recovery, `Engine` implement karta hai. | Sab layers ko jodkar crash-safe key-value store. |

@@ -2,7 +2,7 @@
 
 Rust mein bana ek hybrid multi-model database (learning project). Abhi storage engine (LSM tree) ban raha hai.
 
-## Status (Day 11)
+## Status (Day 12)
 
 | Hissa | Kya hai |
 |---|---|
@@ -14,9 +14,25 @@ Rust mein bana ek hybrid multi-model database (learning project). Abhi storage e
 | MVCC | `MvccDb`: versioned keys, `get_at` / `scan_at` / `write_batch_at` |
 | Transactions (`wisedb-txn`) | Snapshot isolation, optimistic write-write conflict check, atomic commit |
 | Snapshots + GC | `TxnManager::snapshot()`, watermark se purane versions compaction mein hatte hain |
+| Performance | Group commit, block cache, EveryN buffering, criterion benchmarks |
 | Compaction | L0 -> L1 (sorted, non-overlapping), tombstones drop, atomic manifest edit |
 
 Query layer aage ke hisse hain.
+
+## Performance (laptop, Windows 11, release bench)
+
+`cargo bench -p wisedb-storage` (100-byte values; put `SyncMode::EveryN(1000)`):
+
+| Kaam | Pehle | Ab |
+|---|---|---|
+| put, sequential | ~76k ops/s | ~150k ops/s |
+| put, random | ~59k ops/s | ~120k ops/s (noisy: background flush/compaction) |
+| get, random, warm | ~63k ops/s | ~280k ops/s |
+| scan 1000 keys | ~1.0M keys/s | ~2.1M keys/s |
+| durable put (`EveryWrite`), 1 thread | ~365 ops/s | ~365 ops/s (fsync-bound) |
+| durable put (`EveryWrite`), 8 threads | ~345 ops/s | ~1,430 ops/s (group commit) |
+
+Numbers machine/SSD par nirbhar hain; sirf andaaza.
 
 ## Build aur test (Windows PowerShell)
 

@@ -23,6 +23,8 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use crate::cache::BlockCache;
+
 use bytes::Bytes;
 
 use crate::bloom::{key_hash, Bloom};
@@ -185,13 +187,15 @@ fn scan_table<T: Borrow<SsTable>>(
     table: T,
     start: Option<Bytes>,
     end: Option<Bytes>,
+    use_cache: bool,
 ) -> SsTableIter<T> {
     let mut it = SsTableIter {
         table,
         start,
         end,
         next_block: 0,
-        block: Vec::new(),
+        block: Arc::new(Vec::new()),
+        use_cache,
         pos: 0,
         done: false,
     };
@@ -241,8 +245,10 @@ pub struct SsTable {
     entries: u64,
     // File ka size.
     file_size: u64,
-    // Ab tak disk se kitne data blocks padhe gaye (bloom/range ka fayda naapne ke liye).
+    // Ab tak disk se kitne data blocks padhe gaye (bloom/range ka fayda naapne ke liye). Cache hit isme nahi ginta.
     block_reads: AtomicU64,
+    // Shared block cache aur is table ki file id (cache key ke liye). `None` = cache nahi.
+    cache: Option<(Arc<BlockCache>, u64)>,
 }
 
 impl SsTable {
@@ -251,6 +257,17 @@ impl SsTable {
     /// Data blocks yahan nahi padhe jaate (wo `get`/`range` par, ek-ek karke). Kisi bhi hisse mein
     /// kharabi (galat magic, crc, offsets, sorted order) ho to `Err(Corruption)`.
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_with_cache(path, None)
+    }
+
+    /// Jaise [`SsTable::open`], par data blocks `cache` (aur `file id`) ke through padhe jaate hain.
+    ///
+    /// `id` har table ke liye alag aur kabhi dobara use na hone wala hona chahiye.
+    pub fn open_cached(path: &Path, cache: Arc<BlockCache>, id: u64) -> Result<Self> {
+        Self::open_with_cache(path, Some((cache, id)))
+    }
+
+    fn open_with_cache(path: &Path, cache: Option<(Arc<BlockCache>, u64)>) -> Result<Self> {
         let file = File::open(path)?;
         let file_size = file.metadata()?.len();
         if file_size < FOOTER_LEN as u64 {
@@ -304,6 +321,7 @@ impl SsTable {
             entries,
             file_size,
             block_reads: AtomicU64::new(0),
+            cache,
         })
     }
 
@@ -326,7 +344,7 @@ impl SsTable {
         };
         // 4. Block padho (crc check ke saath) aur usme dhoondho. Entries sorted hain, isliye
         //    jaise hi badi key mile, ruk jao.
-        let block = self.read_block(block_idx)?;
+        let block = self.read_block(block_idx, true)?;
         let mut r = Reader::new(&block);
         while !r.is_done() {
             let raw = parse_entry(&mut r)?;
@@ -347,12 +365,14 @@ impl SsTable {
             self,
             Some(Bytes::copy_from_slice(start)),
             Some(Bytes::copy_from_slice(end)),
+            true,
         )
     }
 
     /// Poori table sorted order mein (tombstones samet).
     pub fn iter(&self) -> SsTableIter<&SsTable> {
-        scan_table(self, None, None)
+        // Poori table padhna (verify, compaction jaisa): cache mein bharne se garam blocks nikal jaate.
+        scan_table(self, None, None, false)
     }
 
     /// `range`, par iterator table ko `Arc` se **apna bana leta hai** (kisi borrow se bandha nahi).
@@ -368,12 +388,13 @@ impl SsTable {
             Arc::clone(table),
             Some(Bytes::copy_from_slice(start)),
             Some(Bytes::copy_from_slice(end)),
+            true,
         )
     }
 
     /// `iter`, par `Arc` se apna banaya hua iterator (dekho `range_owned`).
     pub fn iter_owned(table: &Arc<SsTable>) -> SsTableIter<Arc<SsTable>> {
-        scan_table(Arc::clone(table), None, None)
+        scan_table(Arc::clone(table), None, None, false)
     }
 
     /// Saare blocks ko padhkar crc check karta hai, aur dekhta hai ki keys sorted hain aur ginti
@@ -461,12 +482,25 @@ impl SsTable {
     }
 
     // Block `i` padho, crc check karo, aur crc hatakar entries ke bytes lautao.
-    fn read_block(&self, i: usize) -> Result<Vec<u8>> {
+    //
+    // `use_cache`: cache se do aur cache mein bharo. Compaction ek baar mein poori file padhti hai, aur wo
+    // data cache mein bharne se kaam ke garam blocks nikal jaate, isliye wo `false` deti hai.
+    fn read_block(&self, i: usize, use_cache: bool) -> Result<Arc<Vec<u8>>> {
+        let cache = self.cache.as_ref().filter(|_| use_cache);
+        if let Some((cache, id)) = cache {
+            if let Some(hit) = cache.get(*id, i) {
+                return Ok(hit);
+            }
+        }
         let meta = &self.index[i];
         let mut buf = vec![0u8; meta.len as usize];
         read_at(&self.file, &mut buf, meta.offset)?;
         self.block_reads.fetch_add(1, Ordering::Relaxed);
-        strip_and_verify_crc(buf, &format!("data block {i}"))
+        let block = Arc::new(strip_and_verify_crc(buf, &format!("data block {i}"))?);
+        if let Some((cache, id)) = cache {
+            cache.insert(*id, i, Arc::clone(&block));
+        }
+        Ok(block)
     }
 }
 
@@ -485,7 +519,9 @@ pub struct SsTableIter<T> {
     // Agla padhne wala block.
     next_block: usize,
     // Abhi wale block ke bytes.
-    block: Vec<u8>,
+    block: Arc<Vec<u8>>,
+    // Block cache istemal karna hai? (compaction ke liye nahi.)
+    use_cache: bool,
     // Abhi wale block mein kahan tak padha.
     pos: usize,
     // Khatam (ya error ke baad band).
@@ -506,7 +542,11 @@ impl<T: Borrow<SsTable>> Iterator for SsTableIter<T> {
                     self.done = true;
                     return None;
                 }
-                match self.table.borrow().read_block(self.next_block) {
+                match self
+                    .table
+                    .borrow()
+                    .read_block(self.next_block, self.use_cache)
+                {
                     Ok(block) => {
                         self.block = block;
                         self.pos = 0;
@@ -1128,5 +1168,55 @@ mod tests {
         let path = build(&dir, "s.sst", &items, SsTableOptions::default());
         let size = fs::metadata(&path).unwrap().len() as usize;
         assert!(size > raw && size < raw * 2, "file {size}, data {raw}");
+    }
+
+    // Cache wali table: ek block baar-baar padho to disk read sirf ek baar; jawab cache ke bina jaisa hi.
+    #[test]
+    fn cached_table_reads_each_block_from_disk_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.sst");
+        let mut builder = SsTableBuilder::with_options(SsTableOptions {
+            block_size: 128,
+            bloom_bits_per_key: 10,
+        });
+        for i in 0..500u32 {
+            builder
+                .add(
+                    format!("key{i:04}").as_bytes(),
+                    &Entry::Put(Bytes::from(format!("v{i}"))),
+                )
+                .unwrap();
+        }
+        builder.finish(&path).unwrap();
+        let cache = Arc::new(BlockCache::new(1 << 20));
+        let cached = SsTable::open_cached(&path, Arc::clone(&cache), 7).unwrap();
+        let plain = SsTable::open(&path).unwrap();
+        for _ in 0..3 {
+            for i in (0..500u32).step_by(7) {
+                let key = format!("key{i:04}");
+                assert_eq!(
+                    cached.get(key.as_bytes()).unwrap(),
+                    plain.get(key.as_bytes()).unwrap()
+                );
+            }
+        }
+        // Teen round ke baad bhi har block disk se kam se kam ek baar, par teen baar nahi.
+        assert!(cached.block_reads() <= cached.block_count() as u64);
+        assert!(cache.hits() > 0);
+        // Range scan bhi wahi data de.
+        let a: Vec<_> = cached
+            .range(b"key0100", b"key0200")
+            .map(|r| r.unwrap())
+            .collect();
+        let b: Vec<_> = plain
+            .range(b"key0100", b"key0200")
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(a, b);
+        // Poori table padhna (iter) cache ko nahi bharta.
+        let before = cache.size_bytes();
+        let n = cached.iter().count();
+        assert_eq!(n, 500);
+        assert_eq!(cache.size_bytes(), before);
     }
 }

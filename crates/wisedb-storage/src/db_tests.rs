@@ -28,6 +28,7 @@ fn opts(memtable_size_limit: usize) -> DbOptions {
             block_size: 256,
             bloom_bits_per_key: 10,
         },
+        block_cache_bytes: 1 << 20,
         l0_compaction_trigger: 4,
         // Chhoti files: compaction ka output kai tables mein tootna test ho.
         target_file_size: 2048,
@@ -915,4 +916,108 @@ fn compaction_is_not_starved_by_continuous_writes() {
         !db.stats().l1_table_ids.is_empty(),
         "compaction hui hi nahi"
     );
+}
+
+// ---- Day 12: group commit, block cache ----
+
+// EveryWrite mein kai threads: sab writes durable (reopen par sab maujood), aur sync_all writes se kam.
+#[test]
+fn group_commit_shares_fsyncs_between_concurrent_writers() {
+    let dir = tempdir().unwrap();
+    const THREADS: usize = 8;
+    const PER_THREAD: usize = 60;
+    let syncs = {
+        let options = DbOptions {
+            sync_mode: SyncMode::EveryWrite,
+            ..opts(usize::MAX)
+        };
+        let db = Arc::new(open(&dir, options));
+        let handles: Vec<_> = (0..THREADS)
+            .map(|t| {
+                let db = Arc::clone(&db);
+                std::thread::spawn(move || {
+                    for i in 0..PER_THREAD {
+                        db.put(b(&format!("t{t}-{i:04}")), b("v")).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        db.stats().group_syncs
+    };
+    eprintln!(
+        "group commit: {syncs} syncs, {} writes",
+        THREADS * PER_THREAD
+    );
+    assert!(syncs >= 1);
+    assert!(
+        syncs < (THREADS * PER_THREAD / 2) as u64,
+        "{syncs} syncs {} writes ke liye: group commit ne kuch baanta hi nahi",
+        THREADS * PER_THREAD
+    );
+    let db = open(&dir, opts(usize::MAX));
+    for t in 0..THREADS {
+        for i in 0..PER_THREAD {
+            assert_eq!(
+                db.get(format!("t{t}-{i:04}").as_bytes()).unwrap(),
+                Some(b("v"))
+            );
+        }
+    }
+}
+
+// Group commit ke saath rotation/flush (chhota memtable) bhi sahi: kuch gum nahi, restart ke baad bhi.
+#[test]
+fn group_commit_survives_rotation_and_reopen() {
+    let dir = tempdir().unwrap();
+    let options = DbOptions {
+        sync_mode: SyncMode::EveryWrite,
+        ..opts(2048)
+    };
+    {
+        let db = Arc::new(open(&dir, options));
+        let handles: Vec<_> = (0..4)
+            .map(|t| {
+                let db = Arc::clone(&db);
+                std::thread::spawn(move || {
+                    for i in 0..150 {
+                        db.put(b(&format!("t{t}-{i:04}")), b(&format!("value-{i}")))
+                            .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    }
+    let db = open(&dir, options);
+    for t in 0..4 {
+        for i in 0..150 {
+            assert_eq!(
+                db.get(format!("t{t}-{i:04}").as_bytes()).unwrap(),
+                Some(b(&format!("value-{i}")))
+            );
+        }
+    }
+}
+
+// Cache band (0 bytes) ho tab bhi sab sahi.
+#[test]
+fn db_works_with_block_cache_disabled() {
+    let dir = tempdir().unwrap();
+    let options = DbOptions {
+        block_cache_bytes: 0,
+        ..opts(1024)
+    };
+    let db = open(&dir, options);
+    for i in 0..500u32 {
+        db.put(b(&format!("k{i:04}")), b("v")).unwrap();
+    }
+    db.flush().unwrap();
+    db.compact().unwrap();
+    assert_eq!(db.get(b"k0250").unwrap(), Some(b("v")));
+    assert_eq!(live_scan(&db).len(), 500);
 }

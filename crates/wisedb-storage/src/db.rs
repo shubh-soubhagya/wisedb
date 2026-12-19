@@ -26,7 +26,7 @@
 
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
@@ -34,6 +34,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crate::batch::{BatchOp, WriteBatch};
+use crate::cache::BlockCache;
 use crate::engine::{Engine, Key, ScanIter, Value};
 use crate::error::{Result, StorageError};
 use crate::filter::{CompactionFilter, CompactionSession};
@@ -43,7 +44,7 @@ use crate::memtable::{Entry, MemTable, MemTableCursor};
 use crate::merge::{EntryResult, MergeIterator};
 use crate::sstable::{write_memtable_with, SsTableBuilder, SsTableOptions};
 use crate::sstable_reader::SsTable;
-use crate::wal::{replay_prefix, SyncMode, Wal, WalRecord};
+use crate::wal::{encode_record, replay_prefix, SyncMode, Wal, WalRecord};
 
 /// Manifest file ka naam.
 const MANIFEST_FILE: &str = "MANIFEST";
@@ -64,6 +65,8 @@ pub struct DbOptions {
     pub sync_mode: SyncMode,
     /// SSTable ke settings (block size, bloom).
     pub sstable: SsTableOptions,
+    /// Decoded data blocks ka shared cache (bytes). Default 32 MiB; 0 = cache band.
+    pub block_cache_bytes: usize,
     /// L0 mein itne se **zyada** tables ho jaayein to L0 -> L1 compaction chalti hai. Default 4. Kam se kam 1.
     pub l0_compaction_trigger: usize,
     /// Compaction ki output files ka lakshya size (bytes). Default 8 MiB.
@@ -77,6 +80,7 @@ impl Default for DbOptions {
             max_immutables: 2,
             sync_mode: SyncMode::EveryWrite,
             sstable: SsTableOptions::default(),
+            block_cache_bytes: 32 * 1024 * 1024,
             l0_compaction_trigger: 4,
             target_file_size: 8 * 1024 * 1024,
         }
@@ -94,6 +98,8 @@ pub struct DbStats {
     pub l0_table_ids: Vec<u64>,
     /// Live L1 SSTable ke file ids, key order mein (chhoti keys pehle).
     pub l1_table_ids: Vec<u64>,
+    /// `EveryWrite` mein group commit ke kitne `sync_all` chale (writes se kam hone chahiye jab kai writers hon).
+    pub group_syncs: u64,
 }
 
 // Ek frozen MemTable aur wo WAL jisme uska data hai.
@@ -132,6 +138,32 @@ struct LsmState {
 struct WriteState {
     wal: Wal,
     wal_id: u64,
+    // Is write ka sequence number (group commit mein "kahan tak durable" batane ke liye).
+    next_seq: u64,
+}
+
+// Group commit ki saanjhi state: `EveryWrite` mein kai writers ek hi `sync_all` baantte hain.
+//
+// Writer `write` lock ke andar record ko **memory ke `pending` buffer** mein daalta hai (file I/O nahi) aur `appended`
+// badhata hai, lock chhodta hai, phir `synced >= seq` hone tak intezaar karta hai. Jo pehle aaye wo "leader" banta
+// hai: poora `pending` ek `write_all` + ek `sync_all` se disk par, bina kisi lock ke. Is dauran doosre writers agle
+// `pending` mein daalte rehte hain (unhe file I/O ka intezaar nahi), aur agla leader unhe ek saath sync karta hai.
+// (File I/O ke dauran append rokne se batching khatam ho jaati: pehle try mein wahi hua tha.)
+struct Group {
+    // Abhi tak file mein na gaye records ke bytes (agle leader ke liye).
+    pending: Vec<u8>,
+    // Ab tak (pending samet) WAL mein daale gaye records ka aakhri seq.
+    appended: u64,
+    // Is seq tak ke sab records disk par pakke hain.
+    synced: u64,
+    // Koi leader abhi sync_all chala raha hai.
+    syncing: bool,
+    // Abhi ke WAL ka handle (rotation par badalta hai).
+    handle: Arc<File>,
+    // Ab tak kitni baar leader ne sync_all chalaya.
+    sync_calls: u64,
+    // Sync fail hua to wajah (sticky: fsync error ke baad data par bharosa nahi).
+    err: Option<String>,
 }
 
 // Saare threads (writers, readers, flusher) ki saanjhi cheezein.
@@ -148,6 +180,11 @@ struct Inner {
     flush_lock: Mutex<()>,
     flush_cv: Condvar,
     manifest: Mutex<Manifest>,
+    // Group commit ki state aur uska signal.
+    group: Mutex<Group>,
+    group_cv: Condvar,
+    // Shared block cache (band ho to `None`).
+    cache: Option<Arc<BlockCache>>,
     // Ek waqt par ek hi compaction (flusher ka ya `Db::compact` ka).
     compaction: Mutex<()>,
     // Upar ki layer (MVCC) ka compaction niyam, agar laga ho.
@@ -173,6 +210,12 @@ fn sst_path(dir: &Path, id: u64) -> PathBuf {
 // "000012.wal" jaise naam se 12 nikalta hai (extension match hone par).
 fn parse_id(name: &str, ext: &str) -> Option<u64> {
     name.strip_suffix(ext)?.parse().ok()
+}
+
+fn sync_failed(msg: &str) -> StorageError {
+    StorageError::Io(io::Error::other(format!(
+        "WAL sync fail ho chuka hai: {msg}"
+    )))
 }
 
 fn poisoned(what: &str) -> StorageError {
@@ -215,7 +258,7 @@ fn acquire_lock(dir: &Path) -> Result<File> {
 }
 
 // Ek SSTable kholo, aur file na ho to saaf Corruption batao (manifest kehta hai honi chahiye).
-fn open_table(dir: &Path, id: u64) -> Result<Arc<TableHandle>> {
+fn open_table(dir: &Path, id: u64, cache: &Option<Arc<BlockCache>>) -> Result<Arc<TableHandle>> {
     let path = sst_path(dir, id);
     if !path.exists() {
         return Err(StorageError::Corruption(format!(
@@ -225,7 +268,10 @@ fn open_table(dir: &Path, id: u64) -> Result<Arc<TableHandle>> {
     }
     Ok(Arc::new(TableHandle {
         id,
-        table: Arc::new(SsTable::open(&path)?),
+        table: Arc::new(match cache {
+            Some(cache) => SsTable::open_cached(&path, Arc::clone(cache), id)?,
+            None => SsTable::open(&path)?,
+        }),
     }))
 }
 
@@ -320,7 +366,23 @@ impl Inner {
             ws = self.wait_space(ws)?;
         }
         // WAL fail hua to `?` yahin lauta dega aur MemTable chhua bhi nahi jaayega.
-        ws.wal.append(record)?;
+        // EveryWrite mein sync yahan nahi: lock chhodne ke baad group commit mein (kai writers ek sync baantte hain).
+        let group_commit = self.options.sync_mode == SyncMode::EveryWrite;
+        let seq = ws.next_seq + 1;
+        if group_commit {
+            // Sirf encode + buffer mein; file mein likhna aur sync leader ka kaam hai. Pehle ka koi sticky error ho
+            // to yahin (MemTable chhue bina) Err.
+            let bytes = encode_record(record)?;
+            let mut g = self.lock_group();
+            if let Some(msg) = &g.err {
+                return Err(sync_failed(msg));
+            }
+            g.pending.extend_from_slice(&bytes);
+            g.appended = seq;
+        } else {
+            ws.wal.append(record)?;
+        }
+        ws.next_seq = seq;
         // Hum `write` lock pakde hain, isliye jo MemTable abhi active hai wahi rotation tak active rahega.
         let state = self.snapshot();
         apply_record(&state.memtable, record);
@@ -331,20 +393,110 @@ impl Inner {
                 self.set_error(&e);
             }
         }
+        // Lock chhodo (doosre writers likh sakein) aur phir durable hone ka intezaar.
+        drop(ws);
+        if group_commit {
+            self.wait_durable(seq)?;
+        }
         Ok(())
+    }
+
+    fn lock_group(&self) -> MutexGuard<'_, Group> {
+        self.group.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    // `seq` tak ke records disk par pakke hone tak ruko. Koi leader nahi chal raha to khud leader bano.
+    fn wait_durable(&self, seq: u64) -> Result<()> {
+        let mut g = self.lock_group();
+        loop {
+            if let Some(msg) = &g.err {
+                return Err(sync_failed(msg));
+            }
+            if g.synced >= seq {
+                return Ok(());
+            }
+            if g.syncing {
+                // Follower: leader ke sync ka intezaar (timeout: notification chhoot bhi jaaye to khud dekh lo).
+                g = self.wait_group(g);
+            } else {
+                g = self.lead(g);
+            }
+        }
+    }
+
+    fn wait_group<'a>(&self, g: MutexGuard<'a, Group>) -> MutexGuard<'a, Group> {
+        self.group_cv
+            .wait_timeout(g, WAIT_SLICE)
+            .unwrap_or_else(PoisonError::into_inner)
+            .0
+    }
+
+    // Leader ka kaam: abhi tak ka `pending` ek write_all + ek sync_all se disk par. I/O ke dauran group lock chhoda
+    // hota hai, to doosre writers agle batch mein daalte rehte hain. Error sticky `g.err` mein jaata hai.
+    fn lead<'a>(&'a self, mut g: MutexGuard<'a, Group>) -> MutexGuard<'a, Group> {
+        g.syncing = true;
+        let batch = std::mem::take(&mut g.pending);
+        let target = g.appended;
+        let handle = Arc::clone(&g.handle);
+        drop(g);
+        let result = (|| -> io::Result<()> {
+            // `&File` par Write: handle append mode mein khula hai, to ye hamesha file ke aakhir par likhta hai.
+            (&*handle).write_all(&batch)?;
+            handle.sync_all()
+        })();
+        let mut g = self.lock_group();
+        g.syncing = false;
+        g.sync_calls += 1;
+        match result {
+            Ok(()) => g.synced = g.synced.max(target),
+            Err(e) => {
+                let err = StorageError::Io(e);
+                g.err = Some(err.to_string());
+                self.set_error(&err);
+            }
+        }
+        self.group_cv.notify_all();
+        g
+    }
+
+    // Abhi tak ke saare records disk par pakke karo (caller `write` lock pakde hai, to naye records nahi aa rahe).
+    fn drain(&self, ws: &mut WriteState) -> Result<()> {
+        if self.options.sync_mode != SyncMode::EveryWrite {
+            return ws.wal.sync();
+        }
+        let mut g = self.lock_group();
+        while g.syncing {
+            g = self.wait_group(g);
+        }
+        if g.pending.is_empty() && g.synced >= g.appended && g.err.is_none() {
+            return Ok(());
+        }
+        let g = self.lead(g);
+        match &g.err {
+            Some(msg) => Err(sync_failed(msg)),
+            None => Ok(()),
+        }
     }
 
     // Active MemTable ko freeze karo, naya MemTable + naya WAL shuru karo, aur flusher ko jagao.
     // Caller `write` lock pakde hona chahiye.
     fn rotate(&self, ws: &mut WriteState) -> Result<()> {
         // Purana WAL disk par pakka karo: uske baad koi "ched" nahi rehna chahiye jab naya WAL shuru ho.
-        ws.wal.sync()?;
+        // (Group commit mein pending records bhi: unhe purane WAL mein hi jaana hai.)
+        self.drain(ws)?;
         let new_id = self.alloc_id();
         let new_wal = Wal::open(&wal_path(&self.dir, new_id), self.options.sync_mode)?;
         sync_dir(&self.dir)?;
         // Purana Wal yahin drop hota hai (file handle band), Windows par baad mein delete ho sake.
         let old_id = std::mem::replace(&mut ws.wal_id, new_id);
+        let new_handle = Arc::new(new_wal.clone_file()?);
         drop(std::mem::replace(&mut ws.wal, new_wal));
+        // Group commit: purana WAL upar sync ho chuka, to ab tak ke saare records durable; handle naye WAL ka.
+        {
+            let mut g = self.lock_group();
+            g.handle = new_handle;
+        }
+        self.group_cv.notify_all();
 
         self.update_state(|current| {
             let mut immutables = Vec::with_capacity(current.immutables.len() + 1);
@@ -376,7 +528,7 @@ impl Inner {
         let id = self.alloc_id();
         let path = sst_path(&self.dir, id);
         write_memtable_with(&imm.mem, &path, self.options.sstable)?;
-        let table = open_table(&self.dir, id)?;
+        let table = open_table(&self.dir, id, &self.cache)?;
 
         // 2. Manifest: table jodo + wo WAL bekaar karo jinka data ab SSTable mein hai. `min_log` = bache hue
         //    sabse purane MemTable ka WAL. (Snapshot purana ho sakta hai, par tab bhi ye sirf kam-ya-barabar
@@ -657,7 +809,7 @@ impl Inner {
         let path = sst_path(&self.dir, id);
         builder.finish(&path)?;
         // Kholne se pehle list mein dalna padega taaki open fail par bhi file hat sake: isliye pehle handle.
-        match open_table(&self.dir, id) {
+        match open_table(&self.dir, id, &self.cache) {
             Ok(handle) => {
                 outputs.push(handle);
                 Ok(())
@@ -710,6 +862,9 @@ impl Db {
         fs::create_dir_all(&dir)?;
         let lock = acquire_lock(&dir)?;
         let (mut manifest, mstate) = Manifest::open(&dir.join(MANIFEST_FILE))?;
+        // Saari tables ke beech ek hi block cache.
+        let cache = (options.block_cache_bytes > 0)
+            .then(|| Arc::new(BlockCache::new(options.block_cache_bytes)));
 
         // Directory mein padi files gino: ids aur adhoori (.tmp) files.
         let mut sst_ids = BTreeSet::new();
@@ -740,8 +895,8 @@ impl Db {
         let mut l1: Vec<Arc<TableHandle>> = Vec::new();
         for (&id, &level) in mstate.tables.iter().rev() {
             match level {
-                0 => l0.push(open_table(&dir, id)?),
-                1 => l1.push(open_table(&dir, id)?),
+                0 => l0.push(open_table(&dir, id, &cache)?),
+                1 => l1.push(open_table(&dir, id, &cache)?),
                 _ => {
                     return Err(StorageError::Corruption(format!(
                         "table {id} level {level} par hai, par sirf level 0 aur 1 supported hain"
@@ -793,7 +948,7 @@ impl Db {
             if !recovered.is_empty() {
                 let id = next_file_id.fetch_add(1, Ordering::SeqCst);
                 write_memtable_with(&recovered, &sst_path(&dir, id), options.sstable)?;
-                l0.insert(0, open_table(&dir, id)?);
+                l0.insert(0, open_table(&dir, id, &cache)?);
                 edit.add_tables.push((id, 0));
             }
             edit.next_file_id = Some(next_file_id.load(Ordering::SeqCst));
@@ -816,14 +971,26 @@ impl Db {
                 l0,
                 l1,
             })),
+            group: Mutex::new(Group {
+                pending: Vec::new(),
+                appended: 0,
+                synced: 0,
+                syncing: false,
+                sync_calls: 0,
+                handle: Arc::new(wal.clone_file()?),
+                err: None,
+            }),
+            group_cv: Condvar::new(),
             write: Mutex::new(WriteState {
                 wal,
                 wal_id: new_wal_id,
+                next_seq: 0,
             }),
             space_cv: Condvar::new(),
             flush_lock: Mutex::new(()),
             flush_cv: Condvar::new(),
             manifest: Mutex::new(manifest),
+            cache,
             compaction: Mutex::new(()),
             filter: RwLock::new(None),
             next_file_id,
@@ -853,7 +1020,8 @@ impl Db {
 
     /// WAL ko abhi disk par pakka karta hai (`SyncMode::OsDecides` / `EveryN` mein haath se durability ke liye).
     pub fn sync(&self) -> Result<()> {
-        self.inner.lock_write()?.wal.sync()
+        let mut ws = self.inner.lock_write()?;
+        self.inner.drain(&mut ws)
     }
 
     /// Active MemTable ko freeze karke SSTable mein flush karta hai aur flush hone tak ruka rehta hai.
@@ -885,6 +1053,7 @@ impl Db {
             immutable_memtables: state.immutables.len(),
             l0_table_ids: state.l0.iter().map(|t| t.id).collect(),
             l1_table_ids: state.l1.iter().map(|t| t.id).collect(),
+            group_syncs: self.inner.lock_group().sync_calls,
         }
     }
 
