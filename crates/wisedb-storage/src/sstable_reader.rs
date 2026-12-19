@@ -16,10 +16,12 @@
 //! Saare methods `&self` lete hain aur file ko *positional read* se padhte hain (seek nahi), isliye
 //! `Arc<SsTable>` ko kai threads bina lock ke share kar sakte hain.
 
+use std::borrow::Borrow;
 use std::fs::File;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use bytes::Bytes;
 
@@ -178,6 +180,52 @@ fn parse_index(payload: &[u8], index_offset: u64) -> Result<(Vec<BlockMeta>, Byt
     Ok((index, last_key))
 }
 
+// `range`/`iter` ka saanjha hissa. Shuru mein hi pata chal jaaye ki kuch nahi milega to iterator khatam.
+fn scan_table<T: Borrow<SsTable>>(
+    table: T,
+    start: Option<Bytes>,
+    end: Option<Bytes>,
+) -> SsTableIter<T> {
+    let mut it = SsTableIter {
+        table,
+        start,
+        end,
+        next_block: 0,
+        block: Vec::new(),
+        pos: 0,
+        done: false,
+    };
+    let t: &SsTable = it.table.borrow();
+    // Khaali table.
+    if t.index.is_empty() {
+        it.done = true;
+        return it;
+    }
+    // Ulti ya khaali range.
+    if let (Some(s), Some(e)) = (&it.start, &it.end) {
+        if s >= e {
+            it.done = true;
+            return it;
+        }
+    }
+    // start table ki sabse badi key ke baad hai: kuch nahi milega.
+    if let Some(s) = &it.start {
+        if s[..] > t.last_key[..] {
+            it.done = true;
+            return it;
+        }
+        // Seedha us block se shuru karo jisme start ho sakti hai (pehle ke blocks padhne ki zaroorat nahi).
+        it.next_block = t.block_for(s).unwrap_or(0);
+    }
+    // end table ki sabse chhoti key se pehle (ya barabar) hai: kuch nahi milega.
+    if let Some(e) = &it.end {
+        if e[..] <= t.index[0].first_key[..] {
+            it.done = true;
+        }
+    }
+    it
+}
+
 /// Ek khuli, padhne ke liye taiyaar SSTable.
 #[derive(Debug)]
 pub struct SsTable {
@@ -294,57 +342,38 @@ impl SsTable {
     /// `start` (inclusive) se `end` (exclusive) tak ki entries sorted order mein (tombstones samet).
     ///
     /// `start >= end` par khaali iterator. Ek ke baad ek block padhta hai, poori file ek saath nahi.
-    pub fn range(&self, start: &[u8], end: &[u8]) -> SsTableIter<'_> {
-        self.scan(
+    pub fn range(&self, start: &[u8], end: &[u8]) -> SsTableIter<&SsTable> {
+        scan_table(
+            self,
             Some(Bytes::copy_from_slice(start)),
             Some(Bytes::copy_from_slice(end)),
         )
     }
 
     /// Poori table sorted order mein (tombstones samet).
-    pub fn iter(&self) -> SsTableIter<'_> {
-        self.scan(None, None)
+    pub fn iter(&self) -> SsTableIter<&SsTable> {
+        scan_table(self, None, None)
     }
 
-    // `range` aur `iter` ka saanjha hissa. Shuru mein hi pata chal jaaye ki kuch nahi milega to iterator khatam.
-    fn scan(&self, start: Option<Bytes>, end: Option<Bytes>) -> SsTableIter<'_> {
-        let mut it = SsTableIter {
-            table: self,
-            start,
-            end,
-            next_block: 0,
-            block: Vec::new(),
-            pos: 0,
-            done: false,
-        };
-        // Khaali table.
-        if self.index.is_empty() {
-            it.done = true;
-            return it;
-        }
-        // Ulti ya khaali range.
-        if let (Some(s), Some(e)) = (&it.start, &it.end) {
-            if s >= e {
-                it.done = true;
-                return it;
-            }
-        }
-        // start table ki sabse badi key ke baad hai: kuch nahi milega.
-        if let Some(s) = &it.start {
-            if s[..] > self.last_key[..] {
-                it.done = true;
-                return it;
-            }
-            // Seedha us block se shuru karo jisme start ho sakti hai (pehle ke blocks padhne ki zaroorat nahi).
-            it.next_block = self.block_for(s).unwrap_or(0);
-        }
-        // end table ki sabse chhoti key se pehle (ya barabar) hai: kuch nahi milega.
-        if let Some(e) = &it.end {
-            if e[..] <= self.index[0].first_key[..] {
-                it.done = true;
-            }
-        }
-        it
+    /// `range`, par iterator table ko `Arc` se **apna bana leta hai** (kisi borrow se bandha nahi).
+    ///
+    /// KYON: `Db::scan` ka iterator `Db` ke borrow ke bina, aur flush/compaction ke baad bhi, chalna chahiye.
+    /// `Arc` table ko tab tak zinda rakhta hai jab tak iterator hai.
+    pub fn range_owned(
+        table: &Arc<SsTable>,
+        start: &[u8],
+        end: &[u8],
+    ) -> SsTableIter<Arc<SsTable>> {
+        scan_table(
+            Arc::clone(table),
+            Some(Bytes::copy_from_slice(start)),
+            Some(Bytes::copy_from_slice(end)),
+        )
+    }
+
+    /// `iter`, par `Arc` se apna banaya hua iterator (dekho `range_owned`).
+    pub fn iter_owned(table: &Arc<SsTable>) -> SsTableIter<Arc<SsTable>> {
+        scan_table(Arc::clone(table), None, None)
     }
 
     /// Saare blocks ko padhkar crc check karta hai, aur dekhta hai ki keys sorted hain aur ginti
@@ -441,14 +470,14 @@ impl SsTable {
     }
 }
 
-/// `SsTable::range` / `SsTable::iter` ka iterator. Ek ke baad ek block padhta hai.
+/// `SsTable::range` / `iter` (aur `_owned` roop) ka iterator. Ek ke baad ek block padhta hai.
 ///
 /// Har item `Result` hai kyunki padhte waqt disk error ya kharabi mil sakti hai. Pehle error ke baad
 /// iterator khatam ho jaata hai.
 #[derive(Debug)]
-pub struct SsTableIter<'a> {
-    // Jis table se padh rahe hain.
-    table: &'a SsTable,
+pub struct SsTableIter<T> {
+    // Jis table se padh rahe hain: `&SsTable` ya `Arc<SsTable>`.
+    table: T,
     // Jab tak start se chhoti keys mil rahi hain unhe chhodna hai; pehli badi key ke baad `None`.
     start: Option<Bytes>,
     // Ye aur isse badi keys par ruk jaana hai.
@@ -463,7 +492,7 @@ pub struct SsTableIter<'a> {
     done: bool,
 }
 
-impl Iterator for SsTableIter<'_> {
+impl<T: Borrow<SsTable>> Iterator for SsTableIter<T> {
     type Item = Result<(Bytes, Entry)>;
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -473,11 +502,11 @@ impl Iterator for SsTableIter<'_> {
             }
             // Abhi wala block khatam: agla block padho (ya table khatam).
             if self.pos >= self.block.len() {
-                if self.next_block >= self.table.index.len() {
+                if self.next_block >= self.table.borrow().index.len() {
                     self.done = true;
                     return None;
                 }
-                match self.table.read_block(self.next_block) {
+                match self.table.borrow().read_block(self.next_block) {
                     Ok(block) => {
                         self.block = block;
                         self.pos = 0;
