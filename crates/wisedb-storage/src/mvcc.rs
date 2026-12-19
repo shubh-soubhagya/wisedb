@@ -20,12 +20,17 @@
 //! # Seemayein
 //! Purane versions abhi kabhi nahi hatte (compaction version-unaware hai). Garbage collection Day 11 mein, watermark ke saath.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
 use bytes::Bytes;
 
 use crate::batch::{BatchOp, WriteBatch};
 use crate::db::Db;
 use crate::engine::{Engine, ScanIter, Value};
 use crate::error::{Result, StorageError};
+use crate::filter::{CompactionFilter, CompactionSession};
+use crate::memtable::Entry;
 
 /// Ek logical timestamp. Bada ts = baad ka. Koi bhi `u64` valid hai.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -142,6 +147,9 @@ fn decode_value(stored: &Bytes) -> Result<Option<Value>> {
 /// `Db` ke upar multi-version layer.
 pub struct MvccDb {
     db: Db,
+    // GC watermark: is ts se purane, ab kisi ko na dikhne wale versions compaction hata sakti hai.
+    // 0 (default) = kuch nahi hatta. Transaction layer ise chalte transactions ke hisaab se badhati hai.
+    watermark: Arc<AtomicU64>,
 }
 
 impl std::fmt::Debug for MvccDb {
@@ -153,7 +161,26 @@ impl std::fmt::Debug for MvccDb {
 impl MvccDb {
     /// Ek khule `Db` ko MVCC wrapper deta hai. Us `Db` mein sirf MVCC keys honi chahiye.
     pub fn new(db: Db) -> Self {
-        Self { db }
+        let watermark = Arc::new(AtomicU64::new(0));
+        // Compaction ko MVCC ka niyam sikhao.
+        db.set_compaction_filter(Arc::new(MvccGc {
+            watermark: Arc::clone(&watermark),
+        }));
+        Self { db, watermark }
+    }
+
+    /// GC watermark set karta hai: `ts <= watermark` par har key ka sirf sabse naya version (aur wo bhi
+    /// delete ho to nahi) rakha jaata hai, compaction ke dauran.
+    ///
+    /// **Zimmedari caller ki:** `get_at` / `scan_at` jo `read_ts < watermark` par hon unka jawab adhoora ho sakta hai.
+    /// `wisedb-txn` ise chalte transactions ke sabse purane `read_ts` par rakhta hai. Watermark peeche nahi jaana chahiye.
+    pub fn set_gc_watermark(&self, watermark: Ts) {
+        self.watermark.store(watermark.0, Ordering::SeqCst);
+    }
+
+    /// Abhi ka GC watermark.
+    pub fn gc_watermark(&self) -> Ts {
+        Ts(self.watermark.load(Ordering::SeqCst))
     }
 
     /// `dir` mein `Db` kholkar wrap karta hai.
@@ -209,6 +236,71 @@ impl MvccEngine for MvccDb {
             }
         }
         self.db.write_batch(out)
+    }
+}
+
+// MVCC ka compaction niyam.
+struct MvccGc {
+    watermark: Arc<AtomicU64>,
+}
+
+impl CompactionFilter for MvccGc {
+    fn expand_range(&self, lo: &[u8], hi: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        // `lo` ki user key ke sabse naye version se `hi` ki user key ke sabse purane version ke baad tak.
+        // Format samajh na aaye to range jaisi hai waisi (compaction galat nahi hoti, bas kam GC).
+        let new_lo = match decode_key(lo) {
+            Ok((user, _)) => encode_key(&user, Ts(u64::MAX)),
+            Err(_) => lo.to_vec(),
+        };
+        let new_hi = match decode_key(hi) {
+            Ok((user, _)) => after_versions(&user),
+            Err(_) => hi.to_vec(),
+        };
+        (new_lo, new_hi)
+    }
+
+    fn begin(&self) -> Box<dyn CompactionSession> {
+        // Watermark compaction shuru hone par ek baar padho: beech mein badhe to agli compaction mein dikhega.
+        Box::new(GcSession {
+            watermark: self.watermark.load(Ordering::SeqCst),
+            current_key: None,
+            resolved: false,
+        })
+    }
+}
+
+// Ek compaction ka MVCC niyam. Entries user key ke hisaab se aati hain, har key ke naye version pehle.
+struct GcSession {
+    watermark: u64,
+    // Jis user key ke versions abhi aa rahe hain.
+    current_key: Option<Vec<u8>>,
+    // Is key ka "sabse naya version jo watermark par ya usse purana ho" mil chuka.
+    resolved: bool,
+}
+
+impl CompactionSession for GcSession {
+    fn keep(&mut self, key: &[u8], entry: &Entry) -> Result<bool> {
+        let (user, ts) = decode_key(key)?;
+        if self.current_key.as_deref() != Some(&user[..]) {
+            self.current_key = Some(user);
+            self.resolved = false;
+        }
+        // Watermark ke upar ke versions: koi chalta reader inhe dekh sakta hai, sab rakho.
+        if ts.0 > self.watermark {
+            return Ok(true);
+        }
+        // Watermark par ya neeche: pehla (sabse naya) woh version hai jo har reader (read_ts >= watermark)
+        // ko is key ke liye dikhta hai. Usse purane sab bekaar.
+        if self.resolved {
+            return Ok(false);
+        }
+        self.resolved = true;
+        // Wo sabse naya version tombstone ho to key is point par "nahi hai": use bhi hata do (purane sab pehle
+        // hi hat chuke, aur `expand_range` ne pakka kiya ki koi purana version kahin aur nahi bacha).
+        match entry {
+            Entry::Put(stored) => Ok(!matches!(stored.first(), Some(&TAG_DELETE))),
+            Entry::Delete => Ok(false),
+        }
     }
 }
 
