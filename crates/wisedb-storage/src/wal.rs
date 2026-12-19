@@ -31,6 +31,7 @@ use std::path::Path;
 use bytes::Bytes;
 
 use crate::batch::{BatchOp, WriteBatch};
+use crate::codec::{le_u32, Reader};
 use crate::error::{Result, StorageError};
 
 // Header ka size: crc (4) + len (4) + type (1) = 9 bytes.
@@ -149,57 +150,6 @@ pub fn encode_record(record: &WalRecord) -> Result<Vec<u8>> {
     let crc = crc32fast::hash(&frame[4..]);
     frame[0..4].copy_from_slice(&crc.to_le_bytes());
     Ok(frame)
-}
-
-// 4 bytes ko little-endian u32 padho. Caller guarantee karta hai ki `b` mein kam se kam 4 bytes hain.
-fn le_u32(b: &[u8]) -> u32 {
-    u32::from_le_bytes([b[0], b[1], b[2], b[3]])
-}
-
-// Payload padhne wala chhota cursor: har padhai pehle check karti hai ki bytes bache hain ya nahi.
-struct Reader<'a> {
-    // Poora payload.
-    buf: &'a [u8],
-    // Ab tak kitna padh liya.
-    pos: usize,
-}
-
-impl<'a> Reader<'a> {
-    fn new(buf: &'a [u8]) -> Self {
-        Self { buf, pos: 0 }
-    }
-
-    // Agle `n` bytes deta hai, ya Corruption agar itne bache hi nahi.
-    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
-        // checked_add: bahut bada `n` ho to overflow par panic na ho.
-        let end = self
-            .pos
-            .checked_add(n)
-            .filter(|&end| end <= self.buf.len())
-            .ok_or_else(|| StorageError::Corruption("WAL record payload adhoora hai".into()))?;
-        let slice = &self.buf[self.pos..end];
-        self.pos = end;
-        Ok(slice)
-    }
-
-    fn u8(&mut self) -> Result<u8> {
-        Ok(self.take(1)?[0])
-    }
-
-    fn u32(&mut self) -> Result<u32> {
-        Ok(le_u32(self.take(4)?))
-    }
-
-    // Length-prefixed bytes: pehle u32 length, phir utne bytes.
-    fn bytes(&mut self) -> Result<Bytes> {
-        let n = self.u32()? as usize;
-        Ok(Bytes::copy_from_slice(self.take(n)?))
-    }
-
-    // Poora payload padh liya gaya ya kuch bacha hua hai?
-    fn is_done(&self) -> bool {
-        self.pos == self.buf.len()
-    }
 }
 
 // Type byte aur payload se `WalRecord` banata hai. Ye tabhi bulaya jaata hai jab crc sahi nikla,

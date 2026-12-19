@@ -2,22 +2,28 @@
 
 // Saare modules private; bahar wale sirf neeche ke re-exports use karenge.
 mod batch;
+mod bloom;
+mod codec;
 mod db;
 mod engine;
 mod error;
 mod memtable;
 mod sstable;
+mod sstable_reader;
 mod wal;
 
 // Public API: crate ke bahar se `wisedb_storage::MemTable`, `Db`, `Wal`, ... milenge.
 pub use batch::{BatchOp, WriteBatch};
+pub use bloom::Bloom;
 pub use db::{Db, WAL_FILE_NAME};
 pub use engine::{Engine, Key, Value};
 pub use error::{Result, StorageError};
 pub use memtable::{Entry, MemTable};
 pub use sstable::{
-    write_memtable, BlockMeta, SsTableBuilder, SsTableInfo, BLOCK_SIZE, FOOTER_LEN, MAGIC,
+    write_memtable, write_memtable_with, BlockMeta, SsTableBuilder, SsTableInfo, SsTableOptions,
+    BLOCK_SIZE, CRC_LEN, DEFAULT_BLOOM_BITS_PER_KEY, FOOTER_LEN, MAGIC,
 };
+pub use sstable_reader::{SsTable, SsTableIter};
 pub use wal::{
     decode_record, encode_record, replay, replay_prefix, Decoded, ReplayOutcome, SyncMode, Wal,
     WalRecord,

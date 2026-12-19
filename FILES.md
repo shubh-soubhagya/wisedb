@@ -35,6 +35,9 @@ wisedb/
             ├── memtable.rs
             ├── wal.rs
             ├── sstable.rs
+            ├── sstable_reader.rs
+            ├── bloom.rs
+            ├── codec.rs
             └── db.rs
 ```
 
@@ -65,11 +68,14 @@ Docs intent ke hisaab se folders mein baante gaye hain. Index: [docs/README.md](
 | [docs/concepts/atomics-and-ordering.md](docs/concepts/atomics-and-ordering.md) | Interior mutability, `AtomicUsize`, `Ordering::Relaxed`. | Concurrency ke concepts Rust seekhte waqt aksar uljhate hain. |
 | [docs/concepts/bytes-and-lifetimes.md](docs/concepts/bytes-and-lifetimes.md) | `Bytes` ka cheap clone, `impl Iterator + 'a`, `RangeBounds` ki gotcha. | Lifetimes aur iterators ka asli udaharan. |
 | [docs/concepts/wal-and-fsync.md](docs/concepts/wal-and-fsync.md) | WAL, `flush` vs `sync_all`, `SyncMode`, crc32, torn write, batch atomicity, Mutex vs lock-free. | Durability ke concepts ek jagah, simple bhasha mein. |
-| [docs/concepts/sstable-layout.md](docs/concepts/sstable-layout.md) | SSTable file layout: data blocks, index, bloom, footer, magic. | Disk format ek jagah likha rahe. |
+| [docs/concepts/sstable-layout.md](docs/concepts/sstable-layout.md) | SSTable file layout (v2): data blocks, index, bloom, footer, checksums, magic. | Disk format ek jagah likha rahe. |
+| [docs/concepts/bloom-filter.md](docs/concepts/bloom-filter.md) | Bloom filter kya hai, false positive, double hashing, stable hash. | "Nahi hai" ka jawab disk padhe bina. |
 | [docs/daily-log/day-04-sstable-writer.md](docs/daily-log/day-04-sstable-writer.md) | Day 4 ka kaam: writer, tests, plan se alag baatein, Day 5 ke notes. | Roz ka record. |
+| [docs/daily-log/day-05-sstable-reader-bloom.md](docs/daily-log/day-05-sstable-reader-bloom.md) | Day 5 ka kaam: reader, bloom, plan se aage ke best practices, edge-case tests, Day 6 ke notes. | Roz ka record. |
 | [docs/daily-log/day-02-memtable.md](docs/daily-log/day-02-memtable.md) | Day 2 ka kaam: steps, tests, error aur fix. | Roz ka record, taaki kal kaam wahin se shuru ho. |
 | [docs/daily-log/day-03-wal.md](docs/daily-log/day-03-wal.md) | Day 3 ka kaam: Day 1 ke chhoote hue kaam, WAL, tests, Day 4 ke notes. | Roz ka record. |
 | [docs/decisions/0001-crate-name-wisedb-storage.md](docs/decisions/0001-crate-name-wisedb-storage.md) | Crate rename ka faisla aur wajah. | Faisle ke peeche ka context kho na jaaye. |
+| [docs/decisions/0003-sstable-format-v2.md](docs/decisions/0003-sstable-format-v2.md) | SSTable v2: checksums, last_key, stable hash, positional reads, aur jo nahi kiya. | Plan se alag faislon ki wajah. |
 | [docs/decisions/0002-wal-design-choices.md](docs/decisions/0002-wal-design-choices.md) | WAL ke design faisle: torn tukda kaatna, har append par flush, lock ka daayra, seemayein. | Jo cheezein code se nahi dikhtin (kyun aisa, aur kya nahi hota) unka record. |
 
 ## crates/
@@ -80,14 +86,17 @@ Docs intent ke hisaab se folders mein baante gaye hain. Index: [docs/README.md](
 
 | File | Kaam | Kyun hai |
 |---|---|---|
-| [Cargo.toml](crates/wisedb-storage/Cargo.toml) | Crate ka manifest. Dependencies `.workspace = true` se root se aati hain: `bytes`, `crc32fast`, `crossbeam-skiplist`, `thiserror`; sirf tests ke liye `proptest`, `tempfile`. | Cargo ko batata hai ki crate ko kya chahiye. Versions root mein tay hain. |
+| [Cargo.toml](crates/wisedb-storage/Cargo.toml) | Crate ka manifest. Dependencies `.workspace = true` se root se aati hain: `bytes`, `crc32fast`, `crossbeam-skiplist`, `thiserror`, `xxhash-rust`; sirf tests ke liye `proptest`, `tempfile`. | Cargo ko batata hai ki crate ko kya chahiye. Versions root mein tay hain. |
 | [src/lib.rs](crates/wisedb-storage/src/lib.rs) | Crate ka entry point. Modules jodta hai aur public API `pub use` se deta hai. | Yahan se tay hota hai ki bahar se kya dikhega aur kya andar chhupa rahega. |
 | [src/error.rs](crates/wisedb-storage/src/error.rs) | `StorageError { Io, Corruption }` aur `Result<T>`. | Poora crate ek hi error type use kare, to `?` se errors aasani se aage jaate hain. |
 | [src/batch.rs](crates/wisedb-storage/src/batch.rs) | `BatchOp` aur `WriteBatch`: kai operations ki ordered list. | Kai writes ko ek unit ki tarah likhne ke liye (WAL mein ek record, atomic). |
 | [src/engine.rs](crates/wisedb-storage/src/engine.rs) | `Engine` trait (put, get, delete, scan, write_batch) aur `Key`/`Value` types. | Upar ki layers ek hi interface se baat karein, andar kaun sa engine hai ye unhe na pata ho. |
 | [src/memtable.rs](crates/wisedb-storage/src/memtable.rs) | In-memory sorted table (`SkipMap`): `Entry` (`Put`/`Delete` tombstone) aur `MemTable` (put, delete, get, range, iter, approx_size, is_empty, len), tests samet. | Naye writes pehle RAM mein jaate hain kyunki wo tez hai. Day 4 mein ise disk par SSTable ke roop mein flush kiya jaayega. |
 | [src/wal.rs](crates/wisedb-storage/src/wal.rs) | Write-Ahead Log: record format (crc32 + len + type + payload), `encode_record`/`decode_record`, `SyncMode`, `Wal` (append/sync), `replay`. | Crash par RAM ka data ud jaata hai. Har write pehle disk par log hoti hai, replay se MemTable wapas banta hai. |
-| [src/sstable.rs](crates/wisedb-storage/src/sstable.rs) | SSTable writer: `SsTableBuilder` (add/finish), `write_memtable`, file layout constants. | MemTable bhar jaane par uska sorted data disk par immutable file me jaata hai (Day 5 me reader aur bloom judenge). |
+| [src/sstable.rs](crates/wisedb-storage/src/sstable.rs) | SSTable writer: `SsTableBuilder` (add/finish), `SsTableOptions`, `write_memtable`, file layout constants. | MemTable bhar jaane par uska sorted data disk par immutable file me jaata hai, har hissa checksum ke saath. |
+| [src/sstable_reader.rs](crates/wisedb-storage/src/sstable_reader.rs) | `SsTable`: `open`, `get`, `range`, `iter`, `verify`; checksum-verified, bounds-checked, lock-free reads. | Disk se key dhoondhna: range -> bloom -> index -> ek block. |
+| [src/bloom.rs](crates/wisedb-storage/src/bloom.rs) | Bloom filter (`xxh3` hash, double hashing) aur uska disk format. | "Ye key is file mein nahi hai" ka jawab disk padhe bina. |
+| [src/codec.rs](crates/wisedb-storage/src/codec.rs) | Bounds-checked byte `Reader` (WAL aur SSTable dono use karte hain). | Kharab data par panic ki jagah `Corruption`; ek hi code do jagah. |
 | [src/db.rs](crates/wisedb-storage/src/db.rs) | `Db` = `Mutex<Wal>` + `MemTable`, `Engine` implement karta hai. `open` par WAL replay karta hai. | WAL aur MemTable ko jodkar pehla crash-safe engine. SSTable Day 4 mein judegi. |
 
 ## Jo repo mein nahi hai (par folder mein ban jaata hai)

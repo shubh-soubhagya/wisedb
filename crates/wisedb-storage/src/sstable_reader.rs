@@ -1,0 +1,1103 @@
+//! SSTable reader: `sstable.rs` ki likhi file ko kholta hai aur keys dhoondhta / scan karta hai.
+//!
+//! # Lookup ka rasta (`get`) aur har kadam KYON
+//! 1. **Key range**: key `[first_key, last_key]` ke bahar ho to turant `None` (disk nahi, bloom bhi nahi).
+//! 2. **Bloom filter**: "pakka nahi hai" ho to `None`, disk nahi padhte.
+//! 3. **Index par binary search**: sirf ek block chuno.
+//! 4. **Ek block padho** (~4 KB), crc check karo, usme dhoondho.
+//!
+//! Zyadatar lookups (jo keys is file mein nahi hain) kadam 1-2 par hi khatam ho jaate hain.
+//!
+//! # Safety
+//! File ko bharose ke laayak nahi maana jaata: har hissa crc se check hota hai, har length bounds-check
+//! hoti hai, aur kharab file par `Corruption` error aata hai (panic ya bada allocation nahi).
+//!
+//! # Threads
+//! Saare methods `&self` lete hain aur file ko *positional read* se padhte hain (seek nahi), isliye
+//! `Arc<SsTable>` ko kai threads bina lock ke share kar sakte hain.
+
+use std::fs::File;
+use std::io;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use bytes::Bytes;
+
+use crate::bloom::{key_hash, Bloom};
+use crate::codec::{le_u32, le_u64, Reader};
+use crate::error::{Result, StorageError};
+use crate::memtable::Entry;
+use crate::sstable::{BlockMeta, CRC_LEN, FOOTER_LEN, MAGIC, TAG_DELETE, TAG_PUT};
+
+#[cfg(not(any(unix, windows)))]
+compile_error!(
+    "SsTable reader sirf unix aur windows par supported hai (positional file read chahiye)"
+);
+
+// Ek entry ka minimum size: key_len (4) + tag (1) + val_len (4), khaali key aur value ke saath.
+const MIN_ENTRY_LEN: usize = 9;
+// Index ke ek record ka minimum size: key_len (4) + offset (8) + len (4), khaali first_key ke saath.
+const MIN_INDEX_RECORD_LEN: usize = 16;
+
+fn corruption(msg: impl Into<String>) -> StorageError {
+    StorageError::Corruption(msg.into())
+}
+
+// `offset` se `buf` bharne tak padho, file ka cursor chhue bina (isliye threads ek saath padh sakte hain).
+#[cfg(unix)]
+fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.read_exact_at(buf, offset)
+}
+
+// Windows ka `seek_read` ek baar mein kam bytes de sakta hai, isliye loop.
+#[cfg(windows)]
+fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    let mut done = 0;
+    while done < buf.len() {
+        let n = file.seek_read(&mut buf[done..], offset + done as u64)?;
+        if n == 0 {
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+        }
+        done += n;
+    }
+    Ok(())
+}
+
+// `read_exact_at`, par "file chhoti nikli" ko Corruption batata hai (open ke baad file kat gayi ho sakti hai).
+fn read_at(file: &File, buf: &mut [u8], offset: u64) -> Result<()> {
+    read_exact_at(file, buf, offset).map_err(|e| {
+        if e.kind() == io::ErrorKind::UnexpectedEof {
+            corruption("SSTable file apni jaankari se chhoti hai")
+        } else {
+            e.into()
+        }
+    })
+}
+
+// `buf` ke aakhri 4 bytes ko crc maan kar baaki par check karta hai; theek ho to crc hatakar payload lautata hai.
+fn strip_and_verify_crc(mut buf: Vec<u8>, what: &str) -> Result<Vec<u8>> {
+    if buf.len() < CRC_LEN {
+        return Err(corruption(format!("{what} crc se bhi chhota hai")));
+    }
+    let payload_len = buf.len() - CRC_LEN;
+    if crc32fast::hash(&buf[..payload_len]) != le_u32(&buf[payload_len..]) {
+        return Err(corruption(format!("{what} ka crc match nahi hua")));
+    }
+    buf.truncate(payload_len);
+    Ok(buf)
+}
+
+// Block ke andar ki ek entry, bina copy ke (block ke bytes ko borrow karti hai).
+struct RawEntry<'b> {
+    key: &'b [u8],
+    tag: u8,
+    value: &'b [u8],
+}
+
+impl RawEntry<'_> {
+    // Owned `Entry`: Put ki value ki copy, Delete mein kuch nahi.
+    fn to_entry(&self) -> Entry {
+        if self.tag == TAG_PUT {
+            Entry::Put(Bytes::copy_from_slice(self.value))
+        } else {
+            Entry::Delete
+        }
+    }
+}
+
+// Reader se ek entry padho aur uska format check karo.
+fn parse_entry<'b>(r: &mut Reader<'b>) -> Result<RawEntry<'b>> {
+    let key = r.len_prefixed()?;
+    let tag = r.u8()?;
+    let value = r.len_prefixed()?;
+    match tag {
+        TAG_PUT => {}
+        // Tombstone ki value hamesha khaali hoti hai.
+        TAG_DELETE if value.is_empty() => {}
+        TAG_DELETE => return Err(corruption("tombstone ke saath value hai")),
+        other => return Err(corruption(format!("anjaan entry tag {other}"))),
+    }
+    Ok(RawEntry { key, tag, value })
+}
+
+// Index block ka payload parse karke (blocks ki list, last_key) lautata hai. Har cheez ko validate karta hai.
+fn parse_index(payload: &[u8], index_offset: u64) -> Result<(Vec<BlockMeta>, Bytes)> {
+    let mut r = Reader::new(payload);
+    let count = r.u32()? as usize;
+    // Count itne records ke liye bytes hi nahi hain to galat hai. Ye check bade allocation se bachata hai.
+    if count > r.remaining() / MIN_INDEX_RECORD_LEN {
+        return Err(corruption("index ki count bytes se zyada hai"));
+    }
+    let mut index: Vec<BlockMeta> = Vec::with_capacity(count);
+    let mut expected_offset = 0u64;
+    for _ in 0..count {
+        let first_key = r.bytes()?;
+        let offset = r.u64()?;
+        let len = r.u32()?;
+        // Blocks bina gap ke, file ki shuruaat se ek ke baad ek hone chahiye.
+        if offset != expected_offset {
+            return Err(corruption("data blocks contiguous nahi hain"));
+        }
+        if (len as usize) < CRC_LEN + MIN_ENTRY_LEN {
+            return Err(corruption("data block bahut chhota hai"));
+        }
+        // first_keys strictly badhti honi chahiye, warna binary search galat hogi.
+        if let Some(prev) = index.last() {
+            if first_key <= prev.first_key {
+                return Err(corruption("index ki keys sorted nahi hain"));
+            }
+        }
+        expected_offset = offset
+            .checked_add(len as u64)
+            .ok_or_else(|| corruption("block offset overflow"))?;
+        index.push(BlockMeta {
+            first_key,
+            offset,
+            len,
+        });
+    }
+    // Aakhri data block index se theek pehle khatam hona chahiye.
+    if expected_offset != index_offset {
+        return Err(corruption("data blocks index_offset par khatam nahi hote"));
+    }
+    let last_key = r.bytes()?;
+    if !r.is_done() {
+        return Err(corruption("index block mein faltu bytes"));
+    }
+    match index.last() {
+        None if !last_key.is_empty() => return Err(corruption("khaali table mein last_key hai")),
+        Some(last_block) if last_key < last_block.first_key => {
+            return Err(corruption(
+                "last_key aakhri block ki first_key se chhoti hai",
+            ))
+        }
+        _ => {}
+    }
+    Ok((index, last_key))
+}
+
+/// Ek khuli, padhne ke liye taiyaar SSTable.
+#[derive(Debug)]
+pub struct SsTable {
+    // File handle (positional reads ke liye).
+    file: File,
+    // Saare data blocks ka index, RAM mein.
+    index: Vec<BlockMeta>,
+    // Table ki sabse badi key (khaali table mein khaali).
+    last_key: Bytes,
+    // Bloom filter, RAM mein.
+    bloom: Bloom,
+    // Footer mein likhi entries ki ginti.
+    entries: u64,
+    // File ka size.
+    file_size: u64,
+    // Ab tak disk se kitne data blocks padhe gaye (bloom/range ka fayda naapne ke liye).
+    block_reads: AtomicU64,
+}
+
+impl SsTable {
+    /// `path` ki SSTable kholta hai: footer, index aur bloom padhkar check karta hai.
+    ///
+    /// Data blocks yahan nahi padhe jaate (wo `get`/`range` par, ek-ek karke). Kisi bhi hisse mein
+    /// kharabi (galat magic, crc, offsets, sorted order) ho to `Err(Corruption)`.
+    pub fn open(path: &Path) -> Result<Self> {
+        let file = File::open(path)?;
+        let file_size = file.metadata()?.len();
+        if file_size < FOOTER_LEN as u64 {
+            return Err(corruption("file footer se bhi chhoti hai"));
+        }
+        // Footer: file ke aakhri 36 bytes.
+        let footer_start = file_size - FOOTER_LEN as u64;
+        let mut footer = [0u8; FOOTER_LEN];
+        read_at(&file, &mut footer, footer_start)?;
+        // Layout: index_offset 0..8, bloom_offset 8..16, entries 16..24, crc 24..28, magic 28..36.
+        if le_u64(&footer[28..36]) != MAGIC {
+            return Err(corruption("magic galat hai: ye WiseDB v2 SSTable nahi hai"));
+        }
+        if crc32fast::hash(&footer[..24]) != le_u32(&footer[24..28]) {
+            return Err(corruption("footer ka crc match nahi hua"));
+        }
+        let index_offset = le_u64(&footer[0..8]);
+        let bloom_offset = le_u64(&footer[8..16]);
+        let entries = le_u64(&footer[16..24]);
+        // Teen hisse (data | index | bloom) ek ke baad ek, footer se pehle khatam.
+        if index_offset > bloom_offset || bloom_offset > footer_start {
+            return Err(corruption("footer ke offsets galat hain"));
+        }
+
+        // Index block padho aur parse karo.
+        let mut index_buf = vec![0u8; (bloom_offset - index_offset) as usize];
+        read_at(&file, &mut index_buf, index_offset)?;
+        let (index, last_key) = parse_index(
+            &strip_and_verify_crc(index_buf, "index block")?,
+            index_offset,
+        )?;
+
+        // Bloom block padho aur parse karo.
+        let mut bloom_buf = vec![0u8; (footer_start - bloom_offset) as usize];
+        read_at(&file, &mut bloom_buf, bloom_offset)?;
+        let bloom = Bloom::decode(&strip_and_verify_crc(bloom_buf, "bloom block")?)?;
+
+        // Footer ki entries ginti index se mel khaani chahiye: khaali table mein 0, warna kam se kam
+        // utni jitne blocks hain (har block mein kam se kam ek entry).
+        if (index.is_empty() && entries != 0) || entries < index.len() as u64 {
+            return Err(corruption(
+                "footer ki entries ginti index se mel nahi khaati",
+            ));
+        }
+
+        Ok(Self {
+            file,
+            index,
+            last_key,
+            bloom,
+            entries,
+            file_size,
+            block_reads: AtomicU64::new(0),
+        })
+    }
+
+    /// `key` ki entry lautata hai: `Some(Put)`, `Some(Delete)` (tombstone), ya `None` (is file mein nahi).
+    ///
+    /// `None` aur `Some(Delete)` ka farq MemTable jaisa hi hai: `Delete` ka matlab "ruk jao, key delete
+    /// ho chuki hai", `None` ka matlab "is file ko nahi pata, neeche ki file dekho".
+    pub fn get(&self, key: &[u8]) -> Result<Option<Entry>> {
+        // 1. Key table ki range ke bahar: file padhne ki zaroorat hi nahi.
+        if !self.in_key_range(key) {
+            return Ok(None);
+        }
+        // 2. Bloom: "pakka nahi hai" to disk nahi. (Band filter par hash bhi nahi nikaalte.)
+        if !self.bloom.is_disabled() && !self.bloom.may_contain(key_hash(key)) {
+            return Ok(None);
+        }
+        // 3. Index se wo ek block jisme key ho sakti hai.
+        let Some(block_idx) = self.block_for(key) else {
+            return Ok(None);
+        };
+        // 4. Block padho (crc check ke saath) aur usme dhoondho. Entries sorted hain, isliye
+        //    jaise hi badi key mile, ruk jao.
+        let block = self.read_block(block_idx)?;
+        let mut r = Reader::new(&block);
+        while !r.is_done() {
+            let raw = parse_entry(&mut r)?;
+            match raw.key.cmp(key) {
+                std::cmp::Ordering::Less => {}
+                std::cmp::Ordering::Equal => return Ok(Some(raw.to_entry())),
+                std::cmp::Ordering::Greater => return Ok(None),
+            }
+        }
+        Ok(None)
+    }
+
+    /// `start` (inclusive) se `end` (exclusive) tak ki entries sorted order mein (tombstones samet).
+    ///
+    /// `start >= end` par khaali iterator. Ek ke baad ek block padhta hai, poori file ek saath nahi.
+    pub fn range(&self, start: &[u8], end: &[u8]) -> SsTableIter<'_> {
+        self.scan(
+            Some(Bytes::copy_from_slice(start)),
+            Some(Bytes::copy_from_slice(end)),
+        )
+    }
+
+    /// Poori table sorted order mein (tombstones samet).
+    pub fn iter(&self) -> SsTableIter<'_> {
+        self.scan(None, None)
+    }
+
+    // `range` aur `iter` ka saanjha hissa. Shuru mein hi pata chal jaaye ki kuch nahi milega to iterator khatam.
+    fn scan(&self, start: Option<Bytes>, end: Option<Bytes>) -> SsTableIter<'_> {
+        let mut it = SsTableIter {
+            table: self,
+            start,
+            end,
+            next_block: 0,
+            block: Vec::new(),
+            pos: 0,
+            done: false,
+        };
+        // Khaali table.
+        if self.index.is_empty() {
+            it.done = true;
+            return it;
+        }
+        // Ulti ya khaali range.
+        if let (Some(s), Some(e)) = (&it.start, &it.end) {
+            if s >= e {
+                it.done = true;
+                return it;
+            }
+        }
+        // start table ki sabse badi key ke baad hai: kuch nahi milega.
+        if let Some(s) = &it.start {
+            if s[..] > self.last_key[..] {
+                it.done = true;
+                return it;
+            }
+            // Seedha us block se shuru karo jisme start ho sakti hai (pehle ke blocks padhne ki zaroorat nahi).
+            it.next_block = self.block_for(s).unwrap_or(0);
+        }
+        // end table ki sabse chhoti key se pehle (ya barabar) hai: kuch nahi milega.
+        if let Some(e) = &it.end {
+            if e[..] <= self.index[0].first_key[..] {
+                it.done = true;
+            }
+        }
+        it
+    }
+
+    /// Saare blocks ko padhkar crc check karta hai, aur dekhta hai ki keys sorted hain aur ginti
+    /// footer se mel khaati hai. Dheema hai (poori file padhta hai): scrub/debugging ke liye.
+    pub fn verify(&self) -> Result<()> {
+        let mut count = 0u64;
+        let mut prev: Option<Bytes> = None;
+        for item in self.iter() {
+            let (key, _) = item?;
+            if let Some(p) = &prev {
+                if key <= *p {
+                    return Err(corruption("block ke andar keys sorted nahi hain"));
+                }
+            }
+            prev = Some(key);
+            count += 1;
+        }
+        if count != self.entries {
+            return Err(corruption(format!(
+                "footer {} entries kehta hai, par {count} mili",
+                self.entries
+            )));
+        }
+        // Aakhri key index ki last_key se mel khaani chahiye.
+        if let Some(p) = prev {
+            if p != self.last_key {
+                return Err(corruption("aakhri key index ki last_key se alag hai"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Table ki sabse chhoti key (khaali table mein `None`).
+    pub fn first_key(&self) -> Option<&Bytes> {
+        self.index.first().map(|m| &m.first_key)
+    }
+
+    /// Table ki sabse badi key (khaali table mein `None`).
+    pub fn last_key(&self) -> Option<&Bytes> {
+        if self.index.is_empty() {
+            None
+        } else {
+            Some(&self.last_key)
+        }
+    }
+
+    /// Kul entries (tombstone milakar).
+    pub fn entry_count(&self) -> u64 {
+        self.entries
+    }
+
+    /// Data blocks ki ginti.
+    pub fn block_count(&self) -> usize {
+        self.index.len()
+    }
+
+    /// File ka size bytes mein.
+    pub fn file_size(&self) -> u64 {
+        self.file_size
+    }
+
+    /// Bloom filter ke hisaab se: `false` = key pakka is table mein nahi hai.
+    pub fn bloom_may_contain(&self, key: &[u8]) -> bool {
+        self.in_key_range(key) && self.bloom.may_contain(key_hash(key))
+    }
+
+    /// Ab tak disk se kitne data blocks padhe gaye. Bloom aur range pruning ka fayda naapne ke liye.
+    pub fn block_reads(&self) -> u64 {
+        self.block_reads.load(Ordering::Relaxed)
+    }
+
+    // Key `[first_key, last_key]` ke andar hai?
+    fn in_key_range(&self, key: &[u8]) -> bool {
+        match self.index.first() {
+            None => false,
+            Some(first) => key >= first.first_key.as_ref() && key <= self.last_key.as_ref(),
+        }
+    }
+
+    // Wo block jiski `first_key <= key` ho aur sabse badi ho. `None` agar key sabse chhoti first_key se bhi chhoti hai.
+    fn block_for(&self, key: &[u8]) -> Option<usize> {
+        // partition_point: kitne blocks ki first_key <= key hai (binary search).
+        let n = self.index.partition_point(|m| m.first_key.as_ref() <= key);
+        n.checked_sub(1)
+    }
+
+    // Block `i` padho, crc check karo, aur crc hatakar entries ke bytes lautao.
+    fn read_block(&self, i: usize) -> Result<Vec<u8>> {
+        let meta = &self.index[i];
+        let mut buf = vec![0u8; meta.len as usize];
+        read_at(&self.file, &mut buf, meta.offset)?;
+        self.block_reads.fetch_add(1, Ordering::Relaxed);
+        strip_and_verify_crc(buf, &format!("data block {i}"))
+    }
+}
+
+/// `SsTable::range` / `SsTable::iter` ka iterator. Ek ke baad ek block padhta hai.
+///
+/// Har item `Result` hai kyunki padhte waqt disk error ya kharabi mil sakti hai. Pehle error ke baad
+/// iterator khatam ho jaata hai.
+#[derive(Debug)]
+pub struct SsTableIter<'a> {
+    // Jis table se padh rahe hain.
+    table: &'a SsTable,
+    // Jab tak start se chhoti keys mil rahi hain unhe chhodna hai; pehli badi key ke baad `None`.
+    start: Option<Bytes>,
+    // Ye aur isse badi keys par ruk jaana hai.
+    end: Option<Bytes>,
+    // Agla padhne wala block.
+    next_block: usize,
+    // Abhi wale block ke bytes.
+    block: Vec<u8>,
+    // Abhi wale block mein kahan tak padha.
+    pos: usize,
+    // Khatam (ya error ke baad band).
+    done: bool,
+}
+
+impl Iterator for SsTableIter<'_> {
+    type Item = Result<(Bytes, Entry)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if self.done {
+                return None;
+            }
+            // Abhi wala block khatam: agla block padho (ya table khatam).
+            if self.pos >= self.block.len() {
+                if self.next_block >= self.table.index.len() {
+                    self.done = true;
+                    return None;
+                }
+                match self.table.read_block(self.next_block) {
+                    Ok(block) => {
+                        self.block = block;
+                        self.pos = 0;
+                        self.next_block += 1;
+                    }
+                    Err(e) => {
+                        self.done = true;
+                        return Some(Err(e));
+                    }
+                }
+                continue;
+            }
+            // Block ki agli entry decode karo. Pehle zaroori values nikaal lo (key copy), phir `pos` badhao.
+            let mut r = Reader::new(&self.block[self.pos..]);
+            let before = r.remaining();
+            let parsed =
+                parse_entry(&mut r).map(|raw| (Bytes::copy_from_slice(raw.key), raw.to_entry()));
+            let used = before - r.remaining();
+            let (key, entry) = match parsed {
+                Ok(item) => item,
+                Err(e) => {
+                    self.done = true;
+                    return Some(Err(e));
+                }
+            };
+            self.pos += used;
+            // start se chhoti keys chhod do.
+            if let Some(start) = &self.start {
+                if key < *start {
+                    continue;
+                }
+                // Pehli badi key mil gayi: ab comparison ki zaroorat nahi (keys sorted hain).
+                self.start = None;
+            }
+            // end par ya uske baad: khatam.
+            if let Some(end) = &self.end {
+                if key >= *end {
+                    self.done = true;
+                    return None;
+                }
+            }
+            return Some(Ok((key, entry)));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sstable::{SsTableBuilder, SsTableOptions};
+    use proptest::prelude::*;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use tempfile::{tempdir, TempDir};
+
+    // (key, Some(value) = Put, None = Delete)
+    type Item = (Vec<u8>, Option<Vec<u8>>);
+
+    fn b(s: &str) -> Bytes {
+        Bytes::copy_from_slice(s.as_bytes())
+    }
+
+    fn entry_of(v: &Option<Vec<u8>>) -> Entry {
+        match v {
+            Some(v) => Entry::Put(Bytes::from(v.clone())),
+            None => Entry::Delete,
+        }
+    }
+
+    // Chhote blocks, taaki thodi keys mein bhi kai blocks bane.
+    fn small_blocks() -> SsTableOptions {
+        SsTableOptions {
+            block_size: 64,
+            bloom_bits_per_key: 10,
+        }
+    }
+
+    // Sorted items se SSTable file banata hai.
+    fn build(dir: &TempDir, name: &str, items: &[Item], options: SsTableOptions) -> PathBuf {
+        let path = dir.path().join(name);
+        let mut builder = SsTableBuilder::with_options(options);
+        for (key, value) in items {
+            builder.add(key, &entry_of(value)).unwrap();
+        }
+        builder.finish(&path).unwrap();
+        path
+    }
+
+    // key0000..keyN-1 ke items, value "v<i>", har 10vi key tombstone.
+    fn numbered(n: usize) -> Vec<Item> {
+        (0..n)
+            .map(|i| {
+                let value = if i % 10 == 9 {
+                    None
+                } else {
+                    Some(format!("v{i}").into_bytes())
+                };
+                (format!("key{i:06}").into_bytes(), value)
+            })
+            .collect()
+    }
+
+    fn flip_byte(path: &Path, offset: usize) {
+        let mut data = fs::read(path).unwrap();
+        data[offset] ^= 0xFF;
+        fs::write(path, data).unwrap();
+    }
+
+    // Chhota deterministic random generator (test mein `rand` dependency ki zaroorat nahi).
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+    }
+
+    // Plan ka checkpoint: 100k keys, random 10k gets sahi.
+    #[test]
+    fn hundred_thousand_keys_random_gets() {
+        let dir = tempdir().unwrap();
+        let items = numbered(100_000);
+        let path = build(&dir, "big.sst", &items, SsTableOptions::default());
+        let table = SsTable::open(&path).unwrap();
+        assert_eq!(table.entry_count(), 100_000);
+        assert!(table.block_count() > 100);
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        for _ in 0..10_000 {
+            let i = (rng.next() % 100_000) as usize;
+            assert_eq!(
+                table.get(&items[i].0).unwrap(),
+                Some(entry_of(&items[i].1)),
+                "key index {i}"
+            );
+        }
+        // Pehli aur aakhri key (block ke kinaare) bhi.
+        assert_eq!(table.get(&items[0].0).unwrap(), Some(entry_of(&items[0].1)));
+        assert_eq!(
+            table.get(&items[99_999].0).unwrap(),
+            Some(entry_of(&items[99_999].1))
+        );
+        // Poori table ek baar scan karke verify.
+        table.verify().unwrap();
+    }
+
+    // Plan ka checkpoint: 100k absent keys par false positive 2% se kam, aur disk reads bhi utne hi kam.
+    #[test]
+    fn absent_keys_mostly_skip_disk_reads() {
+        let dir = tempdir().unwrap();
+        let path = build(
+            &dir,
+            "big.sst",
+            &numbered(100_000),
+            SsTableOptions::default(),
+        );
+        let table = SsTable::open(&path).unwrap();
+        // "keyNNNNNNx": range ke andar, har present key ke thik baad: na range se, na order se bachti hain.
+        let absent: Vec<String> = (0..100_000).map(|i| format!("key{i:06}x")).collect();
+        let mut passed_bloom = 0;
+        for k in &absent {
+            if table.bloom_may_contain(k.as_bytes()) {
+                passed_bloom += 1;
+            }
+            assert_eq!(table.get(k.as_bytes()).unwrap(), None, "{k}");
+        }
+        let rate = passed_bloom as f64 / absent.len() as f64;
+        assert!(rate < 0.02, "false positive rate {rate}");
+        // Disk reads bloom ke false positives se zyada nahi ho sakte.
+        assert_eq!(table.block_reads(), passed_bloom as u64);
+    }
+
+    // Edge: bloom band ho to bhi sab sahi, bas har in-range lookup disk padhta hai.
+    #[test]
+    fn works_without_bloom() {
+        let dir = tempdir().unwrap();
+        let items = numbered(500);
+        let options = SsTableOptions {
+            block_size: 64,
+            bloom_bits_per_key: 0,
+        };
+        let table = SsTable::open(&build(&dir, "nb.sst", &items, options)).unwrap();
+        for (k, v) in &items {
+            assert_eq!(table.get(k).unwrap(), Some(entry_of(v)));
+        }
+        assert_eq!(table.get(b"key000010x").unwrap(), None);
+        table.verify().unwrap();
+    }
+
+    // Edge: khaali table.
+    #[test]
+    fn empty_table() {
+        let dir = tempdir().unwrap();
+        let table = SsTable::open(&build(&dir, "e.sst", &[], SsTableOptions::default())).unwrap();
+        assert_eq!(table.entry_count(), 0);
+        assert_eq!(table.block_count(), 0);
+        assert!(table.first_key().is_none() && table.last_key().is_none());
+        assert_eq!(table.get(b"anything").unwrap(), None);
+        assert_eq!(table.get(b"").unwrap(), None);
+        assert_eq!(table.iter().count(), 0);
+        assert_eq!(table.range(b"a", b"z").count(), 0);
+        table.verify().unwrap();
+        assert_eq!(table.block_reads(), 0);
+    }
+
+    // Edge: ek hi entry, aur khaali key/value.
+    #[test]
+    fn single_entry_and_empty_key_and_value() {
+        let dir = tempdir().unwrap();
+        let items: Vec<Item> = vec![(vec![], Some(vec![]))];
+        let table =
+            SsTable::open(&build(&dir, "s.sst", &items, SsTableOptions::default())).unwrap();
+        assert_eq!(table.get(b"").unwrap(), Some(Entry::Put(Bytes::new())));
+        assert_eq!(table.get(b"a").unwrap(), None);
+        assert_eq!(table.first_key().unwrap().as_ref(), b"");
+        assert_eq!(table.last_key().unwrap().as_ref(), b"");
+        assert_eq!(table.iter().count(), 1);
+        table.verify().unwrap();
+    }
+
+    // Tombstone `Some(Delete)` deta hai, `None` nahi: dono ka matlab alag hai.
+    #[test]
+    fn tombstone_is_distinct_from_missing() {
+        let dir = tempdir().unwrap();
+        let items: Vec<Item> = vec![
+            (b"a".to_vec(), Some(b"1".to_vec())),
+            (b"b".to_vec(), None),
+            (b"d".to_vec(), Some(b"4".to_vec())),
+        ];
+        let table =
+            SsTable::open(&build(&dir, "t.sst", &items, SsTableOptions::default())).unwrap();
+        assert_eq!(table.get(b"b").unwrap(), Some(Entry::Delete));
+        // "c" key beech mein hai (range ke andar) par table mein nahi: None.
+        assert_eq!(table.get(b"c").unwrap(), None);
+    }
+
+    // Edge: range ke bahar ki keys (chhoti/badi), aur blocks ke kinaare.
+    #[test]
+    fn keys_outside_range_and_at_block_boundaries() {
+        let dir = tempdir().unwrap();
+        let items = numbered(300);
+        let table = SsTable::open(&build(&dir, "r.sst", &items, small_blocks())).unwrap();
+        assert!(table.block_count() > 10);
+        // Sabse chhoti se chhoti aur sabse badi se badi.
+        assert_eq!(table.get(b"a").unwrap(), None);
+        assert_eq!(table.get(b"zzz").unwrap(), None);
+        assert_eq!(table.get(b"").unwrap(), None);
+        // Bina disk read ke (range pruning).
+        assert_eq!(table.block_reads(), 0);
+        // Har block ki first_key aur uske theek pehle ki key (pichhle block ki aakhri) milni chahiye.
+        for m in &table.index {
+            let pos = items
+                .iter()
+                .position(|(k, _)| k.as_slice() == m.first_key.as_ref())
+                .unwrap();
+            assert_eq!(
+                table.get(&items[pos].0).unwrap(),
+                Some(entry_of(&items[pos].1))
+            );
+            if pos > 0 {
+                assert_eq!(
+                    table.get(&items[pos - 1].0).unwrap(),
+                    Some(entry_of(&items[pos - 1].1))
+                );
+            }
+        }
+    }
+
+    // Block se bhi badi value apne block mein, aur padhi bhi ja sake.
+    #[test]
+    fn huge_values_roundtrip() {
+        let dir = tempdir().unwrap();
+        let items: Vec<Item> = vec![
+            (b"a".to_vec(), Some(vec![1; 10])),
+            (b"b".to_vec(), Some(vec![2; 20_000])),
+            (b"c".to_vec(), Some(vec![3; 10])),
+        ];
+        let table =
+            SsTable::open(&build(&dir, "h.sst", &items, SsTableOptions::default())).unwrap();
+        for (k, v) in &items {
+            assert_eq!(table.get(k).unwrap(), Some(entry_of(v)));
+        }
+        table.verify().unwrap();
+    }
+
+    // iter(): sab kuch sorted order mein; range(): start inclusive, end exclusive, edge cases.
+    #[test]
+    fn iter_and_range_semantics() {
+        let dir = tempdir().unwrap();
+        let items = numbered(300);
+        let table = SsTable::open(&build(&dir, "i.sst", &items, small_blocks())).unwrap();
+        let all: Vec<(Vec<u8>, Entry)> = table
+            .iter()
+            .map(|r| r.map(|(k, e)| (k.to_vec(), e)).unwrap())
+            .collect();
+        let expected: Vec<(Vec<u8>, Entry)> = items
+            .iter()
+            .map(|(k, v)| (k.clone(), entry_of(v)))
+            .collect();
+        assert_eq!(all, expected);
+
+        let range = |s: &[u8], e: &[u8]| -> Vec<Vec<u8>> {
+            table.range(s, e).map(|r| r.unwrap().0.to_vec()).collect()
+        };
+        // start inclusive, end exclusive.
+        assert_eq!(
+            range(b"key000010", b"key000013"),
+            vec![
+                b"key000010".to_vec(),
+                b"key000011".to_vec(),
+                b"key000012".to_vec()
+            ]
+        );
+        // start aisi key jo table mein nahi: agli badi key se shuru.
+        assert_eq!(range(b"key000010x", b"key000012")[0], b"key000011".to_vec());
+        // Ulti aur khaali range, panic nahi.
+        assert!(range(b"key000020", b"key000010").is_empty());
+        assert!(range(b"key000020", b"key000020").is_empty());
+        // Poori table ko cover karne wali range.
+        assert_eq!(range(b"", &[0xFF]).len(), 300);
+        // Table se pehle aur baad ki ranges.
+        assert!(range(b"a", b"b").is_empty());
+        assert!(range(b"zzz", &[0xFF]).is_empty());
+        // Pehle blocks ko skip karna (bahut aage se shuru): sirf kuch hi block padhe jaane chahiye.
+        let before = table.block_reads();
+        assert_eq!(range(b"key000290", &[0xFF]).len(), 10);
+        assert!(
+            table.block_reads() - before < 5,
+            "start se pehle ke blocks padh liye"
+        );
+    }
+
+    // 8 threads ek saath padhein: sab sahi (bina lock ke).
+    #[test]
+    fn concurrent_reads() {
+        let dir = tempdir().unwrap();
+        let items = Arc::new(numbered(5_000));
+        let path = build(&dir, "c.sst", &items, SsTableOptions::default());
+        let table = Arc::new(SsTable::open(&path).unwrap());
+        std::thread::scope(|s| {
+            for t in 0..8usize {
+                let (table, items) = (Arc::clone(&table), Arc::clone(&items));
+                s.spawn(move || {
+                    for i in (t..5_000).step_by(8) {
+                        assert_eq!(table.get(&items[i].0).unwrap(), Some(entry_of(&items[i].1)));
+                    }
+                    assert_eq!(table.range(b"key000100", b"key000200").count(), 100);
+                });
+            }
+        });
+    }
+
+    // Kharab data block: wahi block error de, baaki theek rahein; verify() pakde.
+    #[test]
+    fn corrupt_data_block_is_detected_only_where_it_is() {
+        let dir = tempdir().unwrap();
+        let items = numbered(300);
+        let path = build(&dir, "d.sst", &items, small_blocks());
+        let (bad_key, ok_key, offset) = {
+            let t = SsTable::open(&path).unwrap();
+            (
+                t.index[2].first_key.to_vec(),
+                t.index[5].first_key.to_vec(),
+                t.index[2].offset as usize + 3,
+            )
+        };
+        flip_byte(&path, offset);
+        let table = SsTable::open(&path).unwrap();
+        assert!(matches!(
+            table.get(&bad_key),
+            Err(StorageError::Corruption(_))
+        ));
+        assert!(table.get(&ok_key).unwrap().is_some());
+        assert!(matches!(table.verify(), Err(StorageError::Corruption(_))));
+        // iter() us block par error de aur uske baad ruk jaaye.
+        let results: Vec<_> = table.iter().collect();
+        assert!(results.last().unwrap().is_err());
+        assert_eq!(results.iter().filter(|r| r.is_err()).count(), 1);
+    }
+
+    // Index, bloom, footer, magic mein koi bhi kharabi: open() hi fail.
+    #[test]
+    fn corrupt_index_bloom_or_footer_fails_open() {
+        let dir = tempdir().unwrap();
+        let path = build(&dir, "x.sst", &numbered(300), small_blocks());
+        let size = fs::metadata(&path).unwrap().len() as usize;
+        let (index_offset, bloom_offset) = {
+            let data = fs::read(&path).unwrap();
+            let f = &data[size - FOOTER_LEN..];
+            (le_u64(&f[0..8]) as usize, le_u64(&f[8..16]) as usize)
+        };
+        for (what, offset) in [
+            ("index", index_offset + 6),
+            ("bloom", bloom_offset + 1),
+            ("footer offsets", size - FOOTER_LEN + 2),
+            ("footer crc", size - FOOTER_LEN + 25),
+            ("magic", size - 1),
+        ] {
+            let copy = dir.path().join(format!("copy-{what}.sst"));
+            fs::copy(&path, &copy).unwrap();
+            flip_byte(&copy, offset);
+            assert!(
+                matches!(SsTable::open(&copy), Err(StorageError::Corruption(_))),
+                "{what} ki kharabi pakdi nahi gayi"
+            );
+        }
+    }
+
+    // File ka koi bhi prefix (kata hua) kholne par error ho, panic nahi.
+    #[test]
+    fn every_truncation_fails_cleanly() {
+        let dir = tempdir().unwrap();
+        let path = build(&dir, "t.sst", &numbered(20), small_blocks());
+        let data = fs::read(&path).unwrap();
+        let cut_path = dir.path().join("cut.sst");
+        for cut in 0..data.len() {
+            fs::write(&cut_path, &data[..cut]).unwrap();
+            assert!(SsTable::open(&cut_path).is_err(), "cut = {cut}");
+        }
+    }
+
+    // Har ek byte ko alag-alag badlo: kharabi hamesha pakdi jaaye (open ya verify mein), kabhi panic nahi.
+    #[test]
+    fn every_single_byte_flip_is_detected() {
+        let dir = tempdir().unwrap();
+        let path = build(&dir, "f.sst", &numbered(12), small_blocks());
+        let size = fs::metadata(&path).unwrap().len() as usize;
+        let copy = dir.path().join("flip.sst");
+        for offset in 0..size {
+            fs::copy(&path, &copy).unwrap();
+            flip_byte(&copy, offset);
+            let detected = match SsTable::open(&copy) {
+                Err(_) => true,
+                Ok(table) => table.verify().is_err(),
+            };
+            assert!(detected, "offset {offset} ki kharabi pakdi nahi gayi");
+        }
+    }
+
+    // Banawati file: crc aur magic sahi, par andar ka index jhootha. Bada allocation ya panic nahi, sirf error.
+    #[test]
+    fn hostile_index_is_rejected_without_huge_allocation() {
+        let dir = tempdir().unwrap();
+        let with_crc = |mut v: Vec<u8>| {
+            let crc = crc32fast::hash(&v);
+            v.extend_from_slice(&crc.to_le_bytes());
+            v
+        };
+        // index_payload ke saath ek poori "valid-dikhne wali" file bana do.
+        let make = |name: &str, index_payload: Vec<u8>| -> PathBuf {
+            let index = with_crc(index_payload);
+            let bloom = with_crc(Bloom::disabled().encode());
+            let mut data = Vec::new();
+            data.extend_from_slice(&index);
+            data.extend_from_slice(&bloom);
+            let mut footer = Vec::new();
+            footer.extend_from_slice(&0u64.to_le_bytes());
+            footer.extend_from_slice(&(index.len() as u64).to_le_bytes());
+            footer.extend_from_slice(&1u64.to_le_bytes());
+            let crc = crc32fast::hash(&footer);
+            footer.extend_from_slice(&crc.to_le_bytes());
+            footer.extend_from_slice(&MAGIC.to_le_bytes());
+            data.extend_from_slice(&footer);
+            let path = dir.path().join(name);
+            fs::write(&path, data).unwrap();
+            path
+        };
+        // count = u32::MAX par bytes kuch nahi.
+        let mut huge = u32::MAX.to_le_bytes().to_vec();
+        huge.extend_from_slice(&0u32.to_le_bytes());
+        assert!(matches!(
+            SsTable::open(&make("huge.sst", huge)),
+            Err(StorageError::Corruption(_))
+        ));
+        // Ek block, par offset 5 (0 hona chahiye).
+        let mut gap = 1u32.to_le_bytes().to_vec();
+        gap.extend_from_slice(&1u32.to_le_bytes());
+        gap.push(b'a');
+        gap.extend_from_slice(&5u64.to_le_bytes());
+        gap.extend_from_slice(&20u32.to_le_bytes());
+        gap.extend_from_slice(&1u32.to_le_bytes());
+        gap.push(b'a');
+        assert!(matches!(
+            SsTable::open(&make("gap.sst", gap)),
+            Err(StorageError::Corruption(_))
+        ));
+    }
+
+    // Galat/khaali file: error, panic nahi.
+    #[test]
+    fn non_sstable_files_are_rejected() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("junk.sst");
+        fs::write(&path, b"").unwrap();
+        assert!(SsTable::open(&path).is_err());
+        fs::write(&path, vec![0u8; 500]).unwrap();
+        assert!(SsTable::open(&path).is_err());
+        assert!(SsTable::open(&dir.path().join("nahi-hai.sst")).is_err());
+    }
+
+    proptest! {
+        // Har case mein asli files banti hain, isliye cases kam.
+        #![proptest_config(ProptestConfig::with_cases(48))]
+
+        // Random garbage kholne par kabhi panic nahi.
+        #[test]
+        fn open_never_panics_on_garbage(bytes in proptest::collection::vec(any::<u8>(), 0..300)) {
+            let dir = tempdir().unwrap();
+            let path = dir.path().join("g.sst");
+            fs::write(&path, &bytes).unwrap();
+            let _ = SsTable::open(&path);
+        }
+
+        // Random table, random block/bloom settings, random gets aur ranges: BTreeMap model se match.
+        #[test]
+        fn matches_btreemap_model(
+            table_items in proptest::collection::btree_map(
+                proptest::collection::vec(0u8..4, 0..4),
+                proptest::option::of(proptest::collection::vec(any::<u8>(), 0..40)),
+                0..80,
+            ),
+            block_size in prop_oneof![Just(1usize), Just(32), Just(64), Just(4096)],
+            bloom_bits in prop_oneof![Just(0usize), Just(10)],
+            probes in proptest::collection::vec(proptest::collection::vec(0u8..4, 0..4), 0..30),
+            ranges in proptest::collection::vec(
+                (proptest::collection::vec(0u8..4, 0..4), proptest::collection::vec(0u8..4, 0..4)),
+                0..15,
+            ),
+        ) {
+            let dir = tempdir().unwrap();
+            let items: Vec<Item> = table_items.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            let options = SsTableOptions { block_size, bloom_bits_per_key: bloom_bits };
+            let table = SsTable::open(&build(&dir, "p.sst", &items, options)).unwrap();
+            prop_assert_eq!(table.entry_count(), items.len() as u64);
+            // Present aur random (shayad absent) keys ke get.
+            for key in items.iter().map(|(k, _)| k).chain(probes.iter()) {
+                let expected = table_items.get(key).map(entry_of);
+                prop_assert_eq!(table.get(key).unwrap(), expected);
+            }
+            // Ranges.
+            for (start, end) in &ranges {
+                let expected: Vec<(Vec<u8>, Entry)> = if start < end {
+                    table_items
+                        .range::<Vec<u8>, _>((std::ops::Bound::Included(start), std::ops::Bound::Excluded(end)))
+                        .map(|(k, v)| (k.clone(), entry_of(v)))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let actual: Vec<(Vec<u8>, Entry)> = table
+                    .range(start, end)
+                    .map(|r| r.map(|(k, e)| (k.to_vec(), e)).unwrap())
+                    .collect();
+                prop_assert_eq!(actual, expected);
+            }
+            // Poori table.
+            let all: Vec<(Vec<u8>, Entry)> = table
+                .iter()
+                .map(|r| r.map(|(k, e)| (k.to_vec(), e)).unwrap())
+                .collect();
+            let expected_all: Vec<(Vec<u8>, Entry)> =
+                table_items.iter().map(|(k, v)| (k.clone(), entry_of(v))).collect();
+            prop_assert_eq!(all, expected_all);
+            prop_assert!(table.verify().is_ok());
+        }
+    }
+
+    // MemTable flush -> SsTable: MemTable ki har key (tombstone samet) wapas milti hai.
+    #[test]
+    fn memtable_flush_roundtrip() {
+        use crate::memtable::MemTable;
+        use crate::sstable::write_memtable;
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("m.sst");
+        let mt = MemTable::new();
+        mt.put(b("a"), b("1"));
+        mt.put(b("c"), b("3"));
+        mt.delete(b("b"));
+        write_memtable(&mt, &path).unwrap();
+        let table = SsTable::open(&path).unwrap();
+        assert_eq!(table.get(b"a").unwrap(), Some(Entry::Put(b("1"))));
+        assert_eq!(table.get(b"b").unwrap(), Some(Entry::Delete));
+        assert_eq!(table.get(b"c").unwrap(), Some(Entry::Put(b("3"))));
+        assert_eq!(table.entry_count(), 3);
+    }
+
+    // Writer ke edge cases: unsorted/duplicate key par error, .tmp nahi bachti, purani file par rename.
+    #[test]
+    fn writer_rejects_unsorted_and_cleans_up() {
+        let dir = tempdir().unwrap();
+        let mut builder = SsTableBuilder::new();
+        builder.add(b"m", &Entry::Delete).unwrap();
+        assert!(builder.add(b"a", &Entry::Delete).is_err());
+        assert!(builder.add(b"m", &Entry::Delete).is_err());
+        // Galat add ke baad bhi builder theek chale.
+        builder.add(b"z", &Entry::Put(b("v"))).unwrap();
+        let path = dir.path().join("w.sst");
+        fs::write(&path, b"purani file").unwrap();
+        let info = builder.finish(&path).unwrap();
+        assert_eq!(info.entries, 2);
+        assert_eq!(info.file_size, fs::metadata(&path).unwrap().len());
+        assert!(!crate::sstable::tmp_path(&path).exists());
+        let table = SsTable::open(&path).unwrap();
+        assert_eq!(table.get(b"m").unwrap(), Some(Entry::Delete));
+        assert_eq!(table.get(b"z").unwrap(), Some(Entry::Put(b("v"))));
+    }
+
+    // File size sensible: data se badi (overhead) par data ke 2x se kam.
+    #[test]
+    fn file_size_is_sensible() {
+        let dir = tempdir().unwrap();
+        let items = numbered(100_000);
+        let raw: usize = items
+            .iter()
+            .map(|(k, v)| k.len() + v.as_ref().map_or(0, Vec::len))
+            .sum();
+        let path = build(&dir, "s.sst", &items, SsTableOptions::default());
+        let size = fs::metadata(&path).unwrap().len() as usize;
+        assert!(size > raw && size < raw * 2, "file {size}, data {raw}");
+    }
+}

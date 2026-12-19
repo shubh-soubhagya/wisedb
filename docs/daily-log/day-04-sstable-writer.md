@@ -1,5 +1,7 @@
 # Day 4: SSTable writer
 
+> **Dhyan:** Day 5 mein ye format badal gaya (v2: checksums, `last_key`, 36-byte footer, magic `WISEDBS2`). Neeche Day 4 ke din ka record hai; abhi ka format [concepts/sstable-layout.md](../concepts/sstable-layout.md) mein hai.
+
 **Goal (plan se):** MemTable ke sorted data ko disk par SSTable file mein likhna. Layout: data blocks (~4 KB), index block, bloom block, footer.
 **Status:** Done. fmt clean, clippy `-D warnings` clean, `cargo test --workspace` 42 tests pass (Windows). Linux/CI par chalaya nahi.
 

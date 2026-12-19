@@ -23,16 +23,19 @@ Repo ki har file ka kaam [../FILES.md](../FILES.md) mein hai.
 - [atomics-and-ordering.md](concepts/atomics-and-ordering.md)
 - [bytes-and-lifetimes.md](concepts/bytes-and-lifetimes.md)
 - [wal-and-fsync.md](concepts/wal-and-fsync.md): WAL, flush vs fsync, crc32, torn write, Mutex vs lock-free.
-- [sstable-layout.md](concepts/sstable-layout.md): SSTable file layout, blocks, index, footer.
+- [sstable-layout.md](concepts/sstable-layout.md): SSTable file layout (v2), blocks, index, checksums, footer.
+- [bloom-filter.md](concepts/bloom-filter.md): Bloom filter, false positive, stable hash.
 
 ### daily-log/
 - [day-02-memtable.md](daily-log/day-02-memtable.md)
 - [day-03-wal.md](daily-log/day-03-wal.md)
 - [day-04-sstable-writer.md](daily-log/day-04-sstable-writer.md)
+- [day-05-sstable-reader-bloom.md](daily-log/day-05-sstable-reader-bloom.md)
 
 ### decisions/
 - [0001-crate-name-wisedb-storage.md](decisions/0001-crate-name-wisedb-storage.md)
 - [0002-wal-design-choices.md](decisions/0002-wal-design-choices.md)
+- [0003-sstable-format-v2.md](decisions/0003-sstable-format-v2.md)
 
 ## Likhne ke niyam
 - Har naye kaam ke saath uska doc update karo (setup, daily-log, ya decision).
