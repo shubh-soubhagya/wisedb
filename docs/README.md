@@ -23,10 +23,12 @@ Repo ki har file ka kaam [../FILES.md](../FILES.md) mein hai.
 - [atomics-and-ordering.md](concepts/atomics-and-ordering.md)
 - [bytes-and-lifetimes.md](concepts/bytes-and-lifetimes.md)
 - [wal-and-fsync.md](concepts/wal-and-fsync.md): WAL, flush vs fsync, crc32, torn write, Mutex vs lock-free.
+- [sstable-layout.md](concepts/sstable-layout.md): SSTable file layout, blocks, index, footer.
 
 ### daily-log/
 - [day-02-memtable.md](daily-log/day-02-memtable.md)
 - [day-03-wal.md](daily-log/day-03-wal.md)
+- [day-04-sstable-writer.md](daily-log/day-04-sstable-writer.md)
 
 ### decisions/
 - [0001-crate-name-wisedb-storage.md](decisions/0001-crate-name-wisedb-storage.md)
