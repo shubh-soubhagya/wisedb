@@ -34,6 +34,7 @@ wisedb/
             ├── engine.rs
             ├── memtable.rs
             ├── wal.rs
+            ├── sstable.rs
             └── db.rs
 ```
 
@@ -64,6 +65,8 @@ Docs intent ke hisaab se folders mein baante gaye hain. Index: [docs/README.md](
 | [docs/concepts/atomics-and-ordering.md](docs/concepts/atomics-and-ordering.md) | Interior mutability, `AtomicUsize`, `Ordering::Relaxed`. | Concurrency ke concepts Rust seekhte waqt aksar uljhate hain. |
 | [docs/concepts/bytes-and-lifetimes.md](docs/concepts/bytes-and-lifetimes.md) | `Bytes` ka cheap clone, `impl Iterator + 'a`, `RangeBounds` ki gotcha. | Lifetimes aur iterators ka asli udaharan. |
 | [docs/concepts/wal-and-fsync.md](docs/concepts/wal-and-fsync.md) | WAL, `flush` vs `sync_all`, `SyncMode`, crc32, torn write, batch atomicity, Mutex vs lock-free. | Durability ke concepts ek jagah, simple bhasha mein. |
+| [docs/concepts/sstable-layout.md](docs/concepts/sstable-layout.md) | SSTable file layout: data blocks, index, bloom, footer, magic. | Disk format ek jagah likha rahe. |
+| [docs/daily-log/day-04-sstable-writer.md](docs/daily-log/day-04-sstable-writer.md) | Day 4 ka kaam: writer, tests, plan se alag baatein, Day 5 ke notes. | Roz ka record. |
 | [docs/daily-log/day-02-memtable.md](docs/daily-log/day-02-memtable.md) | Day 2 ka kaam: steps, tests, error aur fix. | Roz ka record, taaki kal kaam wahin se shuru ho. |
 | [docs/daily-log/day-03-wal.md](docs/daily-log/day-03-wal.md) | Day 3 ka kaam: Day 1 ke chhoote hue kaam, WAL, tests, Day 4 ke notes. | Roz ka record. |
 | [docs/decisions/0001-crate-name-wisedb-storage.md](docs/decisions/0001-crate-name-wisedb-storage.md) | Crate rename ka faisla aur wajah. | Faisle ke peeche ka context kho na jaaye. |
@@ -84,6 +87,7 @@ Docs intent ke hisaab se folders mein baante gaye hain. Index: [docs/README.md](
 | [src/engine.rs](crates/wisedb-storage/src/engine.rs) | `Engine` trait (put, get, delete, scan, write_batch) aur `Key`/`Value` types. | Upar ki layers ek hi interface se baat karein, andar kaun sa engine hai ye unhe na pata ho. |
 | [src/memtable.rs](crates/wisedb-storage/src/memtable.rs) | In-memory sorted table (`SkipMap`): `Entry` (`Put`/`Delete` tombstone) aur `MemTable` (put, delete, get, range, iter, approx_size, is_empty, len), tests samet. | Naye writes pehle RAM mein jaate hain kyunki wo tez hai. Day 4 mein ise disk par SSTable ke roop mein flush kiya jaayega. |
 | [src/wal.rs](crates/wisedb-storage/src/wal.rs) | Write-Ahead Log: record format (crc32 + len + type + payload), `encode_record`/`decode_record`, `SyncMode`, `Wal` (append/sync), `replay`. | Crash par RAM ka data ud jaata hai. Har write pehle disk par log hoti hai, replay se MemTable wapas banta hai. |
+| [src/sstable.rs](crates/wisedb-storage/src/sstable.rs) | SSTable writer: `SsTableBuilder` (add/finish), `write_memtable`, file layout constants. | MemTable bhar jaane par uska sorted data disk par immutable file me jaata hai (Day 5 me reader aur bloom judenge). |
 | [src/db.rs](crates/wisedb-storage/src/db.rs) | `Db` = `Mutex<Wal>` + `MemTable`, `Engine` implement karta hai. `open` par WAL replay karta hai. | WAL aur MemTable ko jodkar pehla crash-safe engine. SSTable Day 4 mein judegi. |
 
 ## Jo repo mein nahi hai (par folder mein ban jaata hai)
