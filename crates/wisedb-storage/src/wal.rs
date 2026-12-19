@@ -71,6 +71,11 @@ pub enum SyncMode {
     /// Har append ke baad sync. Sabse surakshit, sabse dheema: ack hua matlab disk par hai.
     EveryWrite,
     /// Har `N` appends ke baad ek sync. Power cut par aakhri `N-1` tak writes ja sakte hain.
+    ///
+    /// Throughput ke liye in `N` appends ko BufWriter mein jama rakha jaata hai aur `N`-wen par ek hi write + sync
+    /// hota hai (har append par OS ko dena bhi bachta hai). Isliye **process crash par bhi** aakhri (kam se kam `N-1`,
+    /// aur buffer bharne par 8 KiB tak) acknowledged writes ja sakte hain. Isse zyada surakshit chahiye to `EveryWrite`
+    /// ya `OsDecides` (har write seedha OS ko jaata hai).
     EveryN(u32),
     /// Khud kabhi sync nahi; OS jab chahe disk par likhe. Sabse tez, power cut par kuch bhi ja sakta hai.
     OsDecides,
@@ -342,15 +347,18 @@ impl Wal {
 
     /// Ek record log mein likhta hai, aur `sync_mode` ke hisaab se sync karta hai.
     ///
-    /// Har append ke baad `flush` hota hai: data BufWriter se nikal kar OS ke paas pahunch jaata hai,
-    /// to process crash par bhi nahi khota. Power cut se bachne ke liye `sync_all` chahiye, jo
+    /// `EveryWrite`/`OsDecides` mein har append ke baad `flush` hota hai: data BufWriter se nikal kar OS ke paas
+    /// pahunch jaata hai, to process crash par bhi nahi khota. `EveryN` mein flush sync ke saath (dekho `SyncMode::EveryN`). Power cut se bachne ke liye `sync_all` chahiye, jo
     /// `sync_mode` tay karta hai.
     pub fn append(&mut self, record: &WalRecord) -> Result<()> {
         // Poora frame pehle memory mein banao, phir ek hi write_all mein likho.
         let bytes = encode_record(record)?;
         self.file.write_all(&bytes)?;
-        // flush: BufWriter ke andar atka data OS ko do (abhi disk par pakka nahi).
-        self.file.flush()?;
+        // flush: BufWriter ke andar atka data OS ko do (abhi disk par pakka nahi). `EveryN` mein har append par
+        // nahi (syscall bachane ke liye): N-wen append par sync ke saath.
+        if !matches!(self.sync_mode, SyncMode::EveryN(_)) {
+            self.file.flush()?;
+        }
         // saturating_add: OsDecides mein ye kabhi reset nahi hota, overflow par panic nahi hona chahiye.
         self.unsynced = self.unsynced.saturating_add(1);
         match self.sync_mode {
@@ -360,6 +368,11 @@ impl Wal {
             SyncMode::EveryN(_) | SyncMode::OsDecides => {}
         }
         Ok(())
+    }
+
+    /// File ka ek aur handle (same file, append mode): group commit ka leader isse seedha likhta aur `sync_all` karta hai.
+    pub fn clone_file(&self) -> Result<File> {
+        Ok(self.file.get_ref().try_clone()?)
     }
 
     /// Buffer flush karta hai aur `sync_all` se data ko disk par pakka karta hai.
@@ -606,5 +619,31 @@ mod tests {
         }
         assert_eq!(every.sync_count(), 5);
         assert_eq!(os.sync_count(), 0);
+    }
+
+    // EveryN mein records buffer mein rehte hain aur N-wen append par ek saath file mein jaate hain.
+    #[test]
+    fn every_n_batches_file_writes_until_the_nth_append() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("wal.log");
+        let mut wal = Wal::open(&path, SyncMode::EveryN(3)).unwrap();
+        let record = WalRecord::Put {
+            key: Bytes::from_static(b"k"),
+            value: Bytes::from_static(b"v"),
+        };
+        wal.append(&record).unwrap();
+        wal.append(&record).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            0,
+            "N se pehle file mein kuch nahi"
+        );
+        wal.append(&record).unwrap();
+        assert_eq!(wal.sync_count(), 1);
+        assert_eq!(replay(&path).unwrap().len(), 3);
+        // Drop par bacha hua buffer file mein jaata hai.
+        wal.append(&record).unwrap();
+        drop(wal);
+        assert_eq!(replay(&path).unwrap().len(), 4);
     }
 }

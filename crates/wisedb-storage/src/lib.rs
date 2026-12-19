@@ -3,6 +3,7 @@
 // Saare modules private; bahar wale sirf neeche ke re-exports use karenge.
 mod batch;
 mod bloom;
+mod cache;
 mod codec;
 mod db;
 mod engine;
@@ -23,6 +24,7 @@ mod db_tests;
 // Public API: crate ke bahar se `wisedb_storage::MemTable`, `Db`, `Wal`, ... milenge.
 pub use batch::{BatchOp, WriteBatch};
 pub use bloom::Bloom;
+pub use cache::BlockCache;
 pub use db::{Db, DbOptions, DbStats};
 pub use engine::{Engine, Key, ScanIter, Value};
 pub use error::{Result, StorageError};
