@@ -9,6 +9,7 @@ bytes.workspace = true
 crc32fast.workspace = true
 crossbeam-skiplist.workspace = true
 thiserror.workspace = true
+xxhash-rust.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
