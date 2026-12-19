@@ -76,7 +76,7 @@ Beech ka haal (aadha batch) mumkin hi nahi.
 > Ye **durability** ki atomicity hai. Kisi doosre thread ko `get` karte waqt aadha batch dikh sakta hai (abhi isolation nahi hai).
 
 ## Adhoora tukda kaatna kyun zaroori hai
-Maan lo crash ke baad file mein aakhir mein adhoora record pada hai. Agar hum seedha uske baad naye records append kar dein, to agli baar replay mein wo adhoora record "beech mein" aa jaayega, aur uske baad sahi records hain: yaani "beech ki corruption" jaisa lagega. Isliye `Db::open` replay ke baad file ko `valid_len` par kaat deta hai.
+Maan lo crash ke baad file mein aakhir mein adhoora record pada hai. Agar hum seedha uske baad naye records append kar dein, to agli baar replay mein wo adhoora record "beech mein" aa jaayega, aur uske baad sahi records hain: yaani "beech ki corruption" jaisa lagega. Isliye replay ke baad adhoora tukda hatana padta hai. Day 6 mein ye aise hota hai: `Db::open` bache hue WAL replay karke unka data ek nayi SSTable mein likh deta hai, purane WAL hata deta hai, aur naya khaali WAL shuru karta hai, isliye adhoora tukda kabhi naye records ke saath nahi milta. (Manifest apna adhoora tukda `set_len` se kaat deta hai.)
 
 ## Mutex vs lock-free
 - **MemTable (SkipMap)**: lock-free, kai threads ek saath padh/likh sakte hain.

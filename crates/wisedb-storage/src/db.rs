@@ -1,34 +1,167 @@
-//! Db: WAL + MemTable ko jodkar ek chhota, crash-safe engine (SSTable abhi nahi, wo Day 4).
+//! Db: LSM engine. WAL + MemTable + SSTables + Manifest ko jodkar crash-safe key-value store.
 //!
-//! Write ka rasta: **pehle WAL (disk), phir MemTable (RAM)**. Read sirf MemTable se hota hai.
-//! Open par WAL replay hota hai, jisse crash ke pehle ka MemTable wapas ban jaata hai.
+//! # Write ka rasta
+//! `WAL mein likho -> MemTable mein daalo`. MemTable `memtable_size_limit` se bhar jaaye to wo
+//! **immutable** ban jaata hai (naya MemTable aur naya WAL shuru), aur background thread use disk par
+//! SSTable (L0) mein flush karta hai.
+//!
+//! # Read ka rasta (pehla match jeet-ta hai)
+//! `MemTable -> immutables (newest pehle) -> L0 SSTables (newest pehle)`. Match `Delete` (tombstone) ho
+//! to "nahi mila": neeche ki purani value dikhni nahi chahiye.
+//!
+//! # Directory ki files
+//! - `MANIFEST`: kaun si SSTable live hai aur kaun se WAL bekaar (dekho manifest.rs).
+//! - `NNNNNN.sst`: SSTable. `NNNNNN.wal`: WAL. `LOCK`: ek hi Db ek folder khol sake.
+//!
+//! # Flush ka kram aur crash safety
+//! 1. SSTable `.tmp` mein likho -> `sync_all` -> rename (sstable.rs).
+//! 2. Manifest mein ek atomic edit: "ye SSTable jodo + is WAL se pehle ke WAL bekaar" (`sync_all`).
+//! 3. In-memory state badlo (naya table jodo, immutable hatao) **ek saath**, taaki readers ko data kabhi
+//!    gayab na dikhe.
+//! 4. Purana WAL file hatao.
+//!
+//! Har kadam ke beech crash ho to bhi data surakshit hai: kadam 2 se pehle WAL abhi bhi maujood hai
+//! (SSTable orphan hai, startup par hata di jaati hai); kadam 2 ke baad SSTable manifest mein hai aur
+//! WAL bekaar ginta hai (startup par hata diya jaata hai).
 
-use std::fs::{self, OpenOptions};
-use std::path::Path;
-use std::sync::Mutex;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, OpenOptions};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
+use std::thread::JoinHandle;
+use std::time::Duration;
 
 use bytes::Bytes;
 
 use crate::batch::{BatchOp, WriteBatch};
 use crate::engine::{Engine, Key, Value};
 use crate::error::{Result, StorageError};
+use crate::fsutil::sync_dir;
+use crate::manifest::{Manifest, VersionEdit};
 use crate::memtable::{Entry, MemTable};
+use crate::sstable::{write_memtable_with, SsTableOptions};
+use crate::sstable_reader::SsTable;
 use crate::wal::{replay_prefix, SyncMode, Wal, WalRecord};
 
-/// Data directory ke andar WAL file ka naam.
-pub const WAL_FILE_NAME: &str = "wal.log";
+/// Manifest file ka naam.
+const MANIFEST_FILE: &str = "MANIFEST";
+/// Directory lock file ka naam.
+const LOCK_FILE: &str = "LOCK";
+/// Condvar ka wait kitni der ka ho. Notification chhoot bhi jaaye to itni der baad khud dekh leta hai.
+const WAIT_SLICE: Duration = Duration::from_millis(200);
 
-/// WAL se jura crash-safe key-value engine.
-///
-/// `Mutex<Wal>` isliye: file mein ek waqt par ek hi writer likh sakta hai, aur WAL ka order aur
-/// MemTable mein apply hone ka order ek hi hona chahiye. `MemTable` apne aap lock-free hai,
-/// isliye reads (`get`, `scan`) is Mutex ko chhoote hi nahi.
+/// Db ki settings.
+#[derive(Clone, Copy, Debug)]
+pub struct DbOptions {
+    /// MemTable itne bytes (key+value) ka ho jaaye to flush ke liye freeze hota hai. Default 4 MiB.
+    pub memtable_size_limit: usize,
+    /// Flush ka intezaar karte kitne frozen MemTables ho sakte hain. Isse zyada hon to naye writes ruk jaate
+    /// hain (backpressure), warna flush dheema ho to memory badhti jaati. Kam se kam 1.
+    pub max_immutables: usize,
+    /// WAL kab `sync_all` kare (durability vs speed).
+    pub sync_mode: SyncMode,
+    /// SSTable ke settings (block size, bloom).
+    pub sstable: SsTableOptions,
+}
+
+impl Default for DbOptions {
+    fn default() -> Self {
+        Self {
+            memtable_size_limit: 4 * 1024 * 1024,
+            max_immutables: 2,
+            sync_mode: SyncMode::EveryWrite,
+            sstable: SsTableOptions::default(),
+        }
+    }
+}
+
+/// Db ki abhi ki haalat ka chhota saar.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DbStats {
+    /// Active MemTable mein ab tak likhe bytes ka andaaza.
+    pub memtable_bytes: usize,
+    /// Flush ka intezaar karte frozen MemTables.
+    pub immutable_memtables: usize,
+    /// Live L0 SSTable ke file ids, newest pehle.
+    pub l0_table_ids: Vec<u64>,
+}
+
+// Ek frozen MemTable aur wo WAL jisme uska data hai.
 #[derive(Debug)]
-pub struct Db {
-    // WAL writer, Mutex ke andar taaki `&self` se hi likha ja sake (interior mutability).
-    wal: Mutex<Wal>,
-    // Live data (RAM mein sorted).
-    memtable: MemTable,
+struct ImmMem {
+    mem: Arc<MemTable>,
+    wal_id: u64,
+}
+
+// Ek khuli SSTable aur uski file id.
+#[derive(Debug)]
+struct TableHandle {
+    id: u64,
+    table: SsTable,
+}
+
+// Db ka ek "snapshot": reader isko clone karke (sasta, sirf Arcs) bina lock ke padhta hai.
+// Badlav hamesha poora naya `LsmState` banakar ek jhatke mein swap hota hai.
+#[derive(Clone, Debug)]
+struct LsmState {
+    // Active MemTable: writes yahin jaate hain.
+    memtable: Arc<MemTable>,
+    // Active MemTable ka WAL id.
+    memtable_wal: u64,
+    // Frozen MemTables, newest pehle.
+    immutables: Vec<Arc<ImmMem>>,
+    // L0 SSTables, newest pehle.
+    l0: Vec<Arc<TableHandle>>,
+}
+
+// Sirf writer ke paas rehne wali cheezein (ek waqt par ek writer).
+#[derive(Debug)]
+struct WriteState {
+    wal: Wal,
+    wal_id: u64,
+}
+
+// Saare threads (writers, readers, flusher) ki saanjhi cheezein.
+struct Inner {
+    dir: PathBuf,
+    options: DbOptions,
+    // Snapshot ka pointer. Lock sirf pointer padhne/badalne ke liye, padhai ke dauran nahi.
+    state: RwLock<Arc<LsmState>>,
+    // Writers ka lock: WAL append + MemTable apply + rotation ek saath, taaki WAL order = apply order.
+    write: Mutex<WriteState>,
+    // "Jagah bani / flush ho gaya" ka signal. `write` Mutex ke saath juda hai.
+    space_cv: Condvar,
+    // Flusher ko "kaam aaya" batane ka signal.
+    flush_lock: Mutex<()>,
+    flush_cv: Condvar,
+    manifest: Mutex<Manifest>,
+    // WAL aur SSTable dono ke liye ek hi id ginti.
+    next_file_id: AtomicU64,
+    // Db band ho raha hai.
+    shutdown: AtomicBool,
+    // Background kaam fail hua to pehla error yahan; uske baad writes band (fail-stop).
+    bg_error: Mutex<Option<String>>,
+    // Directory ka exclusive lock (drop par chhootta hai).
+    _lock: File,
+}
+
+fn wal_path(dir: &Path, id: u64) -> PathBuf {
+    dir.join(format!("{id:06}.wal"))
+}
+
+fn sst_path(dir: &Path, id: u64) -> PathBuf {
+    dir.join(format!("{id:06}.sst"))
+}
+
+// "000012.wal" jaise naam se 12 nikalta hai (extension match hone par).
+fn parse_id(name: &str, ext: &str) -> Option<u64> {
+    name.strip_suffix(ext)?.parse().ok()
+}
+
+fn poisoned(what: &str) -> StorageError {
+    StorageError::Corruption(format!("{what} lock poisoned (kisi thread ne panic kiya)"))
 }
 
 // Ek WAL record ko MemTable par laagu karta hai. Live write aur replay dono yahi function
@@ -49,88 +182,486 @@ fn apply_record(memtable: &MemTable, record: &WalRecord) {
     }
 }
 
+// Directory par exclusive lock. Do Db ek hi folder kholein to WAL/manifest bigad jaayenge.
+fn acquire_lock(dir: &Path) -> Result<File> {
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(LOCK_FILE))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(StorageError::Io(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            format!("{} kisi aur Db ne khola hua hai", dir.display()),
+        ))),
+        Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+    }
+}
+
+// Ek SSTable kholo, aur file na ho to saaf Corruption batao (manifest kehta hai honi chahiye).
+fn open_table(dir: &Path, id: u64) -> Result<Arc<TableHandle>> {
+    let path = sst_path(dir, id);
+    if !path.exists() {
+        return Err(StorageError::Corruption(format!(
+            "manifest ke hisaab se {} honi chahiye, par nahi mili",
+            path.display()
+        )));
+    }
+    Ok(Arc::new(TableHandle {
+        id,
+        table: SsTable::open(&path)?,
+    }))
+}
+
+impl Inner {
+    // Abhi ka snapshot. Poisoned lock se bhi pointer le lete hain: isme sirf Arc swap hota hai, kuch adhoora nahi rehta.
+    fn snapshot(&self) -> Arc<LsmState> {
+        Arc::clone(&self.state.read().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    fn set_state(&self, new_state: LsmState) {
+        *self.state.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(new_state);
+    }
+
+    fn alloc_id(&self) -> u64 {
+        self.next_file_id.fetch_add(1, Ordering::SeqCst)
+    }
+
+    fn lock_write(&self) -> Result<MutexGuard<'_, WriteState>> {
+        self.write.lock().map_err(|_| poisoned("WAL"))
+    }
+
+    // Background mein pehle fail hua kaam ho to usi ka error do.
+    fn check_error(&self) -> Result<()> {
+        let guard = self.bg_error.lock().unwrap_or_else(PoisonError::into_inner);
+        match &*guard {
+            Some(msg) => Err(StorageError::Io(io::Error::other(format!(
+                "background flush fail ho chuka hai, writes band: {msg}"
+            )))),
+            None => Ok(()),
+        }
+    }
+
+    // Pehla background error yaad rakho aur sab waiters ko jagao.
+    fn set_error(&self, err: &StorageError) {
+        let mut guard = self.bg_error.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.is_none() {
+            *guard = Some(err.to_string());
+        }
+        drop(guard);
+        self.space_cv.notify_all();
+    }
+
+    // Waiters ko jagao ki flush ho gaya. `write` lock lete hain taaki waiter ke "check karo, phir wait" ke
+    // beech notification na chhoote.
+    fn notify_space(&self) {
+        let _g = self.write.lock().unwrap_or_else(PoisonError::into_inner);
+        self.space_cv.notify_all();
+    }
+
+    fn notify_flusher(&self) {
+        let _g = self
+            .flush_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.flush_cv.notify_all();
+    }
+
+    // Space_cv par thodi der ruko (guard wapas milta hai).
+    fn wait_space<'a>(
+        &self,
+        guard: MutexGuard<'a, WriteState>,
+    ) -> Result<MutexGuard<'a, WriteState>> {
+        let (guard, _) = self
+            .space_cv
+            .wait_timeout(guard, WAIT_SLICE)
+            .map_err(|_| poisoned("WAL"))?;
+        Ok(guard)
+    }
+
+    // Ek record likho: backpressure -> WAL -> MemTable -> (bhar gaya to) rotate.
+    fn write(&self, record: &WalRecord) -> Result<()> {
+        let mut ws = self.lock_write()?;
+        // Flush bahut peeche ho to yahin ruko, warna memory badhti jaayegi.
+        loop {
+            self.check_error()?;
+            if self.snapshot().immutables.len() < self.options.max_immutables.max(1) {
+                break;
+            }
+            ws = self.wait_space(ws)?;
+        }
+        // WAL fail hua to `?` yahin lauta dega aur MemTable chhua bhi nahi jaayega.
+        ws.wal.append(record)?;
+        // Hum `write` lock pakde hain, isliye jo MemTable abhi active hai wahi rotation tak active rahega.
+        let state = self.snapshot();
+        apply_record(&state.memtable, record);
+        if state.memtable.approx_size() >= self.options.memtable_size_limit {
+            // Likhna to ho chuka (WAL + MemTable). Rotation fail ho to is write ko Err nahi dete (wo jhooth hota),
+            // balki Db ko fail-stop karte hain: aage ke writes Err denge.
+            if let Err(e) = self.rotate(&mut ws) {
+                self.set_error(&e);
+            }
+        }
+        Ok(())
+    }
+
+    // Active MemTable ko freeze karo, naya MemTable + naya WAL shuru karo, aur flusher ko jagao.
+    // Caller `write` lock pakde hona chahiye.
+    fn rotate(&self, ws: &mut WriteState) -> Result<()> {
+        // Purana WAL disk par pakka karo: uske baad koi "ched" nahi rehna chahiye jab naya WAL shuru ho.
+        ws.wal.sync()?;
+        let new_id = self.alloc_id();
+        let new_wal = Wal::open(&wal_path(&self.dir, new_id), self.options.sync_mode)?;
+        sync_dir(&self.dir)?;
+        // Purana Wal yahin drop hota hai (file handle band), Windows par baad mein delete ho sake.
+        let old_id = std::mem::replace(&mut ws.wal_id, new_id);
+        drop(std::mem::replace(&mut ws.wal, new_wal));
+
+        let current = self.snapshot();
+        let mut immutables = Vec::with_capacity(current.immutables.len() + 1);
+        immutables.push(Arc::new(ImmMem {
+            mem: Arc::clone(&current.memtable),
+            wal_id: old_id,
+        }));
+        immutables.extend(current.immutables.iter().cloned());
+        self.set_state(LsmState {
+            memtable: Arc::new(MemTable::new()),
+            memtable_wal: new_id,
+            immutables,
+            l0: current.l0.clone(),
+        });
+        self.notify_flusher();
+        Ok(())
+    }
+
+    // Sabse purana frozen MemTable SSTable mein flush karo. `true` agar kuch flush hua.
+    // Sirf flusher thread isko chalata hai, isliye "sabse purana" hamesha wahi rehta hai.
+    fn flush_oldest(&self) -> Result<bool> {
+        let snapshot = self.snapshot();
+        let Some(imm) = snapshot.immutables.last().cloned() else {
+            return Ok(false);
+        };
+
+        // 1. SSTable likho (tmp -> fsync -> rename) aur kholo.
+        let id = self.alloc_id();
+        let path = sst_path(&self.dir, id);
+        write_memtable_with(&imm.mem, &path, self.options.sstable)?;
+        let table = open_table(&self.dir, id)?;
+
+        // 2. Manifest: table jodo + wo WAL bekaar karo jinka data ab SSTable mein hai. `min_log` = bache hue
+        //    sabse purane MemTable ka WAL. (Snapshot purana ho sakta hai, par tab bhi ye sirf kam-ya-barabar
+        //    hota hai, isliye surakshit hai.)
+        let min_log = snapshot
+            .immutables
+            .iter()
+            .rev()
+            .nth(1)
+            .map_or(snapshot.memtable_wal, |next| next.wal_id);
+        self.manifest
+            .lock()
+            .map_err(|_| poisoned("manifest"))?
+            .append(&VersionEdit {
+                add_tables: vec![(id, 0)],
+                remove_tables: Vec::new(),
+                min_log: Some(min_log),
+                next_file_id: Some(self.next_file_id.load(Ordering::SeqCst)),
+            })?;
+
+        // 3. State swap: naya table jodo aur immutable hatao, ek saath (readers ko beech ka haal nahi dikhta).
+        let current = self.snapshot();
+        let immutables = current
+            .immutables
+            .iter()
+            .filter(|i| !Arc::ptr_eq(i, &imm))
+            .cloned()
+            .collect();
+        let mut l0 = Vec::with_capacity(current.l0.len() + 1);
+        l0.push(table);
+        l0.extend(current.l0.iter().cloned());
+        self.set_state(LsmState {
+            memtable: Arc::clone(&current.memtable),
+            memtable_wal: current.memtable_wal,
+            immutables,
+            l0,
+        });
+
+        // 4. Purana WAL hatao. Fail hua to bhi theek: manifest ke hisaab se wo bekaar hai, startup par hat jaayega.
+        let _ = fs::remove_file(wal_path(&self.dir, imm.wal_id));
+        self.notify_space();
+        Ok(true)
+    }
+
+    // Flusher thread ka loop.
+    fn flusher_loop(&self) {
+        loop {
+            // Jitne frozen MemTables hain sab flush karo.
+            loop {
+                if self.shutdown.load(Ordering::SeqCst) {
+                    return;
+                }
+                match self.flush_oldest() {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(e) => {
+                        // Fail-stop: error yaad rakho (writes ab Err denge) aur thread ruk jaaye.
+                        // Data surakshit hai: WAL abhi bhi maujood hai.
+                        self.set_error(&e);
+                        return;
+                    }
+                }
+            }
+            // Kaam khatam: signal ka intezaar. Check lock ke andar hota hai, isliye signal chhootta nahi.
+            let guard = self
+                .flush_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if self.shutdown.load(Ordering::SeqCst) {
+                return;
+            }
+            if !self.snapshot().immutables.is_empty() {
+                continue;
+            }
+            let _ = self.flush_cv.wait_timeout(guard, Duration::from_secs(1));
+        }
+    }
+
+    // Key ki sabse nayi entry: MemTable -> immutables -> L0.
+    fn get_entry(&self, key: &[u8]) -> Result<Option<Entry>> {
+        let state = self.snapshot();
+        if let Some(entry) = state.memtable.get(key) {
+            return Ok(Some(entry));
+        }
+        for imm in &state.immutables {
+            if let Some(entry) = imm.mem.get(key) {
+                return Ok(Some(entry));
+            }
+        }
+        // Error ko aage nahi nikalte (neeche ki purani table se jawab dena galat hota).
+        for table in &state.l0 {
+            if let Some(entry) = table.table.get(key)? {
+                return Ok(Some(entry));
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// LSM key-value engine: crash-safe, background flush ke saath.
+pub struct Db {
+    inner: Arc<Inner>,
+    flusher: Option<JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for Db {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Db")
+            .field("dir", &self.inner.dir)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Db {
     /// `dir` mein database kholta hai, har write par fsync ke saath (sabse surakshit mode).
     pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
-        Self::open_with(dir, SyncMode::EveryWrite)
+        Self::open_with_options(dir, DbOptions::default())
     }
 
-    /// `dir` mein database kholta hai, `sync_mode` ke saath.
-    ///
-    /// Steps: directory banao, `wal.log` replay karo, adhoora aakhri tukda kaat do, MemTable bharo,
-    /// phir WAL ko append ke liye kholo.
+    /// `dir` mein database kholta hai, `sync_mode` ke saath (baaki settings default).
     pub fn open_with(dir: impl AsRef<Path>, sync_mode: SyncMode) -> Result<Self> {
-        let dir = dir.as_ref();
-        // Directory na ho to bana do (aur ho to koi error nahi).
-        fs::create_dir_all(dir)?;
-        let wal_path = dir.join(WAL_FILE_NAME);
+        Self::open_with_options(
+            dir,
+            DbOptions {
+                sync_mode,
+                ..DbOptions::default()
+            },
+        )
+    }
 
-        // Purana log padho. Beech ki corruption ho to yahin Err milega aur open fail hoga.
-        let outcome = replay_prefix(&wal_path)?;
+    /// `dir` mein database kholta hai, apni settings ke saath.
+    ///
+    /// Startup ke kadam: directory lock; manifest replay; live SSTables kholna; bekaar/adhoori files hatana;
+    /// bache hue WAL replay karke L0 SSTable mein flush karna; naya WAL shuru karna; flusher thread chalana.
+    pub fn open_with_options(dir: impl AsRef<Path>, options: DbOptions) -> Result<Self> {
+        let dir = dir.as_ref().to_path_buf();
+        fs::create_dir_all(&dir)?;
+        let lock = acquire_lock(&dir)?;
+        let (mut manifest, mstate) = Manifest::open(&dir.join(MANIFEST_FILE))?;
 
-        // Agar file mein adhoora aakhri record pada hai to use kaat do. Warna naye records uske baad
-        // likhe jaate aur agle replay mein wo adhoora tukda "beech ki corruption" ban jaata.
-        if let Ok(meta) = fs::metadata(&wal_path) {
-            if meta.len() > outcome.valid_len {
-                // Handle ka scope chhota rakho: Windows mein khuli file rename/delete nahi hoti.
-                let file = OpenOptions::new().write(true).open(&wal_path)?;
-                file.set_len(outcome.valid_len)?;
-                file.sync_all()?;
+        // Directory mein padi files gino: ids aur adhoori (.tmp) files.
+        let mut sst_ids = BTreeSet::new();
+        let mut wal_ids = BTreeSet::new();
+        for entry in fs::read_dir(&dir)? {
+            let name = entry?.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".tmp") {
+                // Crash mein adhoori likhi file: hamesha bekaar.
+                let _ = fs::remove_file(dir.join(&name));
+            } else if let Some(id) = parse_id(&name, ".sst") {
+                sst_ids.insert(id);
+            } else if let Some(id) = parse_id(&name, ".wal") {
+                wal_ids.insert(id);
+            }
+        }
+        // Id kabhi dobara use nahi hona chahiye: manifest ka number aur dikhti files, dono se aage.
+        let max_seen = sst_ids
+            .iter()
+            .chain(wal_ids.iter())
+            .copied()
+            .max()
+            .unwrap_or(0);
+        let next_file_id = AtomicU64::new(mstate.next_file_id.max(max_seen + 1).max(1));
+
+        // Manifest ke live tables kholo (newest = sabse bada id, pehle). Koi gayab/kharab ho to open fail:
+        // chupchaap data chhod dena galat hoga.
+        let mut l0: Vec<Arc<TableHandle>> = Vec::new();
+        for (&id, &level) in mstate.tables.iter().rev() {
+            if level != 0 {
+                return Err(StorageError::Corruption(format!(
+                    "table {id} level {level} par hai, par abhi sirf level 0 supported hai"
+                )));
+            }
+            l0.push(open_table(&dir, id)?);
+        }
+        // Manifest mein na hone wali SSTable orphan hai (flush ke beech crash). Uska data WAL mein abhi bhi hai.
+        for id in sst_ids.difference(&mstate.tables.keys().copied().collect()) {
+            let _ = fs::remove_file(sst_path(&dir, *id));
+        }
+
+        // WAL replay: `min_log` se chhote bekaar hain, baaki ko usi order mein MemTable mein chalao.
+        let recovered = MemTable::new();
+        let mut replayed_wals = Vec::new();
+        for &id in &wal_ids {
+            let path = wal_path(&dir, id);
+            if id < mstate.min_log {
+                let _ = fs::remove_file(path);
+                continue;
+            }
+            for record in &replay_prefix(&path)?.records {
+                apply_record(&recovered, record);
+            }
+            replayed_wals.push(id);
+        }
+
+        let new_wal_id = next_file_id.fetch_add(1, Ordering::SeqCst);
+        if !replayed_wals.is_empty() {
+            // Recovered data ko seedha L0 SSTable bana do (LevelDB ki tarah), taaki purane WAL hat sakein
+            // aur aadha-adhoora tukda kabhi naye WAL ke saath na mile.
+            let mut edit = VersionEdit {
+                min_log: Some(new_wal_id),
+                ..VersionEdit::default()
+            };
+            if !recovered.is_empty() {
+                let id = next_file_id.fetch_add(1, Ordering::SeqCst);
+                write_memtable_with(&recovered, &sst_path(&dir, id), options.sstable)?;
+                l0.insert(0, open_table(&dir, id)?);
+                edit.add_tables.push((id, 0));
+            }
+            edit.next_file_id = Some(next_file_id.load(Ordering::SeqCst));
+            manifest.append(&edit)?;
+            for id in replayed_wals {
+                let _ = fs::remove_file(wal_path(&dir, id));
             }
         }
 
-        // MemTable ko replay se bharo, usi order mein jisme records likhe gaye the.
-        let memtable = MemTable::new();
-        for record in &outcome.records {
-            apply_record(&memtable, record);
-        }
+        let wal = Wal::open(&wal_path(&dir, new_wal_id), options.sync_mode)?;
+        sync_dir(&dir)?;
 
-        // Ab WAL ko append ke liye kholo.
-        let wal = Wal::open(&wal_path, sync_mode)?;
+        let inner = Arc::new(Inner {
+            dir,
+            options,
+            state: RwLock::new(Arc::new(LsmState {
+                memtable: Arc::new(MemTable::new()),
+                memtable_wal: new_wal_id,
+                immutables: Vec::new(),
+                l0,
+            })),
+            write: Mutex::new(WriteState {
+                wal,
+                wal_id: new_wal_id,
+            }),
+            space_cv: Condvar::new(),
+            flush_lock: Mutex::new(()),
+            flush_cv: Condvar::new(),
+            manifest: Mutex::new(manifest),
+            next_file_id,
+            shutdown: AtomicBool::new(false),
+            bg_error: Mutex::new(None),
+            _lock: lock,
+        });
+        let worker = Arc::clone(&inner);
+        let flusher = std::thread::Builder::new()
+            .name("wisedb-flush".into())
+            .spawn(move || worker.flusher_loop())?;
         Ok(Self {
-            wal: Mutex::new(wal),
-            memtable,
+            inner,
+            flusher: Some(flusher),
         })
     }
 
     /// WAL ko abhi disk par pakka karta hai (`SyncMode::OsDecides` / `EveryN` mein haath se durability ke liye).
     pub fn sync(&self) -> Result<()> {
-        self.lock_wal()?.sync()
+        self.inner.lock_write()?.wal.sync()
     }
 
-    // WAL ka lock lo. Agar koi thread lock pakde hue panic hui thi to WAL ki haalat pata nahi, isliye error do.
-    fn lock_wal(&self) -> Result<std::sync::MutexGuard<'_, Wal>> {
-        self.wal.lock().map_err(|_| {
-            StorageError::Corruption("WAL lock poisoned (kisi thread ne panic kiya)".into())
-        })
+    /// Active MemTable ko freeze karke SSTable mein flush karta hai aur flush hone tak ruka rehta hai.
+    ///
+    /// Zaroori nahi (WAL pehle se data bacha raha hai), par recovery chhoti karne ya band karne se pehle kaam aata hai.
+    pub fn flush(&self) -> Result<()> {
+        let inner = &self.inner;
+        let mut ws = inner.lock_write()?;
+        inner.check_error()?;
+        // Khaali MemTable ka SSTable nahi banta.
+        if !inner.snapshot().memtable.is_empty() {
+            inner.rotate(&mut ws)?;
+        }
+        // Saare frozen MemTables flush hone tak ruko.
+        loop {
+            inner.check_error()?;
+            if inner.snapshot().immutables.is_empty() {
+                return Ok(());
+            }
+            ws = inner.wait_space(ws)?;
+        }
     }
 
-    // Ek record: WAL mein likho, phir MemTable mein. Lock dono kaam ke beech pakda rehta hai,
-    // taaki do threads ke WAL order aur MemTable order alag na ho jaayein.
-    fn write(&self, record: &WalRecord) -> Result<()> {
-        let mut wal = self.lock_wal()?;
-        // WAL fail hua to `?` yahin lauta dega aur MemTable chhua bhi nahi jaayega.
-        wal.append(record)?;
-        apply_record(&self.memtable, record);
-        Ok(())
+    /// Abhi ki haalat ka saar.
+    pub fn stats(&self) -> DbStats {
+        let state = self.inner.snapshot();
+        DbStats {
+            memtable_bytes: state.memtable.approx_size(),
+            immutable_memtables: state.immutables.len(),
+            l0_table_ids: state.l0.iter().map(|t| t.id).collect(),
+        }
+    }
+}
+
+impl Drop for Db {
+    // Flusher ko roko aur uska intezaar karo: uske baad file handles band hain (Windows par zaroori).
+    // Bache frozen MemTables flush nahi hote, par unka data WAL mein hai aur agle open par wapas aa jaata hai.
+    fn drop(&mut self) {
+        self.inner.shutdown.store(true, Ordering::SeqCst);
+        self.inner.notify_flusher();
+        if let Some(handle) = self.flusher.take() {
+            let _ = handle.join();
+        }
     }
 }
 
 impl Engine for Db {
     fn put(&self, key: Key, value: Value) -> Result<()> {
-        self.write(&WalRecord::Put { key, value })
+        self.inner.write(&WalRecord::Put { key, value })
     }
 
     fn get(&self, key: &[u8]) -> Result<Option<Value>> {
-        // Tombstone (Delete) aur "pata nahi" (None) dono ka matlab abhi "nahi mila", kyunki SSTable nahi hai.
-        Ok(match self.memtable.get(key) {
+        // Tombstone (Delete) ka matlab "nahi mila", aur neeche dekhna bhi nahi.
+        Ok(match self.inner.get_entry(key)? {
             Some(Entry::Put(value)) => Some(value),
             Some(Entry::Delete) | None => None,
         })
     }
 
     fn delete(&self, key: Key) -> Result<()> {
-        self.write(&WalRecord::Delete { key })
+        self.inner.write(&WalRecord::Delete { key })
     }
 
     fn scan(
@@ -138,11 +669,23 @@ impl Engine for Db {
         start: &[u8],
         end: &[u8],
     ) -> Result<Box<dyn Iterator<Item = (Key, Value)> + '_>> {
-        // Tombstones chhod do (sirf live keys), aur abhi ke liye saara nateeja Vec mein le lo.
-        // Isse iterator `start`/`end` ko borrow nahi karta (sirf `self` ko), jaisa trait maangta hai.
-        let live: Vec<(Bytes, Bytes)> = self
-            .memtable
-            .range(start, end)
+        // Abhi ke liye saari layers ki range ko ek map mein milate hain: purani layer pehle daalo,
+        // nayi baad mein (wo overwrite kar deti hai), phir tombstones hatao. Ye poora nateeja memory mein
+        // rakhta hai; Day 7 mein ise lazy merge iterator se badalna hai.
+        let state = self.inner.snapshot();
+        let mut merged: BTreeMap<Bytes, Entry> = BTreeMap::new();
+        for table in state.l0.iter().rev() {
+            for item in table.table.range(start, end) {
+                let (key, entry) = item?;
+                merged.insert(key, entry);
+            }
+        }
+        for imm in state.immutables.iter().rev() {
+            merged.extend(imm.mem.range(start, end));
+        }
+        merged.extend(state.memtable.range(start, end));
+        let live: Vec<(Bytes, Bytes)> = merged
+            .into_iter()
             .filter_map(|(key, entry)| match entry {
                 Entry::Put(value) => Some((key, value)),
                 Entry::Delete => None,
@@ -156,340 +699,6 @@ impl Engine for Db {
         if batch.is_empty() {
             return Ok(());
         }
-        self.write(&WalRecord::Batch(batch))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use proptest::prelude::*;
-    use std::collections::BTreeMap;
-    use std::sync::Arc;
-    use tempfile::{tempdir, TempDir};
-
-    fn b(s: &str) -> Bytes {
-        Bytes::copy_from_slice(s.as_bytes())
-    }
-
-    // Tests mein fsync har write par karna bahut dheema hota (10,000 baar), isliye OsDecides.
-    fn open(dir: &TempDir) -> Db {
-        Db::open_with(dir.path(), SyncMode::OsDecides).unwrap()
-    }
-
-    fn wal_path(dir: &TempDir) -> std::path::PathBuf {
-        dir.path().join(WAL_FILE_NAME)
-    }
-
-    // File ko `new_len` bytes par kaat do (crash mein adhoora likha gaya jaisa).
-    fn truncate(path: &Path, new_len: u64) {
-        let file = OpenOptions::new().write(true).open(path).unwrap();
-        file.set_len(new_len).unwrap();
-    }
-
-    // Db ko Engine trait object ki tarah use kar sakte hain.
-    #[test]
-    fn db_works_as_dyn_engine() {
-        let dir = tempdir().unwrap();
-        let db = open(&dir);
-        let engine: &dyn Engine = &db;
-        engine.put(b("k"), b("v")).unwrap();
-        assert_eq!(engine.get(b"k").unwrap(), Some(b("v")));
-    }
-
-    // Default `Db::open` (EveryWrite, har write par fsync) bhi sahi chalna chahiye aur reopen par data dena chahiye.
-    #[test]
-    fn default_open_with_fsync_per_write_survives_reopen() {
-        let dir = tempdir().unwrap();
-        {
-            let db = Db::open(dir.path()).unwrap();
-            for i in 0..20 {
-                db.put(b(&format!("k{i}")), b("v")).unwrap();
-            }
-            drop(db);
-        }
-        let db = Db::open(dir.path()).unwrap();
-        for i in 0..20 {
-            assert_eq!(db.get(format!("k{i}").as_bytes()).unwrap(), Some(b("v")));
-        }
-    }
-
-    // Normal put/get/delete/scan/batch.
-    #[test]
-    fn basic_operations() {
-        let dir = tempdir().unwrap();
-        let db = open(&dir);
-        db.put(b("a"), b("1")).unwrap();
-        db.put(b("b"), b("2")).unwrap();
-        db.put(b("c"), b("3")).unwrap();
-        db.delete(b("b")).unwrap();
-        // Delete ke baad get ko None milna chahiye (tombstone dikhna nahi chahiye).
-        assert_eq!(db.get(b"b").unwrap(), None);
-        assert_eq!(db.get(b"a").unwrap(), Some(b("1")));
-        assert_eq!(db.get(b"zzz").unwrap(), None);
-        // scan tombstone skip kare: "b" nahi aana chahiye.
-        let all: Vec<_> = db.scan(b"a", b"z").unwrap().collect();
-        assert_eq!(all, vec![(b("a"), b("1")), (b("c"), b("3"))]);
-        // Batch: ek put aur ek delete ek saath.
-        let mut batch = WriteBatch::new();
-        batch.put(b("d"), b("4"));
-        batch.delete(b("a"));
-        db.write_batch(batch).unwrap();
-        assert_eq!(db.get(b"d").unwrap(), Some(b("4")));
-        assert_eq!(db.get(b"a").unwrap(), None);
-        // Khaali batch koi error nahi.
-        db.write_batch(WriteBatch::new()).unwrap();
-    }
-
-    // Test 2: 10,000 keys likho, kuch delete karo, bina cleanup ke drop karo, reopen: sab sahi.
-    #[test]
-    fn crash_recovery_restores_all_keys() {
-        let dir = tempdir().unwrap();
-        {
-            let db = open(&dir);
-            for i in 0..10_000 {
-                db.put(b(&format!("key{i:05}")), b(&format!("val{i}")))
-                    .unwrap();
-            }
-            // Har 7vi key delete karo.
-            for i in (0..10_000).step_by(7) {
-                db.delete(b(&format!("key{i:05}"))).unwrap();
-            }
-            // Kuch keys overwrite karo, aakhri value jeetni chahiye.
-            for i in (0..10_000).step_by(11) {
-                db.put(b(&format!("key{i:05}")), b("naya")).unwrap();
-            }
-            // Koi sync/close nahi: seedha drop, jaise process achanak mar gaya ho.
-            drop(db);
-        }
-        let db = open(&dir);
-        for i in 0..10_000 {
-            let key = format!("key{i:05}");
-            // Model: aakhri operation jeeta: pehle put, phir delete (7), phir overwrite (11).
-            let expected = if i % 11 == 0 {
-                Some(b("naya"))
-            } else if i % 7 == 0 {
-                None
-            } else {
-                Some(b(&format!("val{i}")))
-            };
-            assert_eq!(db.get(key.as_bytes()).unwrap(), expected, "key = {key}");
-        }
-    }
-
-    // Test 3: WAL ke aakhri 5 bytes kaat do: aakhri record chhootega, baaki sab milega, koi error nahi.
-    #[test]
-    fn torn_write_loses_only_the_last_record() {
-        let dir = tempdir().unwrap();
-        {
-            let db = open(&dir);
-            db.put(b("a"), b("1")).unwrap();
-            db.put(b("b"), b("2")).unwrap();
-            db.put(b("c"), b("3")).unwrap();
-            drop(db);
-        }
-        let path = wal_path(&dir);
-        let len = fs::metadata(&path).unwrap().len();
-        truncate(&path, len - 5);
-
-        // Reopen mein koi error nahi aana chahiye.
-        let db = open(&dir);
-        assert_eq!(db.get(b"a").unwrap(), Some(b("1")));
-        assert_eq!(db.get(b"b").unwrap(), Some(b("2")));
-        // Aakhri record (c) adhoora tha, isliye nahi milega.
-        assert_eq!(db.get(b"c").unwrap(), None);
-
-        // Torn tukda hat gaya hai: naya write karke dobara reopen karne par bhi koi error na aaye.
-        db.put(b("d"), b("4")).unwrap();
-        drop(db);
-        let db = open(&dir);
-        assert_eq!(db.get(b"b").unwrap(), Some(b("2")));
-        assert_eq!(db.get(b"d").unwrap(), Some(b("4")));
-    }
-
-    // Test 4 (Db level): beech ke record ka byte badlo to open Corruption de.
-    #[test]
-    fn open_fails_on_mid_file_corruption() {
-        let dir = tempdir().unwrap();
-        {
-            let db = open(&dir);
-            db.put(b("a"), b("1")).unwrap();
-            db.put(b("b"), b("2")).unwrap();
-            db.put(b("c"), b("3")).unwrap();
-            drop(db);
-        }
-        let path = wal_path(&dir);
-        let mut data = fs::read(&path).unwrap();
-        // Pehla record = 9 (header) + 4+1 (key) + 4+1 (value) = 19 bytes. Doosra record 19 se shuru,
-        // uska payload 19 + 9 = 28 se. Payload ka byte badlo (header ka nahi, warna len badal jaati).
-        data[28] ^= 0xFF;
-        fs::write(&path, &data).unwrap();
-        let err = Db::open_with(dir.path(), SyncMode::OsDecides).unwrap_err();
-        assert!(matches!(err, StorageError::Corruption(_)), "{err:?}");
-    }
-
-    // Test 5: batch record aadha kaato, to batch ki koi bhi key nahi milni chahiye.
-    #[test]
-    fn half_written_batch_is_dropped_entirely() {
-        let dir = tempdir().unwrap();
-        {
-            let db = open(&dir);
-            db.put(b("before"), b("ok")).unwrap();
-            let mut batch = WriteBatch::new();
-            batch.put(b("b1"), b("1"));
-            batch.put(b("b2"), b("2"));
-            batch.put(b("b3"), b("3"));
-            db.write_batch(batch).unwrap();
-            drop(db);
-        }
-        let path = wal_path(&dir);
-        let len = fs::metadata(&path).unwrap().len();
-        // Batch record ke andar (aakhir se 10 bytes pehle) kaat do.
-        truncate(&path, len - 10);
-
-        let db = open(&dir);
-        assert_eq!(db.get(b"before").unwrap(), Some(b("ok")));
-        // Batch ki ek bhi key nahi: ya poora batch ya kuch nahi.
-        for key in ["b1", "b2", "b3"] {
-            assert_eq!(db.get(key.as_bytes()).unwrap(), None, "{key}");
-        }
-    }
-
-    // Poora likha hua batch reopen ke baad poora milna chahiye.
-    #[test]
-    fn complete_batch_survives_reopen() {
-        let dir = tempdir().unwrap();
-        {
-            let db = open(&dir);
-            db.put(b("old"), b("x")).unwrap();
-            let mut batch = WriteBatch::new();
-            batch.put(b("b1"), b("1"));
-            batch.delete(b("old"));
-            batch.put(b("b2"), b("2"));
-            db.write_batch(batch).unwrap();
-            drop(db);
-        }
-        let db = open(&dir);
-        assert_eq!(db.get(b"b1").unwrap(), Some(b("1")));
-        assert_eq!(db.get(b"b2").unwrap(), Some(b("2")));
-        assert_eq!(db.get(b"old").unwrap(), None);
-    }
-
-    // Kai threads ek saath likhein, reopen ke baad sab mile (WAL order aur apply order theek hai).
-    #[test]
-    fn concurrent_writes_survive_reopen() {
-        let dir = tempdir().unwrap();
-        {
-            let db = Arc::new(open(&dir));
-            std::thread::scope(|s| {
-                for t in 0..4 {
-                    let db = Arc::clone(&db);
-                    s.spawn(move || {
-                        for i in 0..250 {
-                            db.put(b(&format!("t{t}-k{i}")), b("v")).unwrap();
-                        }
-                        // Sab threads ek hi key bhi likhte hain; kisi ek ki value jeetegi.
-                        db.put(b("shared"), b(&format!("from-{t}"))).unwrap();
-                    });
-                }
-            });
-            // Reopen se pehle yaad rakho `shared` ki live value kya thi.
-            let live_shared = db.get(b"shared").unwrap();
-            let db = Arc::try_unwrap(db).expect("koi aur Arc nahi bachna chahiye");
-            drop(db);
-            let reopened = open(&dir);
-            // WAL order aur MemTable order same tha, isliye reopen ke baad bhi wahi value.
-            assert_eq!(reopened.get(b"shared").unwrap(), live_shared);
-            for t in 0..4 {
-                for i in 0..250 {
-                    assert!(reopened
-                        .get(format!("t{t}-k{i}").as_bytes())
-                        .unwrap()
-                        .is_some());
-                }
-            }
-        }
-    }
-
-    // Test 7 (bonus): random put/delete/batch ke baad reopen kiya hua Db BTreeMap model se match kare.
-    #[derive(Clone, Debug)]
-    enum Op {
-        Put(Vec<u8>, Vec<u8>),
-        Delete(Vec<u8>),
-        Batch(Vec<(Vec<u8>, Option<Vec<u8>>)>),
-    }
-
-    fn key_strategy() -> impl Strategy<Value = Vec<u8>> {
-        // Chhota key space, taaki keys bar-bar takrayein.
-        proptest::collection::vec(0u8..6, 1..3)
-    }
-
-    fn op_strategy() -> impl Strategy<Value = Op> {
-        let value = proptest::collection::vec(any::<u8>(), 0..6);
-        // Batch ka har op: Some(value) = put, None = delete.
-        let batch_op = (key_strategy(), proptest::option::of(value.clone()));
-        prop_oneof![
-            (key_strategy(), value).prop_map(|(k, v)| Op::Put(k, v)),
-            key_strategy().prop_map(Op::Delete),
-            proptest::collection::vec(batch_op, 1..4).prop_map(Op::Batch),
-        ]
-    }
-
-    proptest! {
-        // Har case mein asli files banti hain, isliye cases kam rakhe hain.
-        #![proptest_config(ProptestConfig::with_cases(24))]
-
-        #[test]
-        fn reopened_db_matches_model(ops in proptest::collection::vec(op_strategy(), 0..40)) {
-            let dir = tempdir().unwrap();
-            // Model: sirf live keys. Delete par key hata do.
-            let mut model: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
-            {
-                let db = open(&dir);
-                for op in ops {
-                    match op {
-                        Op::Put(k, v) => {
-                            model.insert(k.clone(), v.clone());
-                            db.put(Bytes::from(k), Bytes::from(v)).unwrap();
-                        }
-                        Op::Delete(k) => {
-                            model.remove(&k);
-                            db.delete(Bytes::from(k)).unwrap();
-                        }
-                        Op::Batch(items) => {
-                            let mut batch = WriteBatch::new();
-                            for (k, v) in items {
-                                match v {
-                                    Some(v) => {
-                                        model.insert(k.clone(), v.clone());
-                                        batch.put(Bytes::from(k), Bytes::from(v));
-                                    }
-                                    None => {
-                                        model.remove(&k);
-                                        batch.delete(Bytes::from(k));
-                                    }
-                                }
-                            }
-                            db.write_batch(batch).unwrap();
-                        }
-                    }
-                }
-                drop(db);
-            }
-            // Reopen: sirf WAL replay se state wapas aani chahiye.
-            let db = open(&dir);
-            let actual: Vec<(Vec<u8>, Vec<u8>)> = db
-                .scan(&[], &[0xFF])
-                .unwrap()
-                .map(|(k, v)| (k.to_vec(), v.to_vec()))
-                .collect();
-            let expected: Vec<(Vec<u8>, Vec<u8>)> =
-                model.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-            prop_assert_eq!(actual, expected);
-            // Point lookups bhi: model mein jo keys hain wo milein.
-            for (k, v) in &model {
-                prop_assert_eq!(db.get(k).unwrap(), Some(Bytes::from(v.clone())));
-            }
-        }
+        self.inner.write(&WalRecord::Batch(batch))
     }
 }

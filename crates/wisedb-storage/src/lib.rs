@@ -7,15 +7,20 @@ mod codec;
 mod db;
 mod engine;
 mod error;
+mod fsutil;
+mod manifest;
 mod memtable;
 mod sstable;
 mod sstable_reader;
 mod wal;
 
+#[cfg(test)]
+mod db_tests;
+
 // Public API: crate ke bahar se `wisedb_storage::MemTable`, `Db`, `Wal`, ... milenge.
 pub use batch::{BatchOp, WriteBatch};
 pub use bloom::Bloom;
-pub use db::{Db, WAL_FILE_NAME};
+pub use db::{Db, DbOptions, DbStats};
 pub use engine::{Engine, Key, Value};
 pub use error::{Result, StorageError};
 pub use memtable::{Entry, MemTable};

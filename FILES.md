@@ -38,6 +38,9 @@ wisedb/
             ├── sstable_reader.rs
             ├── bloom.rs
             ├── codec.rs
+            ├── manifest.rs
+            ├── fsutil.rs
+            ├── db_tests.rs
             └── db.rs
 ```
 
@@ -45,7 +48,7 @@ wisedb/
 
 | File | Kaam | Kyun hai |
 |---|---|---|
-| [.gitignore](.gitignore) | Git ko batati hai ki kin files ko track nahi karna: `/target`, `/data/`, `*.log`, `.vscode/`, `.idea/`. | `target/` bahut bada build output hai. `/data/` aur `*.log` (jisme `wal.log` bhi aata hai) runtime ka data hai, code nahi. Editor folders personal hote hain. |
+| [.gitignore](.gitignore) | Git ko batati hai ki kin files ko track nahi karna: `/target`, `/data/`, `*.log`, `*.wal`, `*.sst`, `.vscode/`, `.idea/`. | `target/` bahut bada build output hai. `/data/`, `*.log`, `*.wal`, `*.sst` runtime ka data hai, code nahi. Editor folders personal hote hain. |
 | [.gitattributes](.gitattributes) | `* text=auto eol=lf` aur `*.pdf binary`. | Windows (CRLF) aur Linux (LF) par line endings ek jaise rahein, warna `cargo fmt --check` CI par fail ho sakta hai. PDF ko text samajh kar badla na jaaye. |
 | [.github/workflows/ci.yml](.github/workflows/ci.yml) | GitHub Actions: Windows aur Ubuntu par `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test`. | Har push par automatic check, aur dono OS par, kyunki file-handling ke bugs aksar ek hi OS par dikhte hain. |
 | [Cargo.toml](Cargo.toml) | **Workspace ka root manifest.** `members = ["crates/*"]`, common `version`/`edition`/`license`, aur `[workspace.dependencies]` (saare dependency versions ek jagah). | Ek workspace mein kai crates ek saath build/test hote hain. Versions ek jagah rehne se do crates alag version nahi kheench sakte. |
@@ -69,12 +72,15 @@ Docs intent ke hisaab se folders mein baante gaye hain. Index: [docs/README.md](
 | [docs/concepts/bytes-and-lifetimes.md](docs/concepts/bytes-and-lifetimes.md) | `Bytes` ka cheap clone, `impl Iterator + 'a`, `RangeBounds` ki gotcha. | Lifetimes aur iterators ka asli udaharan. |
 | [docs/concepts/wal-and-fsync.md](docs/concepts/wal-and-fsync.md) | WAL, `flush` vs `sync_all`, `SyncMode`, crc32, torn write, batch atomicity, Mutex vs lock-free. | Durability ke concepts ek jagah, simple bhasha mein. |
 | [docs/concepts/sstable-layout.md](docs/concepts/sstable-layout.md) | SSTable file layout (v2): data blocks, index, bloom, footer, checksums, magic. | Disk format ek jagah likha rahe. |
+| [docs/concepts/lsm-read-write-path.md](docs/concepts/lsm-read-write-path.md) | LSM ka write/read path, snapshot, flush ka kram, manifest, recovery, backpressure. | Engine kaise jur kar kaam karta hai, ek jagah. |
 | [docs/concepts/bloom-filter.md](docs/concepts/bloom-filter.md) | Bloom filter kya hai, false positive, double hashing, stable hash. | "Nahi hai" ka jawab disk padhe bina. |
 | [docs/daily-log/day-04-sstable-writer.md](docs/daily-log/day-04-sstable-writer.md) | Day 4 ka kaam: writer, tests, plan se alag baatein, Day 5 ke notes. | Roz ka record. |
+| [docs/daily-log/day-06-lsm-engine.md](docs/daily-log/day-06-lsm-engine.md) | Day 6 ka kaam: engine jodna, flush, manifest, recovery, tests, Day 7 ke notes. | Roz ka record. |
 | [docs/daily-log/day-05-sstable-reader-bloom.md](docs/daily-log/day-05-sstable-reader-bloom.md) | Day 5 ka kaam: reader, bloom, plan se aage ke best practices, edge-case tests, Day 6 ke notes. | Roz ka record. |
 | [docs/daily-log/day-02-memtable.md](docs/daily-log/day-02-memtable.md) | Day 2 ka kaam: steps, tests, error aur fix. | Roz ka record, taaki kal kaam wahin se shuru ho. |
 | [docs/daily-log/day-03-wal.md](docs/daily-log/day-03-wal.md) | Day 3 ka kaam: Day 1 ke chhoote hue kaam, WAL, tests, Day 4 ke notes. | Roz ka record. |
 | [docs/decisions/0001-crate-name-wisedb-storage.md](docs/decisions/0001-crate-name-wisedb-storage.md) | Crate rename ka faisla aur wajah. | Faisle ke peeche ka context kho na jaaye. |
+| [docs/decisions/0004-lsm-engine-design.md](docs/decisions/0004-lsm-engine-design.md) | LSM engine ke faisle aur seemayein. | Crash safety ke faislon ki wajah. |
 | [docs/decisions/0003-sstable-format-v2.md](docs/decisions/0003-sstable-format-v2.md) | SSTable v2: checksums, last_key, stable hash, positional reads, aur jo nahi kiya. | Plan se alag faislon ki wajah. |
 | [docs/decisions/0002-wal-design-choices.md](docs/decisions/0002-wal-design-choices.md) | WAL ke design faisle: torn tukda kaatna, har append par flush, lock ka daayra, seemayein. | Jo cheezein code se nahi dikhtin (kyun aisa, aur kya nahi hota) unka record. |
 
@@ -97,11 +103,14 @@ Docs intent ke hisaab se folders mein baante gaye hain. Index: [docs/README.md](
 | [src/sstable_reader.rs](crates/wisedb-storage/src/sstable_reader.rs) | `SsTable`: `open`, `get`, `range`, `iter`, `verify`; checksum-verified, bounds-checked, lock-free reads. | Disk se key dhoondhna: range -> bloom -> index -> ek block. |
 | [src/bloom.rs](crates/wisedb-storage/src/bloom.rs) | Bloom filter (`xxh3` hash, double hashing) aur uska disk format. | "Ye key is file mein nahi hai" ka jawab disk padhe bina. |
 | [src/codec.rs](crates/wisedb-storage/src/codec.rs) | Bounds-checked byte `Reader` (WAL aur SSTable dono use karte hain). | Kharab data par panic ki jagah `Corruption`; ek hi code do jagah. |
-| [src/db.rs](crates/wisedb-storage/src/db.rs) | `Db` = `Mutex<Wal>` + `MemTable`, `Engine` implement karta hai. `open` par WAL replay karta hai. | WAL aur MemTable ko jodkar pehla crash-safe engine. SSTable Day 4 mein judegi. |
+| [src/db.rs](crates/wisedb-storage/src/db.rs) | `Db`, LSM engine: MemTable + immutables + L0 SSTables, background flush, manifest, recovery, `Engine` implement karta hai. | Sab layers ko jodkar crash-safe key-value store. |
+| [src/manifest.rs](crates/wisedb-storage/src/manifest.rs) | Append-only crc-wala manifest: kaun si SSTable live hai, kaun se WAL bekaar. | Crash ke baad sahi state, directory ki files dekhkar nahi. |
+| [src/fsutil.rs](crates/wisedb-storage/src/fsutil.rs) | `sync_dir`: directory fsync (unix). | File banne/rename ka record bhi power cut se bache. |
+| [src/db_tests.rs](crates/wisedb-storage/src/db_tests.rs) | Db ke tests (flush, recovery, concurrency, model proptest). | Engine ka behaviour public API se verify hota hai. |
 
 ## Jo repo mein nahi hai (par folder mein ban jaata hai)
 
 | Path | Kya hai | Kyun commit nahi hota |
 |---|---|---|
 | `target/` | `cargo build` / `cargo test` ka output (compiled code). | `.gitignore` mein hai: bahut bada aur har machine par regenerate ho jaata hai. |
-| `wal.log` (kisi data directory ke andar) | Runtime ka WAL. | `*.log` ignore hai: ye data hai, code nahi. |
+| `NNNNNN.wal`, `NNNNNN.sst`, `MANIFEST`, `LOCK` (kisi data directory ke andar) | Db ka runtime data: WAL, SSTables, manifest, directory lock. | `*.wal`/`*.sst` ignore hain: ye data hai, code nahi. |

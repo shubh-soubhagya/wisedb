@@ -35,6 +35,7 @@ use bytes::Bytes;
 
 use crate::bloom::{key_hash, Bloom};
 use crate::error::{Result, StorageError};
+use crate::fsutil::sync_dir;
 use crate::memtable::{Entry, MemTable};
 
 /// Data block ka default target size. Block iske barabar ya bada hote hi band ho jaata hai.
@@ -285,6 +286,8 @@ impl SsTableBuilder {
             let _ = fs::remove_file(&tmp);
             return Err(e.into());
         }
+        // Directory sync: rename ka record bhi disk par pakka ho (unix par; Windows par kuch nahi).
+        sync_dir(path.parent().unwrap_or_else(|| Path::new("")))?;
 
         Ok(SsTableInfo {
             entries: self.entries,
