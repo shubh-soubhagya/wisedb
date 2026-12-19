@@ -77,11 +77,13 @@ Docs intent ke hisaab se folders mein baante gaye hain. Index: [docs/README.md](
 | [docs/concepts/wal-and-fsync.md](docs/concepts/wal-and-fsync.md) | WAL, `flush` vs `sync_all`, `SyncMode`, crc32, torn write, batch atomicity, Mutex vs lock-free. | Durability ke concepts ek jagah, simple bhasha mein. |
 | [docs/concepts/sstable-layout.md](docs/concepts/sstable-layout.md) | SSTable file layout (v2): data blocks, index, bloom, footer, checksums, magic. | Disk format ek jagah likha rahe. |
 | [docs/concepts/lsm-read-write-path.md](docs/concepts/lsm-read-write-path.md) | LSM ka write/read path, snapshot, flush ka kram, manifest, recovery, backpressure. | Engine kaise jur kar kaam karta hai, ek jagah. |
+| [docs/concepts/transactions.md](docs/concepts/transactions.md) | Snapshot isolation ka concept. | Conflict kab aur kyun. |
 | [docs/concepts/mvcc-keys.md](docs/concepts/mvcc-keys.md) | MVCC key encoding ka concept. | Order kyun bachana zaroori hai. |
 | [docs/concepts/compaction.md](docs/concepts/compaction.md) | Compaction ka concept. | Disk usage bounded kyun rehta hai. |
 | [docs/concepts/merge-iterator.md](docs/concepts/merge-iterator.md) | Merge iterator ka concept. | Scan ka dil samajhne ke liye. |
 | [docs/concepts/bloom-filter.md](docs/concepts/bloom-filter.md) | Bloom filter kya hai, false positive, double hashing, stable hash. | "Nahi hai" ka jawab disk padhe bina. |
 | [docs/daily-log/day-04-sstable-writer.md](docs/daily-log/day-04-sstable-writer.md) | Day 4 ka kaam: writer, tests, plan se alag baatein, Day 5 ke notes. | Roz ka record. |
+| [docs/daily-log/day-10-transactions.md](docs/daily-log/day-10-transactions.md) | Day 10: `wisedb-txn` crate, snapshot isolation. | Roz ka record. |
 | [docs/daily-log/day-09-mvcc.md](docs/daily-log/day-09-mvcc.md) | Day 9: MVCC wrapper, starvation fix. | Roz ka record. |
 | [docs/daily-log/day-08-compaction.md](docs/daily-log/day-08-compaction.md) | Day 8: L0 -> L1 compaction, state-race fix, 5M checkpoint. | Roz ka record. |
 | [docs/daily-log/day-07-merge-scan.md](docs/daily-log/day-07-merge-scan.md) | Day 7: merge iterator, lazy scan, checkpoint proptest. | Roz ka record. |
@@ -90,6 +92,7 @@ Docs intent ke hisaab se folders mein baante gaye hain. Index: [docs/README.md](
 | [docs/daily-log/day-02-memtable.md](docs/daily-log/day-02-memtable.md) | Day 2 ka kaam: steps, tests, error aur fix. | Roz ka record, taaki kal kaam wahin se shuru ho. |
 | [docs/daily-log/day-03-wal.md](docs/daily-log/day-03-wal.md) | Day 3 ka kaam: Day 1 ke chhoote hue kaam, WAL, tests, Day 4 ke notes. | Roz ka record. |
 | [docs/decisions/0001-crate-name-wisedb-storage.md](docs/decisions/0001-crate-name-wisedb-storage.md) | Crate rename ka faisla aur wajah. | Faisle ke peeche ka context kho na jaaye. |
+| [docs/decisions/0008-transaction-design.md](docs/decisions/0008-transaction-design.md) | Transaction ke faisle aur seemayein. | Wajah yaad rahe. |
 | [docs/decisions/0007-mvcc-wrapper-design.md](docs/decisions/0007-mvcc-wrapper-design.md) | MVCC ko alag wrapper mein rakhne ke faisle. | Wajah yaad rahe. |
 | [docs/decisions/0006-compaction-design.md](docs/decisions/0006-compaction-design.md) | Compaction ke faisle aur seemayein. | Wajah yaad rahe. |
 | [docs/decisions/0005-lazy-scan-design.md](docs/decisions/0005-lazy-scan-design.md) | Scan ke faisle: Result items, owned cursors, snapshot isolation nahi. | Wajah yaad rahe. |
