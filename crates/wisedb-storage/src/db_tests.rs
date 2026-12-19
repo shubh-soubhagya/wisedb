@@ -28,6 +28,9 @@ fn opts(memtable_size_limit: usize) -> DbOptions {
             block_size: 256,
             bloom_bits_per_key: 10,
         },
+        l0_compaction_trigger: 4,
+        // Chhoti files: compaction ka output kai tables mein tootna test ho.
+        target_file_size: 2048,
     }
 }
 
@@ -330,7 +333,10 @@ fn many_flushes_match_a_model_before_and_after_reopen() {
         // Background flush chal rahe hain; ab bhi sab sahi dikhna chahiye.
         check(&db, &model);
         db.flush().unwrap();
-        assert!(db.stats().l0_table_ids.len() > 5, "flush hue hi nahi");
+        // Compaction chal rahi hai: L0 trigger se upar nahi rehta, aur data L1 mein pahunch chuka hai.
+        let stats = db.stats();
+        assert!(stats.l0_table_ids.len() <= 8, "L0 bhar gaya: {stats:?}");
+        assert!(!stats.l1_table_ids.is_empty(), "compaction hui hi nahi");
         check(&db, &model);
     }
     let db = open(&dir, opts(4096));
@@ -573,6 +579,7 @@ enum Op {
     Batch(Vec<(u8, Option<Vec<u8>>)>),
     Flush,
     Reopen,
+    Compact,
     Get(u8),
     Scan(u8, u8),
 }
@@ -585,6 +592,7 @@ fn op_strategy() -> impl Strategy<Value = Op> {
         2 => proptest::collection::vec((0u8..24, proptest::option::of(value)), 1..4).prop_map(Op::Batch),
         1 => Just(Op::Flush),
         1 => Just(Op::Reopen),
+        1 => Just(Op::Compact),
         3 => (0u8..26).prop_map(Op::Get),
         3 => (0u8..26, 0u8..26).prop_map(|(a, b)| Op::Scan(a, b)),
     ]
@@ -625,6 +633,7 @@ proptest! {
                     db.as_ref().unwrap().write_batch(batch).unwrap();
                 }
                 Op::Flush => db.as_ref().unwrap().flush().unwrap(),
+                Op::Compact => db.as_ref().unwrap().compact().unwrap(),
                 Op::Get(k) => {
                     let got = db.as_ref().unwrap().get(&[k]).unwrap().map(|b| b.to_vec());
                     prop_assert_eq!(got, model.get(&vec![k]).cloned());
@@ -696,4 +705,187 @@ fn one_million_puts_survive_restart() {
     }
     // Jo key kabhi likhi nahi, wo nahi milni chahiye.
     assert_eq!(db.get(format!("key{N:08}").as_bytes()).unwrap(), None);
+}
+
+// ---- Day 8: compaction ----
+
+fn small_compaction_opts() -> DbOptions {
+    DbOptions {
+        l0_compaction_trigger: 2,
+        ..opts(512)
+    }
+}
+
+// Manually compact: L0 khaali, data L1 mein, aur nayi value jeete.
+#[test]
+fn compact_moves_l0_into_sorted_l1() {
+    let dir = tempdir().unwrap();
+    let db = open(&dir, opts(usize::MAX));
+    for round in 0..3 {
+        for i in 0..200u32 {
+            db.put(b(&format!("key{i:04}")), b(&format!("v{round}-{i}")))
+                .unwrap();
+        }
+        db.flush().unwrap();
+    }
+    assert_eq!(db.stats().l0_table_ids.len(), 3);
+    db.compact().unwrap();
+    let stats = db.stats();
+    assert!(stats.l0_table_ids.is_empty(), "{stats:?}");
+    assert!(
+        stats.l1_table_ids.len() > 1,
+        "target size chhota hai, kai files chahiye: {stats:?}"
+    );
+    let all = live_scan(&db);
+    assert_eq!(all.len(), 200);
+    assert_eq!(all[7], (b"key0007".to_vec(), b"v2-7".to_vec()));
+    assert_eq!(db.get(b"key0199").unwrap(), Some(b("v2-199")));
+    // Compact dobara: kuch nahi karna.
+    db.compact().unwrap();
+    assert_eq!(db.stats().l1_table_ids, stats.l1_table_ids);
+}
+
+// Tombstone compaction ke baad disk se gayab, aur reopen par bhi delete hi dikhe.
+#[test]
+fn compaction_drops_tombstones_and_survives_reopen() {
+    let dir = tempdir().unwrap();
+    {
+        let db = open(&dir, opts(usize::MAX));
+        for i in 0..100u32 {
+            db.put(b(&format!("k{i:03}")), b("x")).unwrap();
+        }
+        db.flush().unwrap();
+        db.compact().unwrap();
+        // L1 mein 100 keys. Aadhi delete karo; tombstone L0 mein aayega aur compaction se L1 ke saath milega.
+        for i in 0..50u32 {
+            db.delete(b(&format!("k{i:03}"))).unwrap();
+        }
+        db.flush().unwrap();
+        db.compact().unwrap();
+        assert!(db.stats().l0_table_ids.is_empty());
+        assert_eq!(db.get(b"k010").unwrap(), None);
+        assert_eq!(db.get(b"k060").unwrap(), Some(b("x")));
+        assert_eq!(live_scan(&db).len(), 50);
+    }
+    let db = open(&dir, opts(usize::MAX));
+    assert_eq!(db.get(b"k010").unwrap(), None);
+    assert_eq!(db.get(b"k099").unwrap(), Some(b("x")));
+    assert_eq!(live_scan(&db).len(), 50);
+    // Sab keys delete: L1 poori khaali ho jaaye.
+    for i in 50..100u32 {
+        db.delete(b(&format!("k{i:03}"))).unwrap();
+    }
+    db.flush().unwrap();
+    db.compact().unwrap();
+    assert!(db.stats().l1_table_ids.is_empty());
+    assert!(live_scan(&db).is_empty());
+}
+
+// Compaction purani file delete kar de, tab bhi pehle se khula scan chalta rahe.
+#[test]
+fn open_scan_survives_compaction() {
+    let dir = tempdir().unwrap();
+    let db = open(&dir, opts(usize::MAX));
+    for i in 0..300u32 {
+        db.put(b(&format!("key{i:04}")), b("old")).unwrap();
+    }
+    db.flush().unwrap();
+    let mut scan = db.scan(&[], &[0xFF]).unwrap();
+    for i in 0..10u32 {
+        assert_eq!(scan.next().unwrap().unwrap().0, b(&format!("key{i:04}")));
+    }
+    db.compact().unwrap();
+    let mut rest = 0;
+    for item in scan {
+        item.unwrap();
+        rest += 1;
+    }
+    assert_eq!(rest, 290);
+}
+
+// Kai flush + automatic compaction ke saath bhi sab sahi, aur file ginti bounded.
+#[test]
+fn background_compaction_keeps_tables_bounded() {
+    let dir = tempdir().unwrap();
+    let mut model: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+    let db = open(&dir, small_compaction_opts());
+    for i in 0..5_000u32 {
+        let k = format!("key{:03}", (i * 7) % 300).into_bytes();
+        let v = format!("value-{i}").into_bytes();
+        db.put(Bytes::from(k.clone()), Bytes::from(v.clone()))
+            .unwrap();
+        model.insert(k, v);
+    }
+    db.flush().unwrap();
+    db.compact().unwrap();
+    let expected: Vec<_> = model.into_iter().collect();
+    assert_eq!(live_scan(&db), expected);
+    // 5,000 overwrite ke baad bhi file ginti chhoti: sirf 300 live keys.
+    let stats = db.stats();
+    assert!(stats.l0_table_ids.is_empty());
+    assert!(stats.l1_table_ids.len() < 40, "{stats:?}");
+}
+
+// Manifest mein na hone wali file (compaction beech mein crash) startup par hat jaaye, data wahi rahe.
+#[test]
+fn orphan_compaction_output_is_cleaned() {
+    let dir = tempdir().unwrap();
+    {
+        let db = open(&dir, opts(usize::MAX));
+        db.put(b("a"), b("1")).unwrap();
+        db.flush().unwrap();
+        db.compact().unwrap();
+    }
+    fs::write(dir.path().join("999999.sst"), b"adhoora").unwrap();
+    fs::write(dir.path().join("888888.sst.tmp"), b"adhoora").unwrap();
+    let db = open(&dir, opts(usize::MAX));
+    assert_eq!(db.get(b"a").unwrap(), Some(b("1")));
+    assert!(!dir.path().join("999999.sst").exists());
+    assert!(!dir.path().join("888888.sst.tmp").exists());
+}
+
+// Plan ka checkpoint: 5 million random overwrite ke baad disk usage bounded.
+// Dheema hai: `cargo test --release -p wisedb-storage five_million -- --ignored`
+#[test]
+#[ignore = "dheema: 5 million overwrites"]
+fn five_million_overwrites_keep_disk_bounded() {
+    let dir = tempdir().unwrap();
+    let options = DbOptions {
+        memtable_size_limit: 1024 * 1024,
+        sstable: SsTableOptions::default(),
+        target_file_size: 2 * 1024 * 1024,
+        ..opts(0)
+    };
+    let db = open(&dir, options);
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    const KEYS: u64 = 100_000;
+    const N: u64 = 5_000_000;
+    let mut peak: u64 = 0;
+    for i in 0..N {
+        let key = format!("key{:08}", rng.next() % KEYS);
+        db.put(b(&key), b(&format!("value-{i:010}-padding-padding")))
+            .unwrap();
+        if i % 250_000 == 0 {
+            peak = peak.max(dir_size(dir.path()));
+        }
+    }
+    db.flush().unwrap();
+    db.compact().unwrap();
+    let final_size = dir_size(dir.path());
+    peak = peak.max(final_size);
+    // Live data ~ 100k keys * ~60 bytes ~ 6 MB. Bina compaction ke 5M writes ~ 350 MB hote.
+    assert!(final_size < 20 * 1024 * 1024, "final {final_size}");
+    assert!(peak < 80 * 1024 * 1024, "peak {peak}");
+    let live = live_scan(&db).len() as u64;
+    assert!(live > KEYS * 99 / 100 && live <= KEYS, "live {live}");
+}
+
+// Directory ki saari files ka total size.
+fn dir_size(dir: &std::path::Path) -> u64 {
+    fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter_map(|e| e.metadata().ok())
+        .map(|m| m.len())
+        .sum()
 }

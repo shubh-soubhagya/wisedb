@@ -40,7 +40,7 @@ use crate::fsutil::sync_dir;
 use crate::manifest::{Manifest, VersionEdit};
 use crate::memtable::{Entry, MemTable, MemTableCursor};
 use crate::merge::{EntryResult, MergeIterator};
-use crate::sstable::{write_memtable_with, SsTableOptions};
+use crate::sstable::{write_memtable_with, SsTableBuilder, SsTableOptions};
 use crate::sstable_reader::SsTable;
 use crate::wal::{replay_prefix, SyncMode, Wal, WalRecord};
 
@@ -63,6 +63,10 @@ pub struct DbOptions {
     pub sync_mode: SyncMode,
     /// SSTable ke settings (block size, bloom).
     pub sstable: SsTableOptions,
+    /// L0 mein itne se **zyada** tables ho jaayein to L0 -> L1 compaction chalti hai. Default 4. Kam se kam 1.
+    pub l0_compaction_trigger: usize,
+    /// Compaction ki output files ka lakshya size (bytes). Default 8 MiB.
+    pub target_file_size: usize,
 }
 
 impl Default for DbOptions {
@@ -72,6 +76,8 @@ impl Default for DbOptions {
             max_immutables: 2,
             sync_mode: SyncMode::EveryWrite,
             sstable: SsTableOptions::default(),
+            l0_compaction_trigger: 4,
+            target_file_size: 8 * 1024 * 1024,
         }
     }
 }
@@ -85,6 +91,8 @@ pub struct DbStats {
     pub immutable_memtables: usize,
     /// Live L0 SSTable ke file ids, newest pehle.
     pub l0_table_ids: Vec<u64>,
+    /// Live L1 SSTable ke file ids, key order mein (chhoti keys pehle).
+    pub l1_table_ids: Vec<u64>,
 }
 
 // Ek frozen MemTable aur wo WAL jisme uska data hai.
@@ -113,6 +121,9 @@ struct LsmState {
     immutables: Vec<Arc<ImmMem>>,
     // L0 SSTables, newest pehle.
     l0: Vec<Arc<TableHandle>>,
+    // L1 SSTables: keys ke hisaab se sorted aur **ek dusre se overlap nahi karte**, isliye ek key ke liye
+    // zyada se zyada ek table dekhni padti hai.
+    l1: Vec<Arc<TableHandle>>,
 }
 
 // Sirf writer ke paas rehne wali cheezein (ek waqt par ek writer).
@@ -136,6 +147,8 @@ struct Inner {
     flush_lock: Mutex<()>,
     flush_cv: Condvar,
     manifest: Mutex<Manifest>,
+    // Ek waqt par ek hi compaction (flusher ka ya `Db::compact` ka).
+    compaction: Mutex<()>,
     // WAL aur SSTable dono ke liye ek hi id ginti.
     next_file_id: AtomicU64,
     // Db band ho raha hai.
@@ -213,14 +226,27 @@ fn open_table(dir: &Path, id: u64) -> Result<Arc<TableHandle>> {
     }))
 }
 
+// Table ki sabse chhoti/badi key. L0/L1 mein khaali table nahi hoti (flush/compaction khaali table nahi banate).
+fn table_first(t: &TableHandle) -> &[u8] {
+    t.table.first_key().map_or(&[][..], |k| &k[..])
+}
+
+fn table_last(t: &TableHandle) -> &[u8] {
+    t.table.last_key().map_or(&[][..], |k| &k[..])
+}
+
 impl Inner {
     // Abhi ka snapshot. Poisoned lock se bhi pointer le lete hain: isme sirf Arc swap hota hai, kuch adhoora nahi rehta.
     fn snapshot(&self) -> Arc<LsmState> {
         Arc::clone(&self.state.read().unwrap_or_else(PoisonError::into_inner))
     }
 
-    fn set_state(&self, new_state: LsmState) {
-        *self.state.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(new_state);
+    // State ka read-modify-write ek hi write-lock ke andar. Alag `snapshot()` phir `set_state()` karne se
+    // do threads (writer ka rotate, flusher, compaction) ek dusre ka badlav mita sakte the.
+    fn update_state<F: FnOnce(&LsmState) -> LsmState>(&self, f: F) {
+        let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        let new_state = f(&guard);
+        *guard = Arc::new(new_state);
     }
 
     fn alloc_id(&self) -> u64 {
@@ -317,18 +343,19 @@ impl Inner {
         let old_id = std::mem::replace(&mut ws.wal_id, new_id);
         drop(std::mem::replace(&mut ws.wal, new_wal));
 
-        let current = self.snapshot();
-        let mut immutables = Vec::with_capacity(current.immutables.len() + 1);
-        immutables.push(Arc::new(ImmMem {
-            mem: Arc::clone(&current.memtable),
-            wal_id: old_id,
-        }));
-        immutables.extend(current.immutables.iter().cloned());
-        self.set_state(LsmState {
-            memtable: Arc::new(MemTable::new()),
-            memtable_wal: new_id,
-            immutables,
-            l0: current.l0.clone(),
+        self.update_state(|current| {
+            let mut immutables = Vec::with_capacity(current.immutables.len() + 1);
+            immutables.push(Arc::new(ImmMem {
+                mem: Arc::clone(&current.memtable),
+                wal_id: old_id,
+            }));
+            immutables.extend(current.immutables.iter().cloned());
+            LsmState {
+                memtable: Arc::new(MemTable::new()),
+                memtable_wal: new_id,
+                immutables,
+                ..current.clone()
+            }
         });
         self.notify_flusher();
         Ok(())
@@ -368,21 +395,21 @@ impl Inner {
             })?;
 
         // 3. State swap: naya table jodo aur immutable hatao, ek saath (readers ko beech ka haal nahi dikhta).
-        let current = self.snapshot();
-        let immutables = current
-            .immutables
-            .iter()
-            .filter(|i| !Arc::ptr_eq(i, &imm))
-            .cloned()
-            .collect();
-        let mut l0 = Vec::with_capacity(current.l0.len() + 1);
-        l0.push(table);
-        l0.extend(current.l0.iter().cloned());
-        self.set_state(LsmState {
-            memtable: Arc::clone(&current.memtable),
-            memtable_wal: current.memtable_wal,
-            immutables,
-            l0,
+        self.update_state(|current| {
+            let immutables = current
+                .immutables
+                .iter()
+                .filter(|i| !Arc::ptr_eq(i, &imm))
+                .cloned()
+                .collect();
+            let mut l0 = Vec::with_capacity(current.l0.len() + 1);
+            l0.push(table);
+            l0.extend(current.l0.iter().cloned());
+            LsmState {
+                immutables,
+                l0,
+                ..current.clone()
+            }
         });
 
         // 4. Purana WAL hatao. Fail hua to bhi theek: manifest ke hisaab se wo bekaar hai, startup par hat jaayega.
@@ -401,7 +428,15 @@ impl Inner {
                 }
                 match self.flush_oldest() {
                     Ok(true) => {}
-                    Ok(false) => break,
+                    // Flush ka kaam nahi: L0 zyada bhar gaya ho to compaction.
+                    Ok(false) => match self.compact(false) {
+                        Ok(true) => {}
+                        Ok(false) => break,
+                        Err(e) => {
+                            self.set_error(&e);
+                            return;
+                        }
+                    },
                     Err(e) => {
                         // Fail-stop: error yaad rakho (writes ab Err denge) aur thread ruk jaaye.
                         // Data surakshit hai: WAL abhi bhi maujood hai.
@@ -442,7 +477,159 @@ impl Inner {
                 return Ok(Some(entry));
             }
         }
+        // L1 non-overlapping hai: binary search se wo ek table dhoondo jiski last_key >= key, phir check karo
+        // ki key uski range mein hai.
+        let idx = state.l1.partition_point(|t| table_last(t) < key);
+        if let Some(t) = state.l1.get(idx) {
+            if table_first(t) <= key {
+                return t.table.get(key);
+            }
+        }
         Ok(None)
+    }
+
+    // L0 ki saari tables ko (+ overlap karti L1 tables ko) L1 mein merge karo. `force = false` ho to tabhi
+    // jab L0 mein trigger se zyada tables hon. `true` agar kuch compact hua.
+    //
+    // Compaction ke baad tombstones (`Delete`) aur dabe hue purane versions **gayab** ho jaate hain. Ye tabhi
+    // surakshit hai jab L1 sabse neeche ki level ho (neeche koi purani value nahi) aur kisi snapshot ko
+    // purana version nahi chahiye (abhi snapshots nahi hain; MVCC aane par yahan watermark dekhna hoga).
+    fn compact(&self, force: bool) -> Result<bool> {
+        let _serial = self.compaction.lock().map_err(|_| poisoned("compaction"))?;
+        let snapshot = self.snapshot();
+        let trigger = self.options.l0_compaction_trigger.max(1);
+        if snapshot.l0.is_empty() || (!force && snapshot.l0.len() <= trigger) {
+            return Ok(false);
+        }
+        let inputs_l0 = snapshot.l0.clone();
+
+        // L0 ki combined key range.
+        let lo = inputs_l0.iter().map(|t| table_first(t)).min();
+        let hi = inputs_l0.iter().map(|t| table_last(t)).max();
+        // Overlapping L1 tables (range dono taraf inclusive).
+        let inputs_l1: Vec<Arc<TableHandle>> = match (lo, hi) {
+            (Some(lo), Some(hi)) => snapshot
+                .l1
+                .iter()
+                .filter(|t| table_last(t) >= lo && table_first(t) <= hi)
+                .cloned()
+                .collect(),
+            _ => Vec::new(),
+        };
+
+        // Sources nayi se purani: pehle L0 (newest pehle), phir L1 (alag-alag keys, to order maayne nahi rakhta).
+        let sources: Vec<Box<dyn Iterator<Item = EntryResult>>> = inputs_l0
+            .iter()
+            .chain(inputs_l1.iter())
+            .map(|t| {
+                Box::new(SsTable::iter_owned(&t.table)) as Box<dyn Iterator<Item = EntryResult>>
+            })
+            .collect();
+
+        // Merge karke naye tables likho. Koi bhi error aaye to adhoori outputs hata do; inputs ko chhua nahi gaya.
+        let mut outputs: Vec<Arc<TableHandle>> = Vec::new();
+        if let Err(e) = self.write_compaction_outputs(sources, &mut outputs) {
+            for t in &outputs {
+                let _ = fs::remove_file(sst_path(&self.dir, t.id));
+            }
+            return Err(e);
+        }
+
+        // Manifest: ek atomic edit "ye hatao, ye jodo". Iske baad hi state badalti hai.
+        let removed: Vec<u64> = inputs_l0.iter().chain(&inputs_l1).map(|t| t.id).collect();
+        self.manifest
+            .lock()
+            .map_err(|_| poisoned("manifest"))?
+            .append(&VersionEdit {
+                add_tables: outputs.iter().map(|t| (t.id, 1)).collect(),
+                remove_tables: removed.clone(),
+                min_log: None,
+                next_file_id: Some(self.next_file_id.load(Ordering::SeqCst)),
+            })?;
+
+        // State swap. Is beech flusher ne naye L0 tables jode ho sakte hain (wo humare inputs se nayi hain):
+        // sirf apne inputs hatao, baaki rakho.
+        self.update_state(|current| {
+            let l0 = current
+                .l0
+                .iter()
+                .filter(|t| !removed.contains(&t.id))
+                .cloned()
+                .collect();
+            let mut l1: Vec<Arc<TableHandle>> = current
+                .l1
+                .iter()
+                .filter(|t| !removed.contains(&t.id))
+                .cloned()
+                .chain(outputs.iter().cloned())
+                .collect();
+            l1.sort_by(|a, b| table_first(a).cmp(table_first(b)));
+            LsmState {
+                l0,
+                l1,
+                ..current.clone()
+            }
+        });
+
+        // Purani files hatao. Chal rahe readers ke paas `Arc` hai, wo apni file padh lete hain; file ka delete
+        // fail ho to bhi theek: manifest mein nahi hai, startup par orphan ki tarah hat jaayegi.
+        for id in removed {
+            let _ = fs::remove_file(sst_path(&self.dir, id));
+        }
+        Ok(true)
+    }
+
+    // Merge ka nateeja ~target_file_size ki files mein likho. Tombstones yahin drop hote hain.
+    fn write_compaction_outputs(
+        &self,
+        sources: Vec<Box<dyn Iterator<Item = EntryResult>>>,
+        outputs: &mut Vec<Arc<TableHandle>>,
+    ) -> Result<()> {
+        let target = self.options.target_file_size.max(1);
+        let mut builder = SsTableBuilder::with_options(self.options.sstable);
+        for item in MergeIterator::new(sources) {
+            let (key, entry) = item?;
+            // L1 sabse neeche hai: tombstone ko shadow karne ko kuch nahi bacha, to use rakhna bekaar.
+            if matches!(entry, Entry::Delete) {
+                continue;
+            }
+            builder.add(&key, &entry)?;
+            if builder.estimated_size() >= target {
+                self.finish_output(
+                    std::mem::replace(
+                        &mut builder,
+                        SsTableBuilder::with_options(self.options.sstable),
+                    ),
+                    outputs,
+                )?;
+            }
+        }
+        self.finish_output(builder, outputs)
+    }
+
+    // Builder ko nayi file mein likho (khaali ho to kuch nahi) aur `outputs` mein jodo.
+    fn finish_output(
+        &self,
+        builder: SsTableBuilder,
+        outputs: &mut Vec<Arc<TableHandle>>,
+    ) -> Result<()> {
+        if builder.entry_count() == 0 {
+            return Ok(());
+        }
+        let id = self.alloc_id();
+        let path = sst_path(&self.dir, id);
+        builder.finish(&path)?;
+        // Kholne se pehle list mein dalna padega taaki open fail par bhi file hat sake: isliye pehle handle.
+        match open_table(&self.dir, id) {
+            Ok(handle) => {
+                outputs.push(handle);
+                Ok(())
+            }
+            Err(e) => {
+                let _ = fs::remove_file(path);
+                Err(e)
+            }
+        }
     }
 }
 
@@ -513,13 +700,30 @@ impl Db {
         // Manifest ke live tables kholo (newest = sabse bada id, pehle). Koi gayab/kharab ho to open fail:
         // chupchaap data chhod dena galat hoga.
         let mut l0: Vec<Arc<TableHandle>> = Vec::new();
+        let mut l1: Vec<Arc<TableHandle>> = Vec::new();
         for (&id, &level) in mstate.tables.iter().rev() {
-            if level != 0 {
-                return Err(StorageError::Corruption(format!(
-                    "table {id} level {level} par hai, par abhi sirf level 0 supported hai"
-                )));
+            match level {
+                0 => l0.push(open_table(&dir, id)?),
+                1 => l1.push(open_table(&dir, id)?),
+                _ => {
+                    return Err(StorageError::Corruption(format!(
+                        "table {id} level {level} par hai, par sirf level 0 aur 1 supported hain"
+                    )))
+                }
             }
-            l0.push(open_table(&dir, id)?);
+        }
+        // L1 key order mein, aur overlap nahi hona chahiye (warna lookup galat jawab dega).
+        l1.sort_by(|a, b| table_first(a).cmp(table_first(b)));
+        if l1.iter().any(|t| t.table.first_key().is_none()) {
+            return Err(StorageError::Corruption("L1 mein khaali table hai".into()));
+        }
+        if l1
+            .windows(2)
+            .any(|w| table_last(&w[0]) >= table_first(&w[1]))
+        {
+            return Err(StorageError::Corruption(
+                "L1 tables overlap kar rahi hain".into(),
+            ));
         }
         // Manifest mein na hone wali SSTable orphan hai (flush ke beech crash). Uska data WAL mein abhi bhi hai.
         for id in sst_ids.difference(&mstate.tables.keys().copied().collect()) {
@@ -573,6 +777,7 @@ impl Db {
                 memtable_wal: new_wal_id,
                 immutables: Vec::new(),
                 l0,
+                l1,
             })),
             write: Mutex::new(WriteState {
                 wal,
@@ -582,6 +787,7 @@ impl Db {
             flush_lock: Mutex::new(()),
             flush_cv: Condvar::new(),
             manifest: Mutex::new(manifest),
+            compaction: Mutex::new(()),
             next_file_id,
             shutdown: AtomicBool::new(false),
             bg_error: Mutex::new(None),
@@ -640,7 +846,16 @@ impl Db {
             memtable_bytes: state.memtable.approx_size(),
             immutable_memtables: state.immutables.len(),
             l0_table_ids: state.l0.iter().map(|t| t.id).collect(),
+            l1_table_ids: state.l1.iter().map(|t| t.id).collect(),
         }
+    }
+
+    /// L0 ki saari tables ko abhi L1 mein compact karta hai (trigger ka intezaar nahi) aur khatam hone tak ruka rehta hai.
+    ///
+    /// Pehle `flush` nahi hota: sirf disk par pahunch chuka data compact hota hai.
+    pub fn compact(&self) -> Result<()> {
+        self.inner.check_error()?;
+        self.inner.compact(true).map(|_| ())
     }
 }
 
@@ -691,6 +906,12 @@ impl Engine for Db {
         }
         for handle in &state.l0 {
             sources.push(Box::new(SsTable::range_owned(&handle.table, start, end)));
+        }
+        // L1: sirf wahi tables jo [start, end) se overlap karti hain (aur ek key kai tables mein nahi hoti).
+        for handle in &state.l1 {
+            if table_last(handle) >= start && table_first(handle) < end {
+                sources.push(Box::new(SsTable::range_owned(&handle.table, start, end)));
+            }
         }
         // Tombstones yahin hatate hain; error aage pass hota hai.
         let live = MergeIterator::new(sources).filter_map(|item| match item {
