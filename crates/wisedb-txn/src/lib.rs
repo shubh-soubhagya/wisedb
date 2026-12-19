@@ -46,6 +46,9 @@ pub enum TxnError {
 /// Transactions ka result.
 pub type TxnResult<T> = std::result::Result<T, TxnError>;
 
+/// `Snapshot::scan` ka iterator.
+pub type SnapshotScan<'a> = Box<dyn Iterator<Item = TxnResult<(Bytes, Bytes)>> + 'a>;
+
 // Manager ki shared state (ek Mutex ke andar).
 #[derive(Debug)]
 struct State {
@@ -60,6 +63,16 @@ struct State {
 }
 
 impl State {
+    // GC watermark: chalte transactions mein sabse purana read_ts; koi nahi to aakhri commit.
+    // Compaction isse purane (aur har key ke latest ke alawa) versions hata sakti hai, kyunki koi unhe dekhta nahi.
+    fn watermark(&self) -> u64 {
+        self.active
+            .keys()
+            .next()
+            .copied()
+            .unwrap_or(self.last_committed)
+    }
+
     // Transaction khatam: active se hatao aur jo conflict history ab kisi ke kaam ki nahi use saaf karo.
     fn finish(&mut self, read_ts: u64) {
         if let Some(count) = self.active.get_mut(&read_ts) {
@@ -128,12 +141,25 @@ impl TxnManager {
         let mut state = self.lock();
         let read_ts = state.last_committed;
         *state.active.entry(read_ts).or_insert(0) += 1;
+        // Naya read_ts hamesha >= purana watermark (last_committed peeche nahi jaata), isliye watermark monotonic rehta hai.
+        self.engine.set_gc_watermark(Ts(state.watermark()));
         Txn {
             manager: Arc::clone(self),
             read_ts: Ts(read_ts),
             writes: BTreeMap::new(),
             finished: false,
         }
+    }
+
+    /// Neeche ka storage engine (flush/compact jaise operational kaam ke liye).
+    pub fn engine(&self) -> &Arc<MvccDb> {
+        &self.engine
+    }
+
+    /// Read-only snapshot: ab tak ke committed data ka ek sthir nazaara, jab tak `Snapshot` zinda hai.
+    /// Lambi padhai ke dauran compaction chale to bhi snapshot ko apne purane versions milte rehte hain.
+    pub fn snapshot(self: &Arc<Self>) -> Snapshot {
+        Snapshot { txn: self.begin() }
     }
 
     /// Aakhri committed ts.
@@ -243,6 +269,7 @@ impl Txn {
             }
         };
         state.finish(read_ts);
+        manager.engine.set_gc_watermark(Ts(state.watermark()));
         result
     }
 
@@ -250,11 +277,46 @@ impl Txn {
     pub fn rollback(self) {}
 }
 
+/// Read-only snapshot (`TxnManager::snapshot`). Drop hone par watermark aage badh sakta hai.
+#[derive(Debug)]
+pub struct Snapshot {
+    txn: Txn,
+}
+
+impl Snapshot {
+    /// Snapshot ka ts.
+    pub fn read_ts(&self) -> Ts {
+        self.txn.read_ts
+    }
+
+    /// `key` ki snapshot par value.
+    pub fn get(&self, key: &[u8]) -> TxnResult<Option<Bytes>> {
+        self.txn.get(key)
+    }
+
+    /// `[start, end)` ke live key-value jode, sorted, snapshot ke hisaab se. Lazy hai.
+    pub fn scan(&self, start: &[u8], end: &[u8]) -> TxnResult<SnapshotScan<'_>> {
+        let inner = self
+            .txn
+            .manager
+            .engine
+            .scan_at(start, end, self.txn.read_ts)?;
+        // Andar ki reserved keys user ko nahi dikhtin; errors `TxnError` mein.
+        Ok(Box::new(inner.filter_map(|item| match item {
+            Ok((key, _)) if key.starts_with(RESERVED_PREFIX) => None,
+            Ok(pair) => Some(Ok(pair)),
+            Err(e) => Some(Err(TxnError::Storage(e))),
+        })))
+    }
+}
+
 impl Drop for Txn {
     // Commit/rollback na hua ho to bhi chalte transactions ki list se hatao, warna conflict history kabhi saaf nahi hoti.
     fn drop(&mut self) {
         if !self.finished {
-            self.manager.lock().finish(self.read_ts.0);
+            let mut state = self.manager.lock();
+            state.finish(self.read_ts.0);
+            self.manager.engine.set_gc_watermark(Ts(state.watermark()));
         }
     }
 }
@@ -264,7 +326,7 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
     use tempfile::{tempdir, TempDir};
-    use wisedb_storage::{Db, DbOptions, SsTableOptions, SyncMode};
+    use wisedb_storage::{Db, DbOptions, Engine, SsTableOptions, SyncMode};
 
     fn db_options() -> DbOptions {
         DbOptions {
@@ -553,6 +615,182 @@ mod tests {
         assert_eq!(set(&mgr, "next", "1"), Ts(2));
     }
 
+    // Directory mein ab kitni internal (version) entries hain, reserved last_ts ko chhodkar.
+    fn raw_versions(mgr: &Arc<TxnManager>) -> usize {
+        mgr.engine()
+            .inner()
+            .scan(&[], &[0xFF; 40])
+            .unwrap()
+            .map(|r| r.unwrap().0)
+            // Internal key mein user key escaped hoti hai, isliye pehle decode.
+            .filter(|k| {
+                !wisedb_storage::decode_key(k)
+                    .unwrap()
+                    .0
+                    .starts_with(RESERVED_PREFIX)
+            })
+            .count()
+    }
+
+    // Plan ka checkpoint: lambi snapshot ke dauran compaction chale, phir bhi snapshot ko apna purana version mile.
+    #[test]
+    fn long_snapshot_keeps_its_versions_across_compaction() {
+        let dir = tempdir().unwrap();
+        let mgr = open(&dir);
+        for i in 0..20 {
+            set(&mgr, &format!("k{i:02}"), "v0");
+        }
+        let snapshot = mgr.snapshot();
+        // Ab bahut overwrite + delete, aur baar-baar flush/compaction.
+        for round in 1..=10 {
+            for i in 0..20 {
+                if i % 5 == 0 {
+                    let mut t = mgr.begin();
+                    t.delete(format!("k{i:02}").as_bytes()).unwrap();
+                    t.commit().unwrap();
+                } else {
+                    set(&mgr, &format!("k{i:02}"), &format!("v{round}"));
+                }
+            }
+            mgr.engine().inner().flush().unwrap();
+            mgr.engine().inner().compact().unwrap();
+        }
+        // Snapshot ko ab bhi purani poori duniya: 20 keys, sab "v0".
+        for i in 0..20 {
+            assert_eq!(
+                snapshot.get(format!("k{i:02}").as_bytes()).unwrap(),
+                Some(b("v0")),
+                "key {i}"
+            );
+        }
+        let all: Vec<_> = snapshot
+            .scan(b"k", b"l")
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(all.len(), 20);
+        assert!(all.iter().all(|(_, v)| v == &b("v0")));
+        // Naye transaction ko nayi duniya.
+        let now = mgr.begin();
+        assert_eq!(now.get(b"k00").unwrap(), None);
+        assert_eq!(now.get(b"k01").unwrap(), Some(b("v10")));
+    }
+
+    // Snapshot chhodne ke baad compaction purane versions hata de: disk par sirf live data bachta hai.
+    #[test]
+    fn gc_reclaims_old_versions_once_snapshot_is_dropped() {
+        let dir = tempdir().unwrap();
+        let mgr = open(&dir);
+        for i in 0..20 {
+            set(&mgr, &format!("k{i:02}"), "v0");
+        }
+        let snapshot = mgr.snapshot();
+        for round in 1..=10 {
+            for i in 0..20 {
+                set(&mgr, &format!("k{i:02}"), &format!("v{round}"));
+            }
+            mgr.engine().inner().flush().unwrap();
+            mgr.engine().inner().compact().unwrap();
+        }
+        let with_snapshot = raw_versions(&mgr);
+        // Snapshot zinda: 20 purane + naye versions (har key ka v0 aur kam se kam latest) kaafi zyada.
+        assert!(with_snapshot >= 40, "{with_snapshot}");
+        drop(snapshot);
+        // Ek commit watermark aage badhata hai; phir compaction.
+        set(&mgr, "k00", "final");
+        mgr.engine().inner().flush().unwrap();
+        mgr.engine().inner().compact_all().unwrap();
+        assert_eq!(
+            raw_versions(&mgr),
+            20,
+            "ab har key ka sirf ek (latest) version"
+        );
+        let t = mgr.begin();
+        assert_eq!(t.get(b"k00").unwrap(), Some(b("final")));
+        assert_eq!(t.get(b"k07").unwrap(), Some(b("v10")));
+    }
+
+    // Deleted keys (tombstone) bhi GC mein poori tarah gayab; aur purana Put wapas zinda nahi hota,
+    // chahe wo alag L1 file mein ho (boundary par versions na bichdein).
+    #[test]
+    fn gc_drops_tombstones_without_resurrecting_old_versions() {
+        let dir = tempdir().unwrap();
+        let mgr = open(&dir);
+        // Bahut keys: L1 mein kai files, "k050" ka Put ek beech ki file mein.
+        let mut t = mgr.begin();
+        for i in 0..200 {
+            t.put(format!("k{i:03}").as_bytes(), b"payload-payload-payload")
+                .unwrap();
+        }
+        t.commit().unwrap();
+        mgr.engine().inner().flush().unwrap();
+        mgr.engine().inner().compact().unwrap();
+        assert!(mgr.engine().inner().stats().l1_table_ids.len() > 2);
+        // Ab sirf kuch keys delete: L0 mein chhoti range, L1 ki purani files non-overlapping rehti hain.
+        for key in ["k050", "k051", "k150"] {
+            let mut t = mgr.begin();
+            t.delete(key.as_bytes()).unwrap();
+            t.commit().unwrap();
+        }
+        mgr.begin().rollback();
+        mgr.engine().inner().flush().unwrap();
+        mgr.engine().inner().compact_all().unwrap();
+        let t = mgr.begin();
+        for key in ["k050", "k051", "k150"] {
+            assert_eq!(
+                t.get(key.as_bytes()).unwrap(),
+                None,
+                "{key} wapas zinda ho gayi"
+            );
+        }
+        assert_eq!(t.get(b"k052").unwrap(), Some(b("payload-payload-payload")));
+        // Tombstone aur purane Put dono gaye: 200 - 3 = 197 versions.
+        assert_eq!(raw_versions(&mgr), 197);
+        drop(t);
+        // Restart ke baad bhi wahi.
+        drop(mgr);
+        let mgr = open(&dir);
+        assert_eq!(mgr.begin().get(b"k050").unwrap(), None);
+        assert_eq!(raw_versions(&mgr), 197);
+    }
+
+    // Boundary: purana Put ek L1 file mein, uska tombstone L0 mein; file ki range L0 ki range se jaise-taise bachti hai.
+    // `expand_range` ke bina tombstone hat jaata aur purana Put wapas zinda ho jaata. Normal (poora nahi) compaction par.
+    #[test]
+    fn gc_expands_range_so_versions_of_a_key_are_never_split() {
+        let dir = tempdir().unwrap();
+        let options = DbOptions {
+            // Har entry apni alag L1 file: boundary hamesha version ke beech.
+            target_file_size: 1,
+            l0_compaction_trigger: 100,
+            memtable_size_limit: usize::MAX,
+            ..db_options()
+        };
+        let db = Db::open_with_options(dir.path(), options).unwrap();
+        let mgr = TxnManager::open(Arc::new(MvccDb::new(db))).unwrap();
+        for key in ["a", "k", "z"] {
+            set(&mgr, key, "old");
+        }
+        mgr.engine().inner().flush().unwrap();
+        mgr.engine().inner().compact().unwrap();
+        assert!(mgr.engine().inner().stats().l1_table_ids.len() >= 3);
+        let mut t = mgr.begin();
+        t.delete(b"k").unwrap();
+        t.commit().unwrap();
+        // Watermark aage badhao, phir sirf tombstone wali L0 ko compact karo.
+        mgr.begin().rollback();
+        mgr.engine().inner().flush().unwrap();
+        mgr.engine().inner().compact().unwrap();
+        assert_eq!(
+            mgr.begin().get(b"k").unwrap(),
+            None,
+            "purana Put wapas zinda ho gaya"
+        );
+        assert_eq!(mgr.begin().get(b"a").unwrap(), Some(b("old")));
+        // "k" ke dono version (Put aur tombstone) gaye, baaki do bache.
+        assert_eq!(raw_versions(&mgr), 2);
+    }
+
     // Model: 3 slots, random begin/put/delete/get/commit/rollback ek thread se interleave. Model SI ke niyam
     // seedhe likhta hai (committed log + conflict = "mere likhe key par read_ts ke baad koi commit").
     #[derive(Clone, Debug)]
@@ -563,6 +801,8 @@ mod tests {
         Get(usize, u8),
         Commit(usize),
         Rollback(usize),
+        // Flush + compaction (GC chalta hai): chalte transactions ko fir bhi apna snapshot dikhna chahiye.
+        Compact,
     }
 
     fn op_strategy() -> impl Strategy<Value = Op> {
@@ -573,6 +813,7 @@ mod tests {
             6 => (0usize..3, 0u8..5).prop_map(|(s, k)| Op::Get(s, k)),
             4 => (0usize..3).prop_map(Op::Commit),
             1 => (0usize..3).prop_map(Op::Rollback),
+            2 => Just(Op::Compact),
         ]
     }
 
@@ -648,6 +889,10 @@ mod tests {
                                 log.push((last, m.writes));
                             }
                         }
+                    }
+                    Op::Compact => {
+                        mgr.engine().inner().flush().unwrap();
+                        mgr.engine().inner().compact().unwrap();
                     }
                     Op::Rollback(s) => {
                         if let Some(t) = txns[s].take() {

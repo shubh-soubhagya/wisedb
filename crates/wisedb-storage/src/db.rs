@@ -36,6 +36,7 @@ use std::time::Duration;
 use crate::batch::{BatchOp, WriteBatch};
 use crate::engine::{Engine, Key, ScanIter, Value};
 use crate::error::{Result, StorageError};
+use crate::filter::{CompactionFilter, CompactionSession};
 use crate::fsutil::sync_dir;
 use crate::manifest::{Manifest, VersionEdit};
 use crate::memtable::{Entry, MemTable, MemTableCursor};
@@ -149,6 +150,8 @@ struct Inner {
     manifest: Mutex<Manifest>,
     // Ek waqt par ek hi compaction (flusher ka ya `Db::compact` ka).
     compaction: Mutex<()>,
+    // Upar ki layer (MVCC) ka compaction niyam, agar laga ho.
+    filter: RwLock<Option<Arc<dyn CompactionFilter>>>,
     // WAL aur SSTable dono ke liye ek hi id ginti.
     next_file_id: AtomicU64,
     // Db band ho raha hai.
@@ -439,7 +442,7 @@ impl Inner {
                 // Har flush ke turant baad compaction check: lagataar writes mein naya immutable hamesha
                 // ready rehta hai, to "flush ka kaam khatam hone par" check karne se compaction starve ho jaati.
                 // Isse L0 kabhi trigger + 1 se upar nahi jaata.
-                let compacted = match self.compact(false) {
+                let compacted = match self.compact(false, false) {
                     Ok(compacted) => compacted,
                     Err(e) => {
                         self.set_error(&e);
@@ -500,11 +503,17 @@ impl Inner {
     // Compaction ke baad tombstones (`Delete`) aur dabe hue purane versions **gayab** ho jaate hain. Ye tabhi
     // surakshit hai jab L1 sabse neeche ki level ho (neeche koi purani value nahi) aur kisi snapshot ko
     // purana version nahi chahiye (abhi snapshots nahi hain; MVCC aane par yahan watermark dekhna hoga).
-    fn compact(&self, force: bool) -> Result<bool> {
+    fn compact(&self, force: bool, full: bool) -> Result<bool> {
         let _serial = self.compaction.lock().map_err(|_| poisoned("compaction"))?;
         let snapshot = self.snapshot();
         let trigger = self.options.l0_compaction_trigger.max(1);
-        if snapshot.l0.is_empty() || (!force && snapshot.l0.len() <= trigger) {
+        // `full`: L0 khaali ho tab bhi L1 ki saari tables dobara likho (GC ke liye: filter naye watermark se
+        // purane versions tab hi hata sakta hai jab table compaction mein shamil ho).
+        if full && snapshot.l0.is_empty() {
+            if snapshot.l1.is_empty() {
+                return Ok(false);
+            }
+        } else if snapshot.l0.is_empty() || (!force && snapshot.l0.len() <= trigger) {
             return Ok(false);
         }
         let inputs_l0 = snapshot.l0.clone();
@@ -512,15 +521,29 @@ impl Inner {
         // L0 ki combined key range.
         let lo = inputs_l0.iter().map(|t| table_first(t)).min();
         let hi = inputs_l0.iter().map(|t| table_last(t)).max();
+        // Filter laga ho to range failao: boundary ki logical key ke saare versions L1 se bhi aayein.
+        let filter = self
+            .filter
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let range = match (lo, hi) {
+            (Some(lo), Some(hi)) => Some(match &filter {
+                Some(f) => f.expand_range(lo, hi),
+                None => (lo.to_vec(), hi.to_vec()),
+            }),
+            _ => None,
+        };
         // Overlapping L1 tables (range dono taraf inclusive).
-        let inputs_l1: Vec<Arc<TableHandle>> = match (lo, hi) {
-            (Some(lo), Some(hi)) => snapshot
+        let inputs_l1: Vec<Arc<TableHandle>> = match &range {
+            _ if full => snapshot.l1.clone(),
+            Some((lo, hi)) => snapshot
                 .l1
                 .iter()
-                .filter(|t| table_last(t) >= lo && table_first(t) <= hi)
+                .filter(|t| table_last(t) >= &lo[..] && table_first(t) <= &hi[..])
                 .cloned()
                 .collect(),
-            _ => Vec::new(),
+            None => Vec::new(),
         };
 
         // Sources nayi se purani: pehle L0 (newest pehle), phir L1 (alag-alag keys, to order maayne nahi rakhta).
@@ -534,7 +557,7 @@ impl Inner {
 
         // Merge karke naye tables likho. Koi bhi error aaye to adhoori outputs hata do; inputs ko chhua nahi gaya.
         let mut outputs: Vec<Arc<TableHandle>> = Vec::new();
-        if let Err(e) = self.write_compaction_outputs(sources, &mut outputs) {
+        if let Err(e) = self.write_compaction_outputs(sources, filter.as_deref(), &mut outputs) {
             for t in &outputs {
                 let _ = fs::remove_file(sst_path(&self.dir, t.id));
             }
@@ -589,8 +612,10 @@ impl Inner {
     fn write_compaction_outputs(
         &self,
         sources: Vec<Box<dyn Iterator<Item = EntryResult>>>,
+        filter: Option<&dyn CompactionFilter>,
         outputs: &mut Vec<Arc<TableHandle>>,
     ) -> Result<()> {
+        let mut session: Option<Box<dyn CompactionSession>> = filter.map(|f| f.begin());
         let target = self.options.target_file_size.max(1);
         let mut builder = SsTableBuilder::with_options(self.options.sstable);
         for item in MergeIterator::new(sources) {
@@ -598,6 +623,12 @@ impl Inner {
             // L1 sabse neeche hai: tombstone ko shadow karne ko kuch nahi bacha, to use rakhna bekaar.
             if matches!(entry, Entry::Delete) {
                 continue;
+            }
+            // Upar ki layer (MVCC) ka niyam: purane, ab kisi ko na dikhne wale versions hatao.
+            if let Some(session) = session.as_mut() {
+                if !session.keep(&key, &entry)? {
+                    continue;
+                }
             }
             builder.add(&key, &entry)?;
             if builder.estimated_size() >= target {
@@ -794,6 +825,7 @@ impl Db {
             flush_cv: Condvar::new(),
             manifest: Mutex::new(manifest),
             compaction: Mutex::new(()),
+            filter: RwLock::new(None),
             next_file_id,
             shutdown: AtomicBool::new(false),
             bg_error: Mutex::new(None),
@@ -856,12 +888,30 @@ impl Db {
         }
     }
 
+    /// Poora compaction: L0 ke saath **saari** L1 tables dobara likhta hai (L0 khaali ho tab bhi).
+    ///
+    /// Compaction filter (jaise MVCC GC) naye watermark se jo purane versions ab hata sakta hai, unhe hatane ka
+    /// tareeka. Mehnga hai (poora data dobara likhta hai), isliye kabhi-kabhi ke liye.
+    pub fn compact_all(&self) -> Result<()> {
+        self.inner.check_error()?;
+        self.inner.compact(true, true).map(|_| ())
+    }
+
+    /// Compaction ke dauran entries chhantne ka niyam lagata hai (jaise MVCC ka purane versions hatana).
+    pub fn set_compaction_filter(&self, filter: Arc<dyn CompactionFilter>) {
+        *self
+            .inner
+            .filter
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(filter);
+    }
+
     /// L0 ki saari tables ko abhi L1 mein compact karta hai (trigger ka intezaar nahi) aur khatam hone tak ruka rehta hai.
     ///
     /// Pehle `flush` nahi hota: sirf disk par pahunch chuka data compact hota hai.
     pub fn compact(&self) -> Result<()> {
         self.inner.check_error()?;
-        self.inner.compact(true).map(|_| ())
+        self.inner.compact(true, false).map(|_| ())
     }
 }
 

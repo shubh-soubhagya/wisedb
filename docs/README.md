@@ -30,6 +30,7 @@ Repo ki har file ka kaam [../FILES.md](../FILES.md) mein hai.
 - [compaction.md](concepts/compaction.md): L0 -> L1, tombstone kab hatta hai, manifest ka atomic edit.
 - [mvcc-keys.md](concepts/mvcc-keys.md): versions, internal key, order-preserving escape, `get_at` / `scan_at`.
 - [transactions.md](concepts/transactions.md): snapshot isolation, first-committer-wins, write skew, commit ka kram.
+- [mvcc-gc.md](concepts/mvcc-gc.md): watermark, purane versions ka GC, `expand_range`, `compact_all`.
 
 ### daily-log/
 - [day-02-memtable.md](daily-log/day-02-memtable.md)
@@ -41,6 +42,7 @@ Repo ki har file ka kaam [../FILES.md](../FILES.md) mein hai.
 - [day-08-compaction.md](daily-log/day-08-compaction.md)
 - [day-09-mvcc.md](daily-log/day-09-mvcc.md)
 - [day-10-transactions.md](daily-log/day-10-transactions.md)
+- [day-11-snapshots-gc.md](daily-log/day-11-snapshots-gc.md)
 
 ### decisions/
 - [0001-crate-name-wisedb-storage.md](decisions/0001-crate-name-wisedb-storage.md)
@@ -51,6 +53,7 @@ Repo ki har file ka kaam [../FILES.md](../FILES.md) mein hai.
 - [0006-compaction-design.md](decisions/0006-compaction-design.md)
 - [0007-mvcc-wrapper-design.md](decisions/0007-mvcc-wrapper-design.md)
 - [0008-transaction-design.md](decisions/0008-transaction-design.md)
+- [0009-mvcc-gc-design.md](decisions/0009-mvcc-gc-design.md)
 
 ## Likhne ke niyam
 - Har naye kaam ke saath uska doc update karo (setup, daily-log, ya decision).
