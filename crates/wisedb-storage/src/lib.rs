@@ -10,6 +10,7 @@ mod error;
 mod fsutil;
 mod manifest;
 mod memtable;
+mod merge;
 mod sstable;
 mod sstable_reader;
 mod wal;
@@ -21,9 +22,10 @@ mod db_tests;
 pub use batch::{BatchOp, WriteBatch};
 pub use bloom::Bloom;
 pub use db::{Db, DbOptions, DbStats};
-pub use engine::{Engine, Key, Value};
+pub use engine::{Engine, Key, ScanIter, Value};
 pub use error::{Result, StorageError};
-pub use memtable::{Entry, MemTable};
+pub use memtable::{Entry, MemTable, MemTableCursor};
+pub use merge::{EntryResult, MergeIterator};
 pub use sstable::{
     write_memtable, write_memtable_with, BlockMeta, SsTableBuilder, SsTableInfo, SsTableOptions,
     BLOCK_SIZE, CRC_LEN, DEFAULT_BLOOM_BITS_PER_KEY, FOOTER_LEN, MAGIC,

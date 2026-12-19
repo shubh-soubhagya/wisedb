@@ -7,6 +7,7 @@
 use std::ops::Bound;
 // AtomicUsize: lock ke bina thread-safe counter; Ordering: batata hai memory ordering kitni strict ho.
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 // Bytes: cheap-clone wala byte buffer (clone par sirf refcount badhta hai, copy nahi hoti).
 use bytes::Bytes;
@@ -129,6 +130,24 @@ impl MemTable {
             .map(|e| (e.key().clone(), e.value().clone()))
     }
 
+    /// Pehli entry jo `lower` bound ke andar ho aur `end` (exclusive) se pehle ho. `end = None` ka matlab koi had nahi.
+    ///
+    /// Ye `MemTableCursor` ka building block hai: har call ek naya lookup hai (O(log n)), kisi borrow ya
+    /// iterator ko zinda nahi rakhta.
+    pub fn first_in(&self, lower: Bound<&[u8]>, end: Option<&[u8]>) -> Option<(Bytes, Entry)> {
+        // Ulti ya khaali range par skiplist range panic kar sakti hai, isliye pehle hi rok do.
+        if let (Bound::Included(l) | Bound::Excluded(l), Some(e)) = (lower, end) {
+            if l >= e {
+                return None;
+            }
+        }
+        let upper = end.map_or(Bound::Unbounded, Bound::Excluded);
+        self.map
+            .range::<[u8], _>((lower, upper))
+            .next()
+            .map(|e| (e.key().clone(), e.value().clone()))
+    }
+
     /// Ab tak likhe gaye key+value bytes ka andaaza.
     ///
     /// Overwrite ya delete par purani entry ke bytes ghataye nahi jaate, isliye
@@ -150,6 +169,56 @@ impl MemTable {
     /// tab ye sirf andaaza hai (counter `Relaxed` hai); likhna rukne par exact hota hai.
     pub fn len(&self) -> usize {
         self.map.len()
+    }
+}
+
+/// MemTable ke upar ek **owned** cursor: `start` (inclusive) se `end` (exclusive) tak sorted order mein.
+///
+/// `range`/`iter` iterator MemTable ko borrow karte hain, isliye unhe `Db` ke scan jaise lambe samay tak chalne
+/// wale iterator mein rakhna mushkil hai. Ye cursor `Arc<MemTable>` ka malik hai aur har `next` par
+/// "pichhli key ke baad pehli" dhoondhta hai.
+///
+/// Dhyan: ye concurrent writes ko dekh sakta hai. Cursor ke aage (badi key par) koi naya write aaye to wo dikhega;
+/// peeche (chhoti key par) aaye to nahi. Poora snapshot isolation MVCC (Week 2) mein aayega.
+#[derive(Debug)]
+pub struct MemTableCursor {
+    // Jis MemTable par chal rahe hain (Arc se zinda rakhta hai).
+    mem: Arc<MemTable>,
+    // Agli entry is bound ke baad se dhoondho. Shuru mein start (inclusive), phir pichhli key (exclusive).
+    lower: Bound<Bytes>,
+    // Ye aur isse badi keys par ruk jao.
+    end: Option<Bytes>,
+}
+
+impl MemTableCursor {
+    /// `start` (inclusive) se `end` (exclusive) tak ka cursor. `start >= end` par khaali.
+    pub fn new(mem: Arc<MemTable>, start: &[u8], end: &[u8]) -> Self {
+        Self {
+            mem,
+            lower: Bound::Included(Bytes::copy_from_slice(start)),
+            end: Some(Bytes::copy_from_slice(end)),
+        }
+    }
+}
+
+impl Iterator for MemTableCursor {
+    type Item = (Bytes, Entry);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        // Bound<Bytes> ko Bound<&[u8]> mein badlo (koi copy nahi).
+        let lower = match &self.lower {
+            Bound::Included(b) => Bound::Included(b.as_ref()),
+            Bound::Excluded(b) => Bound::Excluded(b.as_ref()),
+            Bound::Unbounded => Bound::Unbounded,
+        };
+        let item = self.mem.first_in(lower, self.end.as_deref());
+        match &item {
+            // Agli baar is key ke baad se.
+            Some((key, _)) => self.lower = Bound::Excluded(key.clone()),
+            // Khatam: dobara kabhi kuch na do, chahe naye writes aa jaayein.
+            None => self.end = Some(Bytes::new()),
+        }
+        item
     }
 }
 
@@ -214,6 +283,32 @@ mod tests {
         assert_eq!(keys, vec![b("b"), b("c")]);
         // start >= end par khaali iterator aur koi panic nahi.
         assert_eq!(mt.range(b"d", b"b").count(), 0);
+    }
+
+    // Cursor: sorted, end exclusive, ulti range khaali, aur khatam hone ke baad naye writes se zinda nahi hota.
+    #[test]
+    fn cursor_walks_sorted_and_stays_finished() {
+        let mt = Arc::new(MemTable::new());
+        for k in ["d", "a", "c", "b", "e"] {
+            mt.put(b(k), b(k));
+        }
+        mt.delete(b("cc"));
+        let keys: Vec<Bytes> = MemTableCursor::new(Arc::clone(&mt), b"b", b"e")
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(keys, vec![b("b"), b("c"), b("cc"), b("d")]);
+        assert_eq!(MemTableCursor::new(Arc::clone(&mt), b"d", b"b").count(), 0);
+        assert_eq!(MemTableCursor::new(Arc::clone(&mt), b"d", b"d").count(), 0);
+        // Cursor khatam hone ke baad naya write aaye to bhi None hi rahe (fused).
+        let mut cursor = MemTableCursor::new(Arc::clone(&mt), b"a", b"z");
+        assert_eq!(cursor.by_ref().count(), 6);
+        mt.put(b("zz0"), b("late"));
+        assert!(cursor.next().is_none());
+        // Chalte cursor ko aage ki key par naya write dikh sakta hai.
+        let mut live = MemTableCursor::new(Arc::clone(&mt), b"a", b"zzz");
+        assert_eq!(live.next().unwrap().0, b("a"));
+        mt.put(b("a5"), b("new"));
+        assert_eq!(live.next().unwrap().0, b("a5"));
     }
 
     // Test 5b: iter() poori table sorted order mein de, tombstone samet.

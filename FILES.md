@@ -12,6 +12,7 @@ wisedb/
 ├── .github/
 │   └── workflows/
 │       └── ci.yml
+├── README.md
 ├── Cargo.toml
 ├── Cargo.lock
 ├── FILES.md
@@ -36,6 +37,7 @@ wisedb/
             ├── wal.rs
             ├── sstable.rs
             ├── sstable_reader.rs
+            ├── merge.rs
             ├── bloom.rs
             ├── codec.rs
             ├── manifest.rs
@@ -51,6 +53,7 @@ wisedb/
 | [.gitignore](.gitignore) | Git ko batati hai ki kin files ko track nahi karna: `/target`, `/data/`, `*.log`, `*.wal`, `*.sst`, `.vscode/`, `.idea/`. | `target/` bahut bada build output hai. `/data/`, `*.log`, `*.wal`, `*.sst` runtime ka data hai, code nahi. Editor folders personal hote hain. |
 | [.gitattributes](.gitattributes) | `* text=auto eol=lf` aur `*.pdf binary`. | Windows (CRLF) aur Linux (LF) par line endings ek jaise rahein, warna `cargo fmt --check` CI par fail ho sakta hai. PDF ko text samajh kar badla na jaaye. |
 | [.github/workflows/ci.yml](.github/workflows/ci.yml) | GitHub Actions: Windows aur Ubuntu par `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test`. | Har push par automatic check, aur dono OS par, kyunki file-handling ke bugs aksar ek hi OS par dikhte hain. |
+| [README.md](README.md) | Project ka front page: WiseDB kya hai, status, build/test commands. | Repo kholne wale ko sabse pehle yahi dikhta hai. |
 | [Cargo.toml](Cargo.toml) | **Workspace ka root manifest.** `members = ["crates/*"]`, common `version`/`edition`/`license`, aur `[workspace.dependencies]` (saare dependency versions ek jagah). | Ek workspace mein kai crates ek saath build/test hote hain. Versions ek jagah rehne se do crates alag version nahi kheench sakte. |
 | [Cargo.lock](Cargo.lock) | Cargo khud banata hai. Har dependency ka **exact** version aur checksum. | Har machine aur CI par bilkul wahi versions. Hand se edit mat karo. WiseDB ek server banega, isliye commit karna recommended hai. |
 | [rust-toolchain.toml](rust-toolchain.toml) | `stable` toolchain, saath mein `rustfmt` aur `clippy`. | Jo bhi repo kholta hai, rustup usi toolchain aur components ko laga deta hai. |
@@ -73,13 +76,16 @@ Docs intent ke hisaab se folders mein baante gaye hain. Index: [docs/README.md](
 | [docs/concepts/wal-and-fsync.md](docs/concepts/wal-and-fsync.md) | WAL, `flush` vs `sync_all`, `SyncMode`, crc32, torn write, batch atomicity, Mutex vs lock-free. | Durability ke concepts ek jagah, simple bhasha mein. |
 | [docs/concepts/sstable-layout.md](docs/concepts/sstable-layout.md) | SSTable file layout (v2): data blocks, index, bloom, footer, checksums, magic. | Disk format ek jagah likha rahe. |
 | [docs/concepts/lsm-read-write-path.md](docs/concepts/lsm-read-write-path.md) | LSM ka write/read path, snapshot, flush ka kram, manifest, recovery, backpressure. | Engine kaise jur kar kaam karta hai, ek jagah. |
+| [docs/concepts/merge-iterator.md](docs/concepts/merge-iterator.md) | Merge iterator ka concept. | Scan ka dil samajhne ke liye. |
 | [docs/concepts/bloom-filter.md](docs/concepts/bloom-filter.md) | Bloom filter kya hai, false positive, double hashing, stable hash. | "Nahi hai" ka jawab disk padhe bina. |
 | [docs/daily-log/day-04-sstable-writer.md](docs/daily-log/day-04-sstable-writer.md) | Day 4 ka kaam: writer, tests, plan se alag baatein, Day 5 ke notes. | Roz ka record. |
+| [docs/daily-log/day-07-merge-scan.md](docs/daily-log/day-07-merge-scan.md) | Day 7: merge iterator, lazy scan, checkpoint proptest. | Roz ka record. |
 | [docs/daily-log/day-06-lsm-engine.md](docs/daily-log/day-06-lsm-engine.md) | Day 6 ka kaam: engine jodna, flush, manifest, recovery, tests, Day 7 ke notes. | Roz ka record. |
 | [docs/daily-log/day-05-sstable-reader-bloom.md](docs/daily-log/day-05-sstable-reader-bloom.md) | Day 5 ka kaam: reader, bloom, plan se aage ke best practices, edge-case tests, Day 6 ke notes. | Roz ka record. |
 | [docs/daily-log/day-02-memtable.md](docs/daily-log/day-02-memtable.md) | Day 2 ka kaam: steps, tests, error aur fix. | Roz ka record, taaki kal kaam wahin se shuru ho. |
 | [docs/daily-log/day-03-wal.md](docs/daily-log/day-03-wal.md) | Day 3 ka kaam: Day 1 ke chhoote hue kaam, WAL, tests, Day 4 ke notes. | Roz ka record. |
 | [docs/decisions/0001-crate-name-wisedb-storage.md](docs/decisions/0001-crate-name-wisedb-storage.md) | Crate rename ka faisla aur wajah. | Faisle ke peeche ka context kho na jaaye. |
+| [docs/decisions/0005-lazy-scan-design.md](docs/decisions/0005-lazy-scan-design.md) | Scan ke faisle: Result items, owned cursors, snapshot isolation nahi. | Wajah yaad rahe. |
 | [docs/decisions/0004-lsm-engine-design.md](docs/decisions/0004-lsm-engine-design.md) | LSM engine ke faisle aur seemayein. | Crash safety ke faislon ki wajah. |
 | [docs/decisions/0003-sstable-format-v2.md](docs/decisions/0003-sstable-format-v2.md) | SSTable v2: checksums, last_key, stable hash, positional reads, aur jo nahi kiya. | Plan se alag faislon ki wajah. |
 | [docs/decisions/0002-wal-design-choices.md](docs/decisions/0002-wal-design-choices.md) | WAL ke design faisle: torn tukda kaatna, har append par flush, lock ka daayra, seemayein. | Jo cheezein code se nahi dikhtin (kyun aisa, aur kya nahi hota) unka record. |
@@ -101,6 +107,7 @@ Docs intent ke hisaab se folders mein baante gaye hain. Index: [docs/README.md](
 | [src/wal.rs](crates/wisedb-storage/src/wal.rs) | Write-Ahead Log: record format (crc32 + len + type + payload), `encode_record`/`decode_record`, `SyncMode`, `Wal` (append/sync), `replay`. | Crash par RAM ka data ud jaata hai. Har write pehle disk par log hoti hai, replay se MemTable wapas banta hai. |
 | [src/sstable.rs](crates/wisedb-storage/src/sstable.rs) | SSTable writer: `SsTableBuilder` (add/finish), `SsTableOptions`, `write_memtable`, file layout constants. | MemTable bhar jaane par uska sorted data disk par immutable file me jaata hai, har hissa checksum ke saath. |
 | [src/sstable_reader.rs](crates/wisedb-storage/src/sstable_reader.rs) | `SsTable`: `open`, `get`, `range`, `iter`, `verify`; checksum-verified, bounds-checked, lock-free reads. | Disk se key dhoondhna: range -> bloom -> index -> ek block. |
+| [src/merge.rs](crates/wisedb-storage/src/merge.rs) | `MergeIterator`: kai sorted sources ka lazy k-way merge (heap), nayi source jeetti hai, tombstone guzarta hai. | `Db::scan` isi par bana hai; Day 8 compaction bhi yahi use karega. |
 | [src/bloom.rs](crates/wisedb-storage/src/bloom.rs) | Bloom filter (`xxh3` hash, double hashing) aur uska disk format. | "Ye key is file mein nahi hai" ka jawab disk padhe bina. |
 | [src/codec.rs](crates/wisedb-storage/src/codec.rs) | Bounds-checked byte `Reader` (WAL aur SSTable dono use karte hain). | Kharab data par panic ki jagah `Corruption`; ek hi code do jagah. |
 | [src/db.rs](crates/wisedb-storage/src/db.rs) | `Db`, LSM engine: MemTable + immutables + L0 SSTables, background flush, manifest, recovery, `Engine` implement karta hai. | Sab layers ko jodkar crash-safe key-value store. |

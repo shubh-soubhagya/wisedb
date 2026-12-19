@@ -64,7 +64,10 @@ fn truncate(path: &Path, new_len: u64) {
 fn live_scan(db: &Db) -> Vec<(Vec<u8>, Vec<u8>)> {
     db.scan(&[], &[0xFF])
         .unwrap()
-        .map(|(k, v)| (k.to_vec(), v.to_vec()))
+        .map(|item| {
+            let (k, v) = item.unwrap();
+            (k.to_vec(), v.to_vec())
+        })
         .collect()
 }
 
@@ -116,7 +119,7 @@ fn basic_operations() {
     assert_eq!(db.get(b"b").unwrap(), None);
     assert_eq!(db.get(b"a").unwrap(), Some(b("1")));
     assert_eq!(db.get(b"zzz").unwrap(), None);
-    let all: Vec<_> = db.scan(b"a", b"z").unwrap().collect();
+    let all: Vec<_> = db.scan(b"a", b"z").unwrap().map(|r| r.unwrap()).collect();
     assert_eq!(all, vec![(b("a"), b("1")), (b("c"), b("3"))]);
     let mut batch = WriteBatch::new();
     batch.put(b("d"), b("4"));
@@ -570,6 +573,8 @@ enum Op {
     Batch(Vec<(u8, Option<Vec<u8>>)>),
     Flush,
     Reopen,
+    Get(u8),
+    Scan(u8, u8),
 }
 
 fn op_strategy() -> impl Strategy<Value = Op> {
@@ -580,11 +585,13 @@ fn op_strategy() -> impl Strategy<Value = Op> {
         2 => proptest::collection::vec((0u8..24, proptest::option::of(value)), 1..4).prop_map(Op::Batch),
         1 => Just(Op::Flush),
         1 => Just(Op::Reopen),
+        3 => (0u8..26).prop_map(Op::Get),
+        3 => (0u8..26, 0u8..26).prop_map(|(a, b)| Op::Scan(a, b)),
     ]
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(12))]
+    #![proptest_config(ProptestConfig::with_cases(24))]
 
     #[test]
     fn matches_model_across_flushes_and_reopens(ops in proptest::collection::vec(op_strategy(), 0..80)) {
@@ -618,6 +625,32 @@ proptest! {
                     db.as_ref().unwrap().write_batch(batch).unwrap();
                 }
                 Op::Flush => db.as_ref().unwrap().flush().unwrap(),
+                Op::Get(k) => {
+                    let got = db.as_ref().unwrap().get(&[k]).unwrap().map(|b| b.to_vec());
+                    prop_assert_eq!(got, model.get(&vec![k]).cloned());
+                }
+                Op::Scan(lo, hi) => {
+                    // Random bounds (lo > hi bhi): model ki range sirf lo < hi par hoti hai, warna khaali.
+                    let got: Vec<(Vec<u8>, Vec<u8>)> = db
+                        .as_ref()
+                        .unwrap()
+                        .scan(&[lo], &[hi])
+                        .unwrap()
+                        .map(|r| {
+                            let (k, v) = r.unwrap();
+                            (k.to_vec(), v.to_vec())
+                        })
+                        .collect();
+                    let expected: Vec<(Vec<u8>, Vec<u8>)> = if lo < hi {
+                        model
+                            .range(vec![lo]..vec![hi])
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    prop_assert_eq!(got, expected);
+                }
                 Op::Reopen => {
                     // Pehle purana Db drop (file handles + lock), phir naya.
                     drop(db.take());

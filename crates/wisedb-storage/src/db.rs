@@ -24,7 +24,7 @@
 //! (SSTable orphan hai, startup par hata di jaati hai); kadam 2 ke baad SSTable manifest mein hai aur
 //! WAL bekaar ginta hai (startup par hata diya jaata hai).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -33,14 +33,13 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use bytes::Bytes;
-
 use crate::batch::{BatchOp, WriteBatch};
-use crate::engine::{Engine, Key, Value};
+use crate::engine::{Engine, Key, ScanIter, Value};
 use crate::error::{Result, StorageError};
 use crate::fsutil::sync_dir;
 use crate::manifest::{Manifest, VersionEdit};
-use crate::memtable::{Entry, MemTable};
+use crate::memtable::{Entry, MemTable, MemTableCursor};
+use crate::merge::{EntryResult, MergeIterator};
 use crate::sstable::{write_memtable_with, SsTableOptions};
 use crate::sstable_reader::SsTable;
 use crate::wal::{replay_prefix, SyncMode, Wal, WalRecord};
@@ -99,7 +98,7 @@ struct ImmMem {
 #[derive(Debug)]
 struct TableHandle {
     id: u64,
-    table: SsTable,
+    table: Arc<SsTable>,
 }
 
 // Db ka ek "snapshot": reader isko clone karke (sasta, sirf Arcs) bina lock ke padhta hai.
@@ -210,7 +209,7 @@ fn open_table(dir: &Path, id: u64) -> Result<Arc<TableHandle>> {
     }
     Ok(Arc::new(TableHandle {
         id,
-        table: SsTable::open(&path)?,
+        table: Arc::new(SsTable::open(&path)?),
     }))
 }
 
@@ -591,7 +590,17 @@ impl Db {
         let worker = Arc::clone(&inner);
         let flusher = std::thread::Builder::new()
             .name("wisedb-flush".into())
-            .spawn(move || worker.flusher_loop())?;
+            .spawn(move || {
+                // Panic hua to bhi error record karo, warna backpressure mein ruke writers hamesha wait karte.
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    worker.flusher_loop()
+                }));
+                if outcome.is_err() {
+                    worker.set_error(&StorageError::Corruption(
+                        "flusher thread panic ho gaya".into(),
+                    ));
+                }
+            })?;
         Ok(Self {
             inner,
             flusher: Some(flusher),
@@ -664,34 +673,32 @@ impl Engine for Db {
         self.inner.write(&WalRecord::Delete { key })
     }
 
-    fn scan(
-        &self,
-        start: &[u8],
-        end: &[u8],
-    ) -> Result<Box<dyn Iterator<Item = (Key, Value)> + '_>> {
-        // Abhi ke liye saari layers ki range ko ek map mein milate hain: purani layer pehle daalo,
-        // nayi baad mein (wo overwrite kar deti hai), phir tombstones hatao. Ye poora nateeja memory mein
-        // rakhta hai; Day 7 mein ise lazy merge iterator se badalna hai.
+    fn scan(&self, start: &[u8], end: &[u8]) -> Result<ScanIter<'_>> {
+        // Lazy k-way merge: har layer ek sorted source hai, nayi se purani order mein
+        // (active MemTable, immutables, phir L0 tables). Same key par nayi layer jeet-ti hai.
+        // Sources `Arc` rakhte hain, isliye iterator `Db` ko borrow nahi karta aur flush/swap se nahi tootta.
+        // Note: MemTable cursor live hai, to scan chalte waqt hui nayi writes dikh sakti hain
+        // (snapshot isolation nahi; wo Week 2 ke MVCC mein aayega).
         let state = self.inner.snapshot();
-        let mut merged: BTreeMap<Bytes, Entry> = BTreeMap::new();
-        for table in state.l0.iter().rev() {
-            for item in table.table.range(start, end) {
-                let (key, entry) = item?;
-                merged.insert(key, entry);
-            }
+        let mut sources: Vec<Box<dyn Iterator<Item = EntryResult>>> = Vec::new();
+        sources.push(Box::new(
+            MemTableCursor::new(Arc::clone(&state.memtable), start, end).map(Ok),
+        ));
+        for imm in &state.immutables {
+            sources.push(Box::new(
+                MemTableCursor::new(Arc::clone(&imm.mem), start, end).map(Ok),
+            ));
         }
-        for imm in state.immutables.iter().rev() {
-            merged.extend(imm.mem.range(start, end));
+        for handle in &state.l0 {
+            sources.push(Box::new(SsTable::range_owned(&handle.table, start, end)));
         }
-        merged.extend(state.memtable.range(start, end));
-        let live: Vec<(Bytes, Bytes)> = merged
-            .into_iter()
-            .filter_map(|(key, entry)| match entry {
-                Entry::Put(value) => Some((key, value)),
-                Entry::Delete => None,
-            })
-            .collect();
-        Ok(Box::new(live.into_iter()))
+        // Tombstones yahin hatate hain; error aage pass hota hai.
+        let live = MergeIterator::new(sources).filter_map(|item| match item {
+            Ok((key, Entry::Put(value))) => Some(Ok((key, value))),
+            Ok((_, Entry::Delete)) => None,
+            Err(e) => Some(Err(e)),
+        });
+        Ok(Box::new(live))
     }
 
     fn write_batch(&self, batch: WriteBatch) -> Result<()> {
