@@ -2,7 +2,9 @@
 
 **Status:** Accepted (Day 3)
 
-## 1. `Db::open` replay ke baad file ko `valid_len` par kaat deta hai
+## 1. Replay ke baad adhoora tukda hata do
+> **Day 6 update:** ab `Db::open` WAL ko kaatne ki jagah replay ka data nayi SSTable mein flush karke purane WAL hata deta hai ([decisions/0004](0004-lsm-engine-design.md)). Niche ki wajah wahi hai.
+
 **Kyun:** warna crash ka adhoora aakhri record file mein pada rehta aur naye records uske baad likhe jaate. Agle replay mein wo "bad crc, uske baad sahi data" dikhta aur galat se `Corruption` ban jaata. (Test: `torn_write_loses_only_the_last_record`.)
 
 ## 2. Har `append` ke baad `flush()`

@@ -1,0 +1,666 @@
+//! Db (LSM engine) ke tests. Sirf public API use karte hain, jaise asli user karega.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use bytes::Bytes;
+use proptest::prelude::*;
+use tempfile::{tempdir, TempDir};
+
+use crate::{
+    Db, DbOptions, Engine, SsTableOptions, StorageError, SyncMode, Wal, WalRecord, WriteBatch,
+};
+
+fn b(s: &str) -> Bytes {
+    Bytes::copy_from_slice(s.as_bytes())
+}
+
+// Tests mein har write par fsync bahut dheema hota (kai hazaar baar), isliye OsDecides.
+fn opts(memtable_size_limit: usize) -> DbOptions {
+    DbOptions {
+        memtable_size_limit,
+        max_immutables: 2,
+        sync_mode: SyncMode::OsDecides,
+        sstable: SsTableOptions {
+            block_size: 256,
+            bloom_bits_per_key: 10,
+        },
+    }
+}
+
+// Bada limit: test ke dauran MemTable kabhi khud se flush nahi hota (sirf WAL ka rasta chalta hai).
+fn no_flush() -> DbOptions {
+    opts(usize::MAX)
+}
+
+fn open(dir: &TempDir, options: DbOptions) -> Db {
+    Db::open_with_options(dir.path(), options).unwrap()
+}
+
+// Directory ki `.ext` files, naam ke order mein (id ke order mein, kyunki naam mein zero-padded id hai).
+fn files(dir: &Path, ext: &str) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == ext))
+        .collect();
+    v.sort();
+    v
+}
+
+// Sabse naya WAL (jisme abhi ke writes hain).
+fn last_wal(dir: &TempDir) -> PathBuf {
+    files(dir.path(), "wal").pop().expect("koi WAL nahi mila")
+}
+
+fn truncate(path: &Path, new_len: u64) {
+    let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+    file.set_len(new_len).unwrap();
+}
+
+fn live_scan(db: &Db) -> Vec<(Vec<u8>, Vec<u8>)> {
+    db.scan(&[], &[0xFF])
+        .unwrap()
+        .map(|(k, v)| (k.to_vec(), v.to_vec()))
+        .collect()
+}
+
+// Chhota deterministic random generator.
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+}
+
+// ---------- Day 3 ke behaviors (ab bhi sahi chalne chahiye) ----------
+
+#[test]
+fn db_works_as_dyn_engine() {
+    let dir = tempdir().unwrap();
+    let db = open(&dir, no_flush());
+    let engine: &dyn Engine = &db;
+    engine.put(b("k"), b("v")).unwrap();
+    assert_eq!(engine.get(b"k").unwrap(), Some(b("v")));
+}
+
+#[test]
+fn default_open_with_fsync_per_write_survives_reopen() {
+    let dir = tempdir().unwrap();
+    {
+        let db = Db::open(dir.path()).unwrap();
+        for i in 0..20 {
+            db.put(b(&format!("k{i}")), b("v")).unwrap();
+        }
+    }
+    let db = Db::open(dir.path()).unwrap();
+    for i in 0..20 {
+        assert_eq!(db.get(format!("k{i}").as_bytes()).unwrap(), Some(b("v")));
+    }
+}
+
+#[test]
+fn basic_operations() {
+    let dir = tempdir().unwrap();
+    let db = open(&dir, no_flush());
+    db.put(b("a"), b("1")).unwrap();
+    db.put(b("b"), b("2")).unwrap();
+    db.put(b("c"), b("3")).unwrap();
+    db.delete(b("b")).unwrap();
+    assert_eq!(db.get(b"b").unwrap(), None);
+    assert_eq!(db.get(b"a").unwrap(), Some(b("1")));
+    assert_eq!(db.get(b"zzz").unwrap(), None);
+    let all: Vec<_> = db.scan(b"a", b"z").unwrap().collect();
+    assert_eq!(all, vec![(b("a"), b("1")), (b("c"), b("3"))]);
+    let mut batch = WriteBatch::new();
+    batch.put(b("d"), b("4"));
+    batch.delete(b("a"));
+    db.write_batch(batch).unwrap();
+    assert_eq!(db.get(b"d").unwrap(), Some(b("4")));
+    assert_eq!(db.get(b"a").unwrap(), None);
+    db.write_batch(WriteBatch::new()).unwrap();
+}
+
+// 10,000 keys, delete, overwrite, bina cleanup drop, reopen: sab sahi.
+#[test]
+fn crash_recovery_restores_all_keys() {
+    let dir = tempdir().unwrap();
+    {
+        let db = open(&dir, no_flush());
+        for i in 0..10_000 {
+            db.put(b(&format!("key{i:05}")), b(&format!("val{i}")))
+                .unwrap();
+        }
+        for i in (0..10_000).step_by(7) {
+            db.delete(b(&format!("key{i:05}"))).unwrap();
+        }
+        for i in (0..10_000).step_by(11) {
+            db.put(b(&format!("key{i:05}")), b("naya")).unwrap();
+        }
+    }
+    let db = open(&dir, no_flush());
+    for i in 0..10_000 {
+        let expected = if i % 11 == 0 {
+            Some(b("naya"))
+        } else if i % 7 == 0 {
+            None
+        } else {
+            Some(b(&format!("val{i}")))
+        };
+        assert_eq!(
+            db.get(format!("key{i:05}").as_bytes()).unwrap(),
+            expected,
+            "i = {i}"
+        );
+    }
+}
+
+// WAL ke aakhri 5 bytes kate: aakhri record chhootega, baaki milega, koi error nahi, aur aage bhi chale.
+#[test]
+fn torn_write_loses_only_the_last_record() {
+    let dir = tempdir().unwrap();
+    {
+        let db = open(&dir, no_flush());
+        db.put(b("a"), b("1")).unwrap();
+        db.put(b("b"), b("2")).unwrap();
+        db.put(b("c"), b("3")).unwrap();
+    }
+    let wal = last_wal(&dir);
+    let len = fs::metadata(&wal).unwrap().len();
+    truncate(&wal, len - 5);
+    {
+        let db = open(&dir, no_flush());
+        assert_eq!(db.get(b"a").unwrap(), Some(b("1")));
+        assert_eq!(db.get(b"b").unwrap(), Some(b("2")));
+        assert_eq!(db.get(b"c").unwrap(), None);
+        db.put(b("d"), b("4")).unwrap();
+    }
+    let db = open(&dir, no_flush());
+    assert_eq!(db.get(b"b").unwrap(), Some(b("2")));
+    assert_eq!(db.get(b"d").unwrap(), Some(b("4")));
+}
+
+// Beech ke WAL record ka byte kharab: open Corruption de.
+#[test]
+fn open_fails_on_mid_file_corruption() {
+    let dir = tempdir().unwrap();
+    {
+        let db = open(&dir, no_flush());
+        db.put(b("a"), b("1")).unwrap();
+        db.put(b("b"), b("2")).unwrap();
+        db.put(b("c"), b("3")).unwrap();
+    }
+    let wal = last_wal(&dir);
+    let mut data = fs::read(&wal).unwrap();
+    // Pehla record 19 bytes ka; doosre record ka payload 19 + 9 = 28 se.
+    data[28] ^= 0xFF;
+    fs::write(&wal, &data).unwrap();
+    let err = Db::open_with_options(dir.path(), no_flush()).unwrap_err();
+    assert!(matches!(err, StorageError::Corruption(_)), "{err:?}");
+}
+
+// Aadha kata batch: uski koi key nahi milni chahiye.
+#[test]
+fn half_written_batch_is_dropped_entirely() {
+    let dir = tempdir().unwrap();
+    {
+        let db = open(&dir, no_flush());
+        db.put(b("before"), b("ok")).unwrap();
+        let mut batch = WriteBatch::new();
+        batch.put(b("b1"), b("1"));
+        batch.put(b("b2"), b("2"));
+        batch.put(b("b3"), b("3"));
+        db.write_batch(batch).unwrap();
+    }
+    let wal = last_wal(&dir);
+    let len = fs::metadata(&wal).unwrap().len();
+    truncate(&wal, len - 10);
+    let db = open(&dir, no_flush());
+    assert_eq!(db.get(b"before").unwrap(), Some(b("ok")));
+    for key in ["b1", "b2", "b3"] {
+        assert_eq!(db.get(key.as_bytes()).unwrap(), None, "{key}");
+    }
+}
+
+#[test]
+fn complete_batch_survives_reopen() {
+    let dir = tempdir().unwrap();
+    {
+        let db = open(&dir, no_flush());
+        db.put(b("old"), b("x")).unwrap();
+        let mut batch = WriteBatch::new();
+        batch.put(b("b1"), b("1"));
+        batch.delete(b("old"));
+        batch.put(b("b2"), b("2"));
+        db.write_batch(batch).unwrap();
+    }
+    let db = open(&dir, no_flush());
+    assert_eq!(db.get(b"b1").unwrap(), Some(b("1")));
+    assert_eq!(db.get(b"b2").unwrap(), Some(b("2")));
+    assert_eq!(db.get(b"old").unwrap(), None);
+}
+
+// ---------- Day 6: flush, SSTable, manifest, recovery ----------
+
+// flush(): data MemTable se SSTable mein jaaye, aur reopen par bhi mile.
+#[test]
+fn flush_moves_data_to_an_sstable() {
+    let dir = tempdir().unwrap();
+    {
+        let db = open(&dir, no_flush());
+        for i in 0..100 {
+            db.put(b(&format!("k{i:03}")), b(&format!("v{i}"))).unwrap();
+        }
+        // Khaali stats se shuru: abhi koi table nahi.
+        assert!(db.stats().l0_table_ids.is_empty());
+        db.flush().unwrap();
+        let stats = db.stats();
+        assert_eq!(stats.l0_table_ids.len(), 1);
+        assert_eq!(stats.immutable_memtables, 0);
+        assert_eq!(stats.memtable_bytes, 0);
+        for i in 0..100 {
+            assert_eq!(
+                db.get(format!("k{i:03}").as_bytes()).unwrap(),
+                Some(b(&format!("v{i}")))
+            );
+        }
+        // Khaali MemTable par flush ek aur table nahi banata.
+        db.flush().unwrap();
+        assert_eq!(db.stats().l0_table_ids.len(), 1);
+    }
+    assert_eq!(files(dir.path(), "sst").len(), 1);
+    // Purana WAL hat gaya: sirf naya (khaali) WAL bacha hai.
+    let wals = files(dir.path(), "wal");
+    assert_eq!(wals.len(), 1);
+    assert_eq!(fs::metadata(&wals[0]).unwrap().len(), 0);
+    let db = open(&dir, no_flush());
+    for i in 0..100 {
+        assert_eq!(
+            db.get(format!("k{i:03}").as_bytes()).unwrap(),
+            Some(b(&format!("v{i}")))
+        );
+    }
+}
+
+// Plan ka checkpoint (chhota roop): bahut flush hon, restart, sab gets sahi. Model se match.
+#[test]
+fn many_flushes_match_a_model_before_and_after_reopen() {
+    let dir = tempdir().unwrap();
+    let mut model: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
+    let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+    let check = |db: &Db, model: &BTreeMap<Vec<u8>, Option<Vec<u8>>>| {
+        for (k, v) in model {
+            assert_eq!(
+                db.get(k).unwrap().map(|b| b.to_vec()),
+                v.clone(),
+                "key {}",
+                String::from_utf8_lossy(k)
+            );
+        }
+        let expected: Vec<(Vec<u8>, Vec<u8>)> = model
+            .iter()
+            .filter_map(|(k, v)| v.clone().map(|v| (k.clone(), v)))
+            .collect();
+        assert_eq!(live_scan(db), expected);
+    };
+    {
+        let db = open(&dir, opts(4096));
+        for i in 0..10_000u64 {
+            // 500 keys par bahut overwrite aur delete: purani layers ki values ko dabana zaroori hai.
+            let key = format!("key{:04}", rng.next() % 500).into_bytes();
+            if rng.next() % 10 < 3 {
+                db.delete(Bytes::from(key.clone())).unwrap();
+                model.insert(key, None);
+            } else {
+                let value = format!("v{i}").into_bytes();
+                db.put(Bytes::from(key.clone()), Bytes::from(value.clone()))
+                    .unwrap();
+                model.insert(key, Some(value));
+            }
+        }
+        // Background flush chal rahe hain; ab bhi sab sahi dikhna chahiye.
+        check(&db, &model);
+        db.flush().unwrap();
+        assert!(db.stats().l0_table_ids.len() > 5, "flush hue hi nahi");
+        check(&db, &model);
+    }
+    let db = open(&dir, opts(4096));
+    check(&db, &model);
+}
+
+// Tombstone purani layers ki value ko dabaye, flush ke baad aur reopen ke baad bhi.
+#[test]
+fn tombstone_shadows_older_layers() {
+    let dir = tempdir().unwrap();
+    {
+        let db = open(&dir, no_flush());
+        db.put(b("a"), b("1")).unwrap();
+        db.put(b("b"), b("2")).unwrap();
+        db.flush().unwrap();
+        db.delete(b("a")).unwrap();
+        // Tombstone MemTable mein, value SSTable mein.
+        assert_eq!(db.get(b"a").unwrap(), None);
+        assert_eq!(live_scan(&db), vec![(b"b".to_vec(), b"2".to_vec())]);
+        db.flush().unwrap();
+        // Dono SSTable mein: nayi table (tombstone) purani (value) ko dabaye.
+        assert_eq!(db.stats().l0_table_ids.len(), 2);
+        assert_eq!(db.get(b"a").unwrap(), None);
+        assert_eq!(live_scan(&db), vec![(b"b".to_vec(), b"2".to_vec())]);
+    }
+    {
+        let db = open(&dir, no_flush());
+        assert_eq!(db.get(b"a").unwrap(), None);
+        // Delete ke baad wapas likhna chalna chahiye.
+        db.put(b("a"), b("3")).unwrap();
+        assert_eq!(db.get(b"a").unwrap(), Some(b("3")));
+        db.flush().unwrap();
+    }
+    let db = open(&dir, no_flush());
+    assert_eq!(db.get(b"a").unwrap(), Some(b("3")));
+}
+
+// Flush ke beech crash ka asar: manifest mein na hone wali SSTable aur .tmp file startup par hat jaati hain.
+#[test]
+fn orphan_sstable_and_tmp_files_are_cleaned_up() {
+    let dir = tempdir().unwrap();
+    {
+        let db = open(&dir, no_flush());
+        db.put(b("k"), b("v")).unwrap();
+        db.flush().unwrap();
+        db.put(b("k2"), b("v2")).unwrap();
+    }
+    fs::write(dir.path().join("000999.sst"), b"adhoori file").unwrap();
+    fs::write(dir.path().join("000998.sst.tmp"), b"adhoori tmp").unwrap();
+    let db = open(&dir, no_flush());
+    assert!(!dir.path().join("000999.sst").exists());
+    assert!(!dir.path().join("000998.sst.tmp").exists());
+    assert_eq!(db.get(b"k").unwrap(), Some(b("v")));
+    assert_eq!(db.get(b"k2").unwrap(), Some(b("v2")));
+}
+
+// Flush ke baad bacha purana WAL (min_log se chhota) replay nahi hona chahiye: wahi puraani values wapas aa jaati.
+#[test]
+fn stale_wal_below_min_log_is_ignored() {
+    let dir = tempdir().unwrap();
+    {
+        let db = open(&dir, no_flush());
+        db.put(b("k"), b("naya")).unwrap();
+        db.flush().unwrap();
+    }
+    // Pehli baar ka WAL id 1 tha aur flush par hat gaya. Use "wapas" bana do, jaise delete na ho paaya ho.
+    let stale = dir.path().join("000001.wal");
+    assert!(
+        !stale.exists(),
+        "test ki shart: id 1 wala WAL hat chuka hona chahiye"
+    );
+    {
+        let mut wal = Wal::open(&stale, SyncMode::OsDecides).unwrap();
+        wal.append(&WalRecord::Put {
+            key: b("k"),
+            value: b("purana"),
+        })
+        .unwrap();
+        wal.append(&WalRecord::Put {
+            key: b("ghost"),
+            value: b("x"),
+        })
+        .unwrap();
+    }
+    let db = open(&dir, no_flush());
+    assert_eq!(db.get(b"k").unwrap(), Some(b("naya")));
+    assert_eq!(db.get(b"ghost").unwrap(), None);
+    assert!(!stale.exists(), "bekaar WAL hata dena chahiye");
+}
+
+// Manifest ki SSTable gayab ho to open fail (chupchaap data chhodna galat hota).
+#[test]
+fn missing_sstable_fails_open() {
+    let dir = tempdir().unwrap();
+    {
+        let db = open(&dir, no_flush());
+        db.put(b("k"), b("v")).unwrap();
+        db.flush().unwrap();
+    }
+    fs::remove_file(files(dir.path(), "sst").pop().unwrap()).unwrap();
+    let err = Db::open_with_options(dir.path(), no_flush()).unwrap_err();
+    assert!(matches!(err, StorageError::Corruption(_)), "{err:?}");
+}
+
+// Kharab SSTable block: get Err de, `None` nahi (None se lagta ki key hai hi nahi).
+#[test]
+fn corrupt_sstable_surfaces_an_error_not_a_missing_key() {
+    let dir = tempdir().unwrap();
+    {
+        let db = open(&dir, no_flush());
+        db.put(b("k"), b("v")).unwrap();
+        db.flush().unwrap();
+    }
+    let sst = files(dir.path(), "sst").pop().unwrap();
+    let mut data = fs::read(&sst).unwrap();
+    data[3] ^= 0xFF;
+    fs::write(&sst, data).unwrap();
+    let db = open(&dir, no_flush());
+    assert!(matches!(db.get(b"k"), Err(StorageError::Corruption(_))));
+}
+
+// Ek folder ek hi Db khol sakta hai.
+#[test]
+fn second_open_of_same_directory_is_rejected() {
+    let dir = tempdir().unwrap();
+    let db = open(&dir, no_flush());
+    assert!(Db::open_with_options(dir.path(), no_flush()).is_err());
+    drop(db);
+    assert!(Db::open_with_options(dir.path(), no_flush()).is_ok());
+}
+
+// Baar-baar open/close: ids dobara use na hon, data jama hota rahe.
+#[test]
+fn repeated_reopens_accumulate_data() {
+    let dir = tempdir().unwrap();
+    for round in 0..15 {
+        let db = open(&dir, opts(1024));
+        db.put(b(&format!("round{round:02}")), b("v")).unwrap();
+        for old in 0..=round {
+            assert_eq!(
+                db.get(format!("round{old:02}").as_bytes()).unwrap(),
+                Some(b("v")),
+                "round {round}, old {old}"
+            );
+        }
+    }
+}
+
+// Backpressure: flush peeche ho to writers rukte hain (deadlock nahi), aur sab data pahunchta hai.
+#[test]
+fn concurrent_writers_with_tight_backpressure() {
+    let dir = tempdir().unwrap();
+    let mut options = opts(512);
+    options.max_immutables = 1;
+    {
+        let db = Arc::new(open(&dir, options));
+        std::thread::scope(|s| {
+            for t in 0..4 {
+                let db = Arc::clone(&db);
+                s.spawn(move || {
+                    for i in 0..1500 {
+                        db.put(b(&format!("t{t}-k{i:04}")), b(&format!("v{i}")))
+                            .unwrap();
+                    }
+                    db.put(b("shared"), b(&format!("from-{t}"))).unwrap();
+                });
+            }
+        });
+        let shared = db.get(b"shared").unwrap();
+        db.flush().unwrap();
+        // Flush ke baad bhi wahi value (WAL order = apply order).
+        assert_eq!(db.get(b"shared").unwrap(), shared);
+    }
+    let db = open(&dir, options);
+    for t in 0..4 {
+        for i in 0..1500 {
+            assert_eq!(
+                db.get(format!("t{t}-k{i:04}").as_bytes()).unwrap(),
+                Some(b(&format!("v{i}"))),
+                "t{t} k{i}"
+            );
+        }
+    }
+}
+
+// Flush ke dauran readers ko data kabhi gayab ya peeche (purana) nahi dikhna chahiye.
+#[test]
+fn readers_never_see_data_vanish_during_flushes() {
+    let dir = tempdir().unwrap();
+    let db = Arc::new(open(&dir, opts(2048)));
+    const KEYS: usize = 300;
+    for i in 0..KEYS {
+        db.put(b(&format!("key{i:04}")), b("00000000")).unwrap();
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    std::thread::scope(|s| {
+        // Writer: har key ki value badhata rehta hai (8 digit counter).
+        {
+            let (db, stop) = (Arc::clone(&db), Arc::clone(&stop));
+            s.spawn(move || {
+                for round in 1..=40u32 {
+                    for i in 0..KEYS {
+                        db.put(b(&format!("key{i:04}")), b(&format!("{round:08}")))
+                            .unwrap();
+                    }
+                }
+                stop.store(true, Ordering::SeqCst);
+            });
+        }
+        // Readers: har key hamesha Some ho, aur value peeche na jaaye.
+        for _ in 0..3 {
+            let (db, stop) = (Arc::clone(&db), Arc::clone(&stop));
+            s.spawn(move || {
+                let mut last = vec![0u32; KEYS];
+                while !stop.load(Ordering::SeqCst) {
+                    for (i, seen) in last.iter_mut().enumerate() {
+                        let v = db
+                            .get(format!("key{i:04}").as_bytes())
+                            .unwrap()
+                            .unwrap_or_else(|| panic!("key{i:04} gayab ho gayi"));
+                        let n: u32 = std::str::from_utf8(&v).unwrap().parse().unwrap();
+                        assert!(n >= *seen, "key{i:04}: {n} < pichhla dekha hua {seen}");
+                        *seen = n;
+                    }
+                }
+            });
+        }
+    });
+    assert!(
+        db.stats().l0_table_ids.len() + db.stats().immutable_memtables > 0,
+        "koi flush hua hi nahi"
+    );
+}
+
+// Random ops + flush + reopen, model se match.
+#[derive(Clone, Debug)]
+enum Op {
+    Put(u8, Vec<u8>),
+    Delete(u8),
+    Batch(Vec<(u8, Option<Vec<u8>>)>),
+    Flush,
+    Reopen,
+}
+
+fn op_strategy() -> impl Strategy<Value = Op> {
+    let value = proptest::collection::vec(any::<u8>(), 0..30);
+    prop_oneof![
+        8 => (0u8..24, value.clone()).prop_map(|(k, v)| Op::Put(k, v)),
+        3 => (0u8..24).prop_map(Op::Delete),
+        2 => proptest::collection::vec((0u8..24, proptest::option::of(value)), 1..4).prop_map(Op::Batch),
+        1 => Just(Op::Flush),
+        1 => Just(Op::Reopen),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(12))]
+
+    #[test]
+    fn matches_model_across_flushes_and_reopens(ops in proptest::collection::vec(op_strategy(), 0..80)) {
+        let dir = tempdir().unwrap();
+        let mut model: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+        let mut db = Some(open(&dir, opts(200)));
+        for op in ops {
+            match op {
+                Op::Put(k, v) => {
+                    model.insert(vec![k], v.clone());
+                    db.as_ref().unwrap().put(Bytes::from(vec![k]), Bytes::from(v)).unwrap();
+                }
+                Op::Delete(k) => {
+                    model.remove(&vec![k]);
+                    db.as_ref().unwrap().delete(Bytes::from(vec![k])).unwrap();
+                }
+                Op::Batch(items) => {
+                    let mut batch = WriteBatch::new();
+                    for (k, v) in items {
+                        match v {
+                            Some(v) => {
+                                model.insert(vec![k], v.clone());
+                                batch.put(Bytes::from(vec![k]), Bytes::from(v));
+                            }
+                            None => {
+                                model.remove(&vec![k]);
+                                batch.delete(Bytes::from(vec![k]));
+                            }
+                        }
+                    }
+                    db.as_ref().unwrap().write_batch(batch).unwrap();
+                }
+                Op::Flush => db.as_ref().unwrap().flush().unwrap(),
+                Op::Reopen => {
+                    // Pehle purana Db drop (file handles + lock), phir naya.
+                    drop(db.take());
+                    db = Some(open(&dir, opts(200)));
+                }
+            }
+        }
+        let db = db.unwrap();
+        let expected: Vec<(Vec<u8>, Vec<u8>)> = model.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        prop_assert_eq!(live_scan(&db), expected);
+        for k in 0u8..24 {
+            prop_assert_eq!(db.get(&[k]).unwrap().map(|b| b.to_vec()), model.get(&vec![k]).cloned());
+        }
+    }
+}
+
+// Plan ka asli checkpoint: 1 million puts, chhota memtable (bahut flush), restart, sab gets sahi.
+// Dheema hai, isliye `cargo test -- --ignored` se chalta hai.
+#[test]
+#[ignore = "dheema: 1 million puts"]
+fn one_million_puts_survive_restart() {
+    let dir = tempdir().unwrap();
+    const N: usize = 1_000_000;
+    {
+        let db = open(&dir, opts(1024 * 1024));
+        for i in 0..N {
+            db.put(b(&format!("key{i:08}")), b(&format!("value-{i}")))
+                .unwrap();
+        }
+        assert!(
+            db.stats().l0_table_ids.len() > 3,
+            "bahut flush hone chahiye the"
+        );
+    }
+    let db = open(&dir, opts(1024 * 1024));
+    // Saari 1 million keys ek-ek karke.
+    for i in 0..N {
+        assert_eq!(
+            db.get(format!("key{i:08}").as_bytes()).unwrap(),
+            Some(b(&format!("value-{i}"))),
+            "i = {i}"
+        );
+    }
+    // Jo key kabhi likhi nahi, wo nahi milni chahiye.
+    assert_eq!(db.get(format!("key{N:08}").as_bytes()).unwrap(), None);
+}

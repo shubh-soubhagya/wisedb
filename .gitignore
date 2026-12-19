@@ -1,5 +1,7 @@
 /target
 /data/
 *.log
+*.wal
+*.sst
 .vscode/
 .idea/
