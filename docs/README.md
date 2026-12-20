@@ -47,6 +47,7 @@ Repo ki har file ka kaam [../FILES.md](../FILES.md) mein hai.
 - [day-11-snapshots-gc.md](daily-log/day-11-snapshots-gc.md)
 - [day-12-performance.md](daily-log/day-12-performance.md)
 - [day-13-config-metrics.md](daily-log/day-13-config-metrics.md)
+- [day-14-week2-review.md](daily-log/day-14-week2-review.md)
 
 ### decisions/
 - [0001-crate-name-wisedb-storage.md](decisions/0001-crate-name-wisedb-storage.md)
@@ -60,6 +61,7 @@ Repo ki har file ka kaam [../FILES.md](../FILES.md) mein hai.
 - [0009-mvcc-gc-design.md](decisions/0009-mvcc-gc-design.md)
 - [0010-performance-choices.md](decisions/0010-performance-choices.md)
 - [0011-config-and-metrics.md](decisions/0011-config-and-metrics.md)
+- [0012-api-freeze.md](decisions/0012-api-freeze.md): stable vs internal API, freeze ke niyam.
 
 ## Likhne ke niyam
 - Har naye kaam ke saath uska doc update karo (setup, daily-log, ya decision).

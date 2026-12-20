@@ -91,6 +91,7 @@ Docs intent ke hisaab se folders mein baante gaye hain. Index: [docs/README.md](
 | [docs/concepts/merge-iterator.md](docs/concepts/merge-iterator.md) | Merge iterator ka concept. | Scan ka dil samajhne ke liye. |
 | [docs/concepts/bloom-filter.md](docs/concepts/bloom-filter.md) | Bloom filter kya hai, false positive, double hashing, stable hash. | "Nahi hai" ka jawab disk padhe bina. |
 | [docs/daily-log/day-04-sstable-writer.md](docs/daily-log/day-04-sstable-writer.md) | Day 4 ka kaam: writer, tests, plan se alag baatein, Day 5 ke notes. | Roz ka record. |
+| [docs/daily-log/day-14-week2-review.md](docs/daily-log/day-14-week2-review.md) | Day 14: Week 2 review, crash proptest, API freeze. | Roz ka record. |
 | [docs/daily-log/day-13-config-metrics.md](docs/daily-log/day-13-config-metrics.md) | Day 13: config, logs, counters. | Roz ka record. |
 | [docs/daily-log/day-12-performance.md](docs/daily-log/day-12-performance.md) | Day 12: benchmarks, group commit, block cache. | Roz ka record. |
 | [docs/daily-log/day-11-snapshots-gc.md](docs/daily-log/day-11-snapshots-gc.md) | Day 11: snapshots aur GC watermark. | Roz ka record. |
@@ -103,6 +104,7 @@ Docs intent ke hisaab se folders mein baante gaye hain. Index: [docs/README.md](
 | [docs/daily-log/day-02-memtable.md](docs/daily-log/day-02-memtable.md) | Day 2 ka kaam: steps, tests, error aur fix. | Roz ka record, taaki kal kaam wahin se shuru ho. |
 | [docs/daily-log/day-03-wal.md](docs/daily-log/day-03-wal.md) | Day 3 ka kaam: Day 1 ke chhoote hue kaam, WAL, tests, Day 4 ke notes. | Roz ka record. |
 | [docs/decisions/0001-crate-name-wisedb-storage.md](docs/decisions/0001-crate-name-wisedb-storage.md) | Crate rename ka faisla aur wajah. | Faisle ke peeche ka context kho na jaaye. |
+| [docs/decisions/0012-api-freeze.md](docs/decisions/0012-api-freeze.md) | Kya stable hai, kya internal, freeze ke niyam. | API todne se pehle yahan dekho. |
 | [docs/decisions/0011-config-and-metrics.md](docs/decisions/0011-config-and-metrics.md) | Config/metrics ke faisle. | Wajah yaad rahe. |
 | [docs/decisions/0010-performance-choices.md](docs/decisions/0010-performance-choices.md) | Performance ke faisle aur trade-offs. | Wajah yaad rahe. |
 | [docs/decisions/0009-mvcc-gc-design.md](docs/decisions/0009-mvcc-gc-design.md) | GC ke faisle aur seemayein. | Wajah yaad rahe. |
@@ -123,6 +125,7 @@ Docs intent ke hisaab se folders mein baante gaye hain. Index: [docs/README.md](
 | File | Kaam | Kyun hai |
 |---|---|---|
 | [Cargo.toml](crates/wisedb-storage/Cargo.toml) | Crate ka manifest. Dependencies `.workspace = true` se root se aati hain: `bytes`, `crc32fast`, `crossbeam-skiplist`, `thiserror`, `xxhash-rust`; sirf tests ke liye `proptest`, `tempfile`. | Cargo ko batata hai ki crate ko kya chahiye. Versions root mein tay hain. |
+| [tests/api_surface.rs](crates/wisedb-storage/tests/api_surface.rs) | API freeze guard: stable signatures/fields compile-time pakke. | Signature badla to compile nahi hoga. |
 | [tests/logging.rs](crates/wisedb-storage/tests/logging.rs) | Integration test: `tracing` logs sach mein nikalte hain. | Alag process (global subscriber ek baar). |
 | [benches/engine.rs](crates/wisedb-storage/benches/engine.rs) | criterion benchmarks: put (seq/random), get, scan 1000, durable put 1 vs 8 threads. | Numbers naapne ke liye (`cargo bench -p wisedb-storage`). |
 | [src/lib.rs](crates/wisedb-storage/src/lib.rs) | Crate ka entry point. Modules jodta hai aur public API `pub use` se deta hai. | Yahan se tay hota hai ki bahar se kya dikhega aur kya andar chhupa rahega. |

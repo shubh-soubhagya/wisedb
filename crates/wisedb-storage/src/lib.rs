@@ -23,24 +23,41 @@ mod wal;
 #[cfg(test)]
 mod db_tests;
 
-// Public API: crate ke bahar se `wisedb_storage::MemTable`, `Db`, `Wal`, ... milenge.
+// Public API.
+//
+// **Stable** (Day 14 se freeze: sirf bug fix, signature/behaviour nahi badlega; dekho docs/decisions/0012-api-freeze.md):
+// `Db`, `DbOptions`, `DbStats`, `MetricsSnapshot`, `SyncMode`, `SsTableOptions`, `Engine`, `Key`, `Value`, `ScanIter`,
+// `WriteBatch`, `BatchOp`, `Entry`, `Result`, `StorageError`, `MvccDb`, `MvccEngine`, `Ts`, `encode_key`, `decode_key`,
+// `CompactionFilter`, `CompactionSession`.
+//
+// **Internal** (`#[doc(hidden)]`): neeche ke building blocks (WAL, SSTable, MemTable, Bloom, cache, merge). Tools aur
+// tests ke liye pub hain, par bina soochna badal sakte hain.
 pub use batch::{BatchOp, WriteBatch};
+#[doc(hidden)]
 pub use bloom::Bloom;
+#[doc(hidden)]
 pub use cache::BlockCache;
 pub use db::{Db, DbOptions, DbStats};
 pub use engine::{Engine, Key, ScanIter, Value};
 pub use error::{Result, StorageError};
 pub use filter::{CompactionFilter, CompactionSession};
-pub use memtable::{Entry, MemTable, MemTableCursor};
+pub use memtable::Entry;
+#[doc(hidden)]
+pub use memtable::{MemTable, MemTableCursor};
+#[doc(hidden)]
 pub use merge::{EntryResult, MergeIterator};
 pub use metrics::MetricsSnapshot;
 pub use mvcc::{decode_key, encode_key, MvccDb, MvccEngine, Ts};
+pub use sstable::SsTableOptions;
+#[doc(hidden)]
 pub use sstable::{
-    write_memtable, write_memtable_with, BlockMeta, SsTableBuilder, SsTableInfo, SsTableOptions,
-    BLOCK_SIZE, CRC_LEN, DEFAULT_BLOOM_BITS_PER_KEY, FOOTER_LEN, MAGIC,
+    write_memtable, write_memtable_with, BlockMeta, SsTableBuilder, SsTableInfo, BLOCK_SIZE,
+    CRC_LEN, DEFAULT_BLOOM_BITS_PER_KEY, FOOTER_LEN, MAGIC,
 };
+#[doc(hidden)]
 pub use sstable_reader::{SsTable, SsTableIter};
+pub use wal::SyncMode;
+#[doc(hidden)]
 pub use wal::{
-    decode_record, encode_record, replay, replay_prefix, Decoded, ReplayOutcome, SyncMode, Wal,
-    WalRecord,
+    decode_record, encode_record, replay, replay_prefix, Decoded, ReplayOutcome, Wal, WalRecord,
 };

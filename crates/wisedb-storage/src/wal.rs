@@ -68,6 +68,7 @@ pub enum WalRecord {
 /// kho sakte hain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum SyncMode {
     /// Har append ke baad sync. Sabse surakshit, sabse dheema: ack hua matlab disk par hai.
     EveryWrite,
