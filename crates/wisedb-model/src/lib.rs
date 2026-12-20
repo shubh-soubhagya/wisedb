@@ -7,6 +7,7 @@ pub mod catalog;
 pub mod datum;
 pub mod encoding;
 pub mod error;
+pub mod hnsw;
 pub mod keys;
 pub mod schema;
 pub mod store;
@@ -18,5 +19,6 @@ pub use encoding::{
     decode_datum, decode_key, encode_datum, encode_key, encode_key_datum, SortOrder,
 };
 pub use error::{ModelError, Result};
+pub use hnsw::{FlatIndex, Hnsw, HnswParams};
 pub use schema::{ColType, ColumnDef, DataModel, IndexDef, Metric, TableSchema, VectorColDef};
 pub use store::{ModelStore, VectorHit, WideRow};
