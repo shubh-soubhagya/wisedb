@@ -1,0 +1,177 @@
+//! `Op`: database **kya** kar sakta hai (logical operations). Isme koi keyword nahi hai: `Fetch`, `Remove`, `Nearest`
+//! sirf Rust ke andar ke naam hain. User kaise likhta hai, wo language file tay karti hai.
+
+use wisedb_model::{ColumnDef, DataModel, Datum};
+
+/// Table ki keys. Relational mein `primary`; wide-column mein `partition` + `clustering`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KeySpec {
+    /// Primary key columns.
+    pub primary: Vec<String>,
+    /// Partition key columns.
+    pub partition: Vec<String>,
+    /// Clustering key columns.
+    pub clustering: Vec<String>,
+}
+
+/// Index ki kism.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IndexKind {
+    /// Secondary index (barabari se dhoondhne ke liye).
+    Secondary,
+    /// Vector (HNSW) index.
+    Hnsw {
+        /// Har node ke neighbours (`None` = default).
+        m: Option<usize>,
+        /// Search beam (`None` = default).
+        ef: Option<usize>,
+    },
+}
+
+/// Kaun se columns laane hain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Projection {
+    /// Saare columns.
+    All,
+    /// Ye columns, is order mein.
+    Columns(Vec<String>),
+}
+
+/// Tulna ka operator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CmpOp {
+    /// Barabar.
+    Eq,
+    /// Chhota.
+    Lt,
+    /// Bada.
+    Gt,
+}
+
+/// Filter expression.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Expr {
+    /// `column <op> value`.
+    Cmp {
+        /// Column ka naam.
+        col: String,
+        /// Operator.
+        op: CmpOp,
+        /// Value.
+        value: Datum,
+    },
+    /// Dono sach.
+    And(Box<Expr>, Box<Expr>),
+    /// Koi ek sach.
+    Or(Box<Expr>, Box<Expr>),
+    /// Ulta.
+    Not(Box<Expr>),
+}
+
+/// Read ki consistency.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Consistency {
+    /// Leader / majority se (sabse taaza).
+    Strong,
+    /// Local replica se (thoda purana ho sakta hai).
+    Eventual,
+}
+
+/// Database ki fixed capabilities.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Op {
+    /// Nayi table / collection.
+    CreateTable {
+        /// Naam.
+        name: String,
+        /// Model.
+        model: DataModel,
+        /// Columns.
+        cols: Vec<ColumnDef>,
+        /// Keys.
+        keys: KeySpec,
+    },
+    /// Table hatao.
+    DropTable {
+        /// Naam.
+        name: String,
+    },
+    /// Index banao.
+    CreateIndex {
+        /// Table.
+        table: String,
+        /// Column.
+        col: String,
+        /// Kism.
+        kind: IndexKind,
+    },
+    /// Rows daalo.
+    Insert {
+        /// Table.
+        table: String,
+        /// Columns (values isi order mein).
+        cols: Vec<String>,
+        /// Rows.
+        rows: Vec<Vec<Datum>>,
+    },
+    /// Rows padho.
+    Fetch {
+        /// Table.
+        table: String,
+        /// Columns.
+        cols: Projection,
+        /// Filter.
+        filter: Option<Expr>,
+        /// Max rows.
+        limit: Option<usize>,
+    },
+    /// Rows hatao.
+    Remove {
+        /// Table.
+        table: String,
+        /// Filter (zaroori: galti se poori table na ud jaye).
+        filter: Expr,
+    },
+    /// Rows badlo.
+    Modify {
+        /// Table.
+        table: String,
+        /// (column, nayi value).
+        set: Vec<(String, Datum)>,
+        /// Filter (zaroori).
+        filter: Expr,
+    },
+    /// Sabse nazdeek vectors.
+    Nearest {
+        /// Table.
+        table: String,
+        /// Vector column.
+        col: String,
+        /// Query vector.
+        query: Vec<f32>,
+        /// Kitne.
+        k: usize,
+        /// Filter.
+        filter: Option<Expr>,
+    },
+    /// Raw key-value likho.
+    PutKv {
+        /// Key.
+        key: Vec<u8>,
+        /// Value.
+        value: Vec<u8>,
+    },
+    /// Raw key-value padho.
+    GetKv {
+        /// Key.
+        key: Vec<u8>,
+    },
+    /// Transaction shuru.
+    Begin,
+    /// Transaction commit.
+    Commit,
+    /// Transaction rollback.
+    Rollback,
+    /// Session ki read consistency badlo.
+    SetConsistency(Consistency),
+}

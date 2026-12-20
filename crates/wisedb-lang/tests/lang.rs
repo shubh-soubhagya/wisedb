@@ -1,0 +1,624 @@
+//! Language layer tests. Tests `lang/test.lang.toml` (dummy words) se chalte hain, asli language se nahi.
+
+use proptest::prelude::*;
+use wisedb_lang::{
+    CmpOp, Consistency, Expr, IndexKind, KeySpec, LangError, Language, Op, Projection,
+};
+use wisedb_model::{ColType, ColumnDef, DataModel, Datum};
+
+fn test_lang() -> Language {
+    Language::from_toml(include_str!("../../../lang/test.lang.toml")).unwrap()
+}
+
+fn cmp(col: &str, op: CmpOp, v: Datum) -> Expr {
+    Expr::Cmp {
+        col: col.into(),
+        op,
+        value: v,
+    }
+}
+
+#[test]
+fn every_op_type_parses() {
+    let l = test_lang();
+    // CreateTable (relational), keys optional.
+    assert_eq!(
+        l.parse(
+            "kw_make kw_tbl users ( id t_int, name t_text kw_maybe, emb t_vec(3) ) kw_key ( id );"
+        )
+        .unwrap(),
+        Op::CreateTable {
+            name: "users".into(),
+            model: DataModel::Relational,
+            cols: vec![
+                ColumnDef {
+                    name: "id".into(),
+                    ty: ColType::Int,
+                    nullable: false
+                },
+                ColumnDef {
+                    name: "name".into(),
+                    ty: ColType::Text,
+                    nullable: true
+                },
+                ColumnDef {
+                    name: "emb".into(),
+                    ty: ColType::Vector { dim: 3 },
+                    nullable: false
+                },
+            ],
+            keys: KeySpec {
+                primary: vec!["id".into()],
+                ..KeySpec::default()
+            },
+        }
+    );
+    assert!(
+        matches!(l.parse("kw_make kw_tbl t ( a t_int )").unwrap(), Op::CreateTable { keys, .. } if keys == KeySpec::default())
+    );
+    // Wide-column aur document: `model` command se aata hai.
+    let Op::CreateTable { model, keys, .. } = l
+        .parse("kw_make kw_wide ev ( d t_text, ts t_int, v t_float ) kw_part ( d ) kw_clust ( ts )")
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(model, DataModel::WideColumn);
+    assert_eq!(
+        (keys.partition, keys.clustering),
+        (vec!["d".to_string()], vec!["ts".to_string()])
+    );
+    assert!(matches!(
+        l.parse("kw_make kw_doc posts ( )").unwrap_err(),
+        LangError::Parse { .. }
+    )); // coldefs khaali nahi
+    assert!(matches!(
+        l.parse("kw_make kw_doc posts ( body t_json )").unwrap(),
+        Op::CreateTable {
+            model: DataModel::Document,
+            ..
+        }
+    ));
+    // Drop, indexes.
+    assert_eq!(
+        l.parse("kw_drop kw_tbl users").unwrap(),
+        Op::DropTable {
+            name: "users".into()
+        }
+    );
+    assert_eq!(
+        l.parse("kw_make kw_idx users.city").unwrap(),
+        Op::CreateIndex {
+            table: "users".into(),
+            col: "city".into(),
+            kind: IndexKind::Secondary
+        }
+    );
+    assert_eq!(
+        l.parse("kw_make kw_ann docs.emb kw_m 16 kw_ef 200")
+            .unwrap(),
+        Op::CreateIndex {
+            table: "docs".into(),
+            col: "emb".into(),
+            kind: IndexKind::Hnsw {
+                m: Some(16),
+                ef: Some(200)
+            }
+        }
+    );
+    assert!(matches!(
+        l.parse("kw_make kw_ann docs.emb").unwrap(),
+        Op::CreateIndex {
+            kind: IndexKind::Hnsw { m: None, ef: None },
+            ..
+        }
+    ));
+    // Insert: do rows, mixed literals.
+    assert_eq!(
+        l.parse("kw_put users ( id, name, ok ) kw_rows ( 1, 'a b', kw_yes ), ( -2, \"c\\\"d\", kw_nil )").unwrap(),
+        Op::Insert {
+            table: "users".into(),
+            cols: vec!["id".into(), "name".into(), "ok".into()],
+            rows: vec![
+                vec![Datum::Int(1), Datum::Text("a b".into()), Datum::Bool(true)],
+                vec![Datum::Int(-2), Datum::Text("c\"d".into()), Datum::Null],
+            ],
+        }
+    );
+    // Fetch: star, columns, filter, limit.
+    assert_eq!(
+        l.parse("kw_get kw_all kw_from users").unwrap(),
+        Op::Fetch {
+            table: "users".into(),
+            cols: Projection::All,
+            filter: None,
+            limit: None
+        }
+    );
+    assert_eq!(
+        l.parse("kw_get id, name kw_from users kw_when age > 18 kw_cap 10")
+            .unwrap(),
+        Op::Fetch {
+            table: "users".into(),
+            cols: Projection::Columns(vec!["id".into(), "name".into()]),
+            filter: Some(cmp("age", CmpOp::Gt, Datum::Int(18))),
+            limit: Some(10),
+        }
+    );
+    // Remove, Modify.
+    assert_eq!(
+        l.parse("kw_del kw_from users kw_when id == 5").unwrap(),
+        Op::Remove {
+            table: "users".into(),
+            filter: cmp("id", CmpOp::Eq, Datum::Int(5))
+        }
+    );
+    assert_eq!(
+        l.parse("kw_chg users kw_set city == 'x', age == 3 kw_when id < 9")
+            .unwrap(),
+        Op::Modify {
+            table: "users".into(),
+            set: vec![
+                ("city".into(), Datum::Text("x".into())),
+                ("age".into(), Datum::Int(3))
+            ],
+            filter: cmp("id", CmpOp::Lt, Datum::Int(9)),
+        }
+    );
+    // Nearest: vector (int + float), optional filter.
+    assert_eq!(
+        l.parse("kw_near 5 kw_in docs.emb kw_to [1, 2.5, -0.5] kw_when cat == 'a'")
+            .unwrap(),
+        Op::Nearest {
+            table: "docs".into(),
+            col: "emb".into(),
+            query: vec![1.0, 2.5, -0.5],
+            k: 5,
+            filter: Some(cmp("cat", CmpOp::Eq, Datum::Text("a".into()))),
+        }
+    );
+    // Raw KV.
+    assert_eq!(
+        l.parse("kw_kvput 'k' 'v'").unwrap(),
+        Op::PutKv {
+            key: b"k".to_vec(),
+            value: b"v".to_vec()
+        }
+    );
+    assert_eq!(
+        l.parse("kw_kvget 'k'").unwrap(),
+        Op::GetKv { key: b"k".to_vec() }
+    );
+    assert!(l.parse("kw_kvget 5").is_err()); // key string chahiye
+                                             // Transactions + consistency.
+    assert_eq!(l.parse("kw_begin").unwrap(), Op::Begin);
+    assert_eq!(l.parse("kw_commit;").unwrap(), Op::Commit);
+    assert_eq!(l.parse("kw_rollback").unwrap(), Op::Rollback);
+    assert_eq!(
+        l.parse("kw_level lv_strong").unwrap(),
+        Op::SetConsistency(Consistency::Strong)
+    );
+    assert_eq!(
+        l.parse("kw_level LV_EVENTUAL").unwrap(),
+        Op::SetConsistency(Consistency::Eventual)
+    ); // case-insensitive
+}
+
+#[test]
+fn expression_precedence_parens_and_not() {
+    let l = test_lang();
+    let f = |t: &str| match l.parse(&format!("kw_del kw_from t kw_when {t}")).unwrap() {
+        Op::Remove { filter, .. } => filter,
+        _ => unreachable!(),
+    };
+    let (a, b, c) = (
+        cmp("a", CmpOp::Eq, Datum::Int(1)),
+        cmp("b", CmpOp::Eq, Datum::Int(2)),
+        cmp("c", CmpOp::Eq, Datum::Int(3)),
+    );
+    // and > or: a or b and c == a or (b and c)
+    assert_eq!(
+        f("a == 1 kw_or b == 2 kw_and c == 3"),
+        Expr::Or(
+            a.clone().into(),
+            Expr::And(b.clone().into(), c.clone().into()).into()
+        )
+    );
+    // parens badal dete hain.
+    assert_eq!(
+        f("( a == 1 kw_or b == 2 ) kw_and c == 3"),
+        Expr::And(
+            Expr::Or(a.clone().into(), b.clone().into()).into(),
+            c.clone().into()
+        )
+    );
+    // not sabse tez.
+    assert_eq!(
+        f("kw_not a == 1 kw_and b == 2"),
+        Expr::And(Expr::Not(a.clone().into()).into(), b.clone().into())
+    );
+    assert_eq!(
+        f("kw_not kw_not a == 1"),
+        Expr::Not(Expr::Not(a.into()).into())
+    );
+    // left-associative.
+    assert_eq!(
+        f("a == 1 kw_and b == 2 kw_and c == 3"),
+        Expr::And(
+            Expr::And(cmp("a", CmpOp::Eq, Datum::Int(1)).into(), b.into()).into(),
+            c.into()
+        )
+    );
+}
+
+#[test]
+fn scripts_comments_and_multiple_statements() {
+    let l = test_lang();
+    let ops = l
+        .parse_script("kw_begin; # shuru\n kw_kvput 'a' 'b';;\n kw_commit; # ant\n")
+        .unwrap();
+    assert_eq!(
+        ops,
+        vec![
+            Op::Begin,
+            Op::PutKv {
+                key: b"a".to_vec(),
+                value: b"b".to_vec()
+            },
+            Op::Commit
+        ]
+    );
+    assert!(l.parse("kw_begin; kw_commit").is_err()); // parse() = ek hi statement
+    assert!(l.parse("").is_err());
+    assert!(l.parse_script("  ;; ").unwrap().is_empty());
+}
+
+#[test]
+fn errors_carry_line_and_column_and_say_what_was_expected() {
+    let l = test_lang();
+    let e = l
+        .parse("kw_get id kw_from users kw_when age >")
+        .unwrap_err();
+    let LangError::Parse { line, col, msg } = &e else {
+        panic!("{e:?}")
+    };
+    // Statement khatam ho gaya jab value chahiye thi: position aakhri token (`>`, column 37) ki.
+    assert_eq!((*line, *col), (1, 37));
+    assert!(msg.contains("value"), "{msg}");
+    // Doosri line.
+    let e = l
+        .parse("kw_get id\n kw_from users\n kw_when age ?? 1")
+        .unwrap_err();
+    let LangError::Lex { line, col, .. } = e else {
+        panic!("{e:?}")
+    };
+    assert_eq!((line, col), (3, 14)); // " kw_when age ?? 1": pehla `?` 14vin column
+    let e = l.parse("kw_get id kw_from").unwrap_err();
+    assert!(matches!(e, LangError::Parse { line: 1, .. }), "{e:?}");
+    // Reserved word naam nahi ban sakta.
+    let e = l.parse("kw_drop kw_tbl kw_commit").unwrap_err();
+    assert!(e.to_string().contains("reserved"), "{e}");
+    // Optional ke andar keyword mila magar value galat: chup-chaap skip nahi, error.
+    let e = l.parse("kw_get id kw_from users kw_cap").unwrap_err();
+    assert!(e.to_string().contains("poora number"), "{e}");
+    // Aakhir mein faltu cheez.
+    assert!(l.parse("kw_begin extra").is_err());
+    // Anjaana command.
+    assert!(l.parse("zzz").is_err());
+}
+
+#[test]
+fn semantic_checks_at_parse_time() {
+    let l = test_lang();
+    // Row ki lambai.
+    let e = l.parse("kw_put t ( a, b ) kw_rows ( 1 )").unwrap_err();
+    assert!(e.to_string().contains("1 values"), "{e}");
+    // Negative limit / k.
+    assert!(l.parse("kw_get kw_all kw_from t kw_cap -1").is_err());
+    // vector dim 0, bada.
+    assert!(l.parse("kw_make kw_tbl t ( v t_vec(0) )").is_err());
+    assert!(l.parse("kw_make kw_tbl t ( v t_vec(70000) )").is_err());
+    // Vector literal khaali / string wala.
+    assert!(l.parse("kw_near 1 kw_in t.v kw_to []").is_err());
+    assert!(l.parse("kw_near 1 kw_in t.v kw_to ['a']").is_err());
+}
+
+#[test]
+fn unfilled_template_fails_and_lists_every_placeholder() {
+    let e = Language::from_toml(include_str!("../../../lang/wisedb.lang.toml")).unwrap_err();
+    let LangError::UnfilledTemplate(list) = &e else {
+        panic!("{e:?}")
+    };
+    for must in [
+        "LANG_NAME",
+        "STMT_END",
+        "OP_EQ",
+        "KW_CREATE_TABLE",
+        "KW_FETCH",
+        "KW_NEAREST",
+        "LVL_STRONG",
+        "TYPE_VECTOR",
+        "KW_NULLABLE",
+        "LIT_NULL",
+    ] {
+        assert!(
+            list.iter().any(|p| p == must),
+            "{must} list mein nahi: {list:?}"
+        );
+    }
+    let msg = e.to_string();
+    assert!(
+        msg.contains("KW_FETCH") && msg.contains("placeholder"),
+        "{msg}"
+    );
+    // Ek bhi bacha ho to fail: test language mein ek placeholder daalo.
+    let one = include_str!("../../../lang/test.lang.toml").replace("kw_begin\"", "{{KW_BEGIN}}\"");
+    assert!(
+        matches!(Language::from_toml(&one), Err(LangError::UnfilledTemplate(v)) if v == ["KW_BEGIN"])
+    );
+}
+
+#[test]
+fn invalid_language_files_are_rejected_with_reasons() {
+    let base = include_str!("../../../lang/test.lang.toml");
+    let bad = |from: &str, to: &str| Language::from_toml(&base.replace(from, to));
+    // Zaroori slot gayab (fetch mein table).
+    let e = bad(
+        "kw_get <cols:projection> kw_from <table:ident>",
+        "kw_get <cols:projection> kw_from",
+    )
+    .unwrap_err();
+    assert!(e.to_string().contains("zaroori slot `table`"), "{e}");
+    // Zaroori slot optional ke andar.
+    let e = bad(
+        "kw_del kw_from <table:ident> kw_when <filter:expr>",
+        "kw_del kw_from <table:ident> [ kw_when <filter:expr> ]",
+    )
+    .unwrap_err();
+    assert!(e.to_string().contains("zaroori slot `filter`"), "{e}");
+    // Galat kism / anjaana slot / anjaani kism.
+    assert!(bad("<limit:int>", "<limit:ident>")
+        .unwrap_err()
+        .to_string()
+        .contains("kism"));
+    assert!(bad("<limit:int>", "<bogus:int>")
+        .unwrap_err()
+        .to_string()
+        .contains("nahi hai"));
+    assert!(bad("<limit:int>", "<limit:wat>")
+        .unwrap_err()
+        .to_string()
+        .contains("anjaani kism"));
+    // Anjaana op / model / index.
+    assert!(bad("op = \"Begin\"", "op = \"Nope\"")
+        .unwrap_err()
+        .to_string()
+        .contains("anjaana op"));
+    assert!(bad("model = \"wide_column\"", "model = \"x\"").is_err());
+    // Bracket band nahi.
+    assert!(bad(
+        "[ kw_key ( <keys:ident_list> ) ]",
+        "[ kw_key ( <keys:ident_list> )"
+    )
+    .unwrap_err()
+    .to_string()
+    .contains("band nahi"));
+    // Section kam / anjaani key.
+    assert!(matches!(
+        bad("[literals]", "[literalz]"),
+        Err(LangError::Toml(_))
+    ));
+    assert!(matches!(
+        bad("star = \"kw_all\"", "star = \"kw_all\"\nbogus = 1"),
+        Err(LangError::Toml(_))
+    ));
+    // Levels adhoore.
+    assert!(bad(
+        "levels = { strong = \"lv_strong\", eventual = \"lv_eventual\" }",
+        "levels = { strong = \"lv_strong\" }"
+    )
+    .is_err());
+    // Dohra slot naam.
+    assert!(bad(
+        "kw_drop kw_tbl <name:ident>",
+        "kw_drop kw_tbl <name:ident> <name:ident>"
+    )
+    .unwrap_err()
+    .to_string()
+    .contains("dohra"));
+    assert!(Language::from_toml("not toml [").is_err());
+}
+
+#[test]
+fn ambiguous_patterns_are_reported() {
+    let base = include_str!("../../../lang/test.lang.toml");
+    // Do commands jo ek hi text par poora match karte hain.
+    let twice = format!("{base}\n[commands.begin2]\nop = \"Begin\"\npattern = \"kw_begin\"\n");
+    let l = Language::from_toml(&twice).unwrap();
+    let e = l.parse("kw_begin").unwrap_err();
+    assert!(
+        matches!(&e, LangError::Ambiguous(v) if v.len() == 2),
+        "{e:?}"
+    );
+}
+
+/// Bilkul alag style: multi-word keywords, symbol keywords, Hindi (Devanagari) words, case-sensitive, newline se ant.
+#[test]
+fn a_very_different_language_works_without_code_changes() {
+    let toml = r##"
+[meta]
+name = "alag"
+case_sensitive = true
+statement_end = "\n"
+star = "**"
+
+[operators]
+eq = "=>"
+lt = "<="
+gt = ">="
+and = "aur bhi"
+or = "ya phir"
+not = "nahi hai"
+
+[literals]
+true = "haan"
+false = "naa"
+null = "khaali"
+
+[types]
+int = "ginti"
+float = "dashmlav"
+text = "shabd"
+bool = "sach"
+bytes = "bytes"
+json = "json"
+vector = "disha"
+nullable = "chalega khaali"
+
+[commands.fetch]
+op = "Fetch"
+pattern = "dikhao <cols:projection> se <table:ident> [ jahan <filter:expr> ]"
+
+[commands.insert]
+op = "Insert"
+pattern = ">>> <table:ident> ( <cols:ident_list> ) <rows:row_list>"
+
+[commands.create]
+op = "CreateTable"
+pattern = "बनाओ तालिका <name:ident> ( <cols:coldefs> )"
+
+[commands.remove]
+op = "Remove"
+pattern = "hatao se <table:ident> jahan <filter:expr>"
+
+[commands.consistency]
+op = "SetConsistency"
+pattern = "padhai <level:level>"
+levels = { strong = "pakka", eventual = "jaldi baazi" }
+"##;
+    let l = Language::from_toml(toml).unwrap();
+    assert_eq!(
+        l.parse("dikhao ** se logon jahan umar >= 18 aur bhi nahi hai shahar => 'x'")
+            .unwrap(),
+        Op::Fetch {
+            table: "logon".into(),
+            cols: Projection::All,
+            filter: Some(Expr::And(
+                cmp("umar", CmpOp::Gt, Datum::Int(18)).into(),
+                Expr::Not(cmp("shahar", CmpOp::Eq, Datum::Text("x".into())).into()).into()
+            )),
+            limit: None,
+        }
+    );
+    // Newline = statement ka ant; do statements.
+    let ops = l
+        .parse_script("dikhao a, b se t\nhatao se t jahan a <= 1\n")
+        .unwrap();
+    assert_eq!(ops.len(), 2);
+    // Symbol-keyword wala insert (">>>").
+    assert!(
+        matches!(l.parse(">>> t ( a ) ( 1 ), ( 2 )").unwrap(), Op::Insert { rows, .. } if rows.len() == 2)
+    );
+    // Devanagari multi-word keyword + nullable ke do shabd.
+    let Op::CreateTable { cols, .. } = l
+        .parse("बनाओ तालिका लोग ( नाम shabd chalega khaali, umar ginti )")
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(cols[0].nullable);
+    assert!(!cols[1].nullable);
+    // Case-sensitive: DIKHAO nahi chalega.
+    assert!(l.parse("DIKHAO ** se t").is_err());
+    // Multi-word level.
+    assert_eq!(
+        l.parse("padhai jaldi baazi").unwrap(),
+        Op::SetConsistency(Consistency::Eventual)
+    );
+}
+
+// ---- properties
+
+fn lit() -> impl Strategy<Value = Datum> {
+    prop_oneof![
+        (-1000i64..1000).prop_map(Datum::Int),
+        "[a-z ]{0,6}".prop_map(Datum::Text),
+        any::<bool>().prop_map(Datum::Bool),
+        Just(Datum::Null),
+    ]
+}
+
+fn expr() -> impl Strategy<Value = Expr> {
+    let leaf = (
+        "[a-z]{1,4}",
+        prop_oneof![Just(CmpOp::Eq), Just(CmpOp::Lt), Just(CmpOp::Gt)],
+        lit(),
+    )
+        .prop_filter("naam reserved na ho", |(c, _, _)| {
+            !c.starts_with("kw") && !c.starts_with("lv") && !c.starts_with("t_")
+        })
+        .prop_map(|(col, op, value)| Expr::Cmp { col, op, value });
+    leaf.prop_recursive(4, 24, 2, |inner| {
+        prop_oneof![
+            (inner.clone(), inner.clone()).prop_map(|(a, b)| Expr::And(a.into(), b.into())),
+            (inner.clone(), inner.clone()).prop_map(|(a, b)| Expr::Or(a.into(), b.into())),
+            inner.prop_map(|a| Expr::Not(a.into())),
+        ]
+    })
+}
+
+// Expr ko test language ke words mein poori parentheses ke saath likho.
+fn print(e: &Expr) -> String {
+    match e {
+        Expr::Cmp { col, op, value } => {
+            let op = match op {
+                CmpOp::Eq => "==",
+                CmpOp::Lt => "<",
+                CmpOp::Gt => ">",
+            };
+            let v = match value {
+                Datum::Int(i) => i.to_string(),
+                Datum::Text(s) => format!("'{s}'"),
+                Datum::Bool(true) => "kw_yes".into(),
+                Datum::Bool(false) => "kw_no".into(),
+                _ => "kw_nil".into(),
+            };
+            format!("{col} {op} {v}")
+        }
+        Expr::And(a, b) => format!("( {} ) kw_and ( {} )", print(a), print(b)),
+        Expr::Or(a, b) => format!("( {} ) kw_or ( {} )", print(a), print(b)),
+        Expr::Not(a) => format!("kw_not ( {} )", print(a)),
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(500))]
+
+    // print -> parse = original (precedence/parens ki koi gadbad nahi).
+    #[test]
+    fn expr_roundtrips_through_the_parser(e in expr(), limit in proptest::option::of(0usize..100)) {
+        let l = test_lang();
+        let text = format!("kw_get kw_all kw_from t kw_when {}{}", print(&e),
+            limit.map(|n| format!(" kw_cap {n}")).unwrap_or_default());
+        let op = l.parse(&text).unwrap();
+        prop_assert_eq!(op, Op::Fetch { table: "t".into(), cols: Projection::All, filter: Some(e), limit });
+    }
+
+    // Kuch bhi input: error ya Ok, panic kabhi nahi.
+    #[test]
+    fn arbitrary_text_never_panics(s in "\\PC{0,80}") {
+        let l = test_lang();
+        let _ = l.parse_script(&s);
+    }
+
+    // Language ke asli tokens ko random jodo: tab bhi panic nahi.
+    #[test]
+    fn random_token_soup_never_panics(toks in proptest::collection::vec(prop_oneof![
+        Just("kw_get"), Just("kw_from"), Just("kw_when"), Just("kw_make"), Just("kw_tbl"), Just("("), Just(")"), Just(","),
+        Just("."), Just("["), Just("]"), Just("=="), Just("kw_and"), Just("12"), Just("-3"), Just("'s'"), Just("x"), Just(";"),
+        Just("kw_near"), Just("kw_to"), Just("kw_rows"), Just("t_vec"), Just("1.5"), Just("kw_all"),
+    ], 0..25)) {
+        let l = test_lang();
+        let _ = l.parse_script(&toks.join(" "));
+    }
+}

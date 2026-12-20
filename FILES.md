@@ -109,6 +109,12 @@ Docs intent ke hisaab se folders mein baante gaye hain. Index: [docs/README.md](
 | [docs/daily-log/day-19-ann-integration.md](docs/daily-log/day-19-ann-integration.md) | Day 19 record. | Roz ka record. |
 | [docs/decisions/0017-ann-integration.md](docs/decisions/0017-ann-integration.md) | Day 19 faisle. | Docs. |
 | [docs/test-log.md](docs/test-log.md) | Har din ka verification: test counts, mutation checks, release naap, CI. | Docs. |
+| [crates/wisedb-lang/](crates/wisedb-lang/) | Day 21: command layer (src/{lib,op,lexer,pattern,language,parser,error}.rs, tests/lang.rs). | Code. |
+| [lang/wisedb.lang.toml](lang/wisedb.lang.toml) | **Tumhari language ka khaali template** (`{{...}}` bharo). | Config. |
+| [lang/test.lang.toml](lang/test.lang.toml) | Tests ki dummy-word language. | Tests. |
+| [docs/concepts/command-layer.md](docs/concepts/command-layer.md) | Command layer concept. | Docs. |
+| [docs/daily-log/day-21-command-layer.md](docs/daily-log/day-21-command-layer.md) | Day 21 record. | Roz ka record. |
+| [docs/decisions/0019-command-layer.md](docs/decisions/0019-command-layer.md) | Day 21 faisle. | Docs. |
 | [docs/concepts/hybrid-query.md](docs/concepts/hybrid-query.md) | Hybrid query concept. | Docs. |
 | [docs/daily-log/day-20-hybrid-query.md](docs/daily-log/day-20-hybrid-query.md) | Day 20 record. | Roz ka record. |
 | [docs/decisions/0018-hybrid-query.md](docs/decisions/0018-hybrid-query.md) | Day 20 faisle. | Docs. |

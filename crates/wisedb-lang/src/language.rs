@@ -1,0 +1,609 @@
+//! Language file (TOML) ko load aur validate karna. **Koi word yahan hard-coded nahi**: sab file se aata hai.
+//!
+//! Template (`lang/wisedb.lang.toml`) mein `{{...}}` placeholders hain; jab tak koi bacha hai, load `UnfilledTemplate`
+//! error deta hai jisme saare baaki placeholders ki list hoti hai.
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+use serde::Deserialize;
+use wisedb_model::DataModel;
+
+use crate::error::{LangError, Result};
+use crate::lexer::{Lexer, Tok};
+use crate::op::Consistency;
+use crate::pattern::{self, Node, SlotKind};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawMeta {
+    name: String,
+    #[serde(default)]
+    case_sensitive: bool,
+    statement_end: String,
+    comment: Option<String>,
+    star: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawOperators {
+    eq: String,
+    lt: String,
+    gt: String,
+    and: String,
+    or: String,
+    not: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawLiterals {
+    #[serde(rename = "true")]
+    true_: String,
+    #[serde(rename = "false")]
+    false_: String,
+    null: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTypes {
+    int: String,
+    float: String,
+    text: String,
+    bool: String,
+    bytes: String,
+    json: String,
+    vector: String,
+    nullable: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCommand {
+    op: String,
+    pattern: String,
+    model: Option<String>,
+    index: Option<String>,
+    levels: Option<BTreeMap<String, String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Raw {
+    meta: RawMeta,
+    operators: RawOperators,
+    literals: RawLiterals,
+    types: RawTypes,
+    commands: BTreeMap<String, RawCommand>,
+}
+
+/// Command ki kism (`Op` ke variants ke barabar, bina data ke).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpKind {
+    /// `Op::CreateTable`.
+    CreateTable,
+    /// `Op::DropTable`.
+    DropTable,
+    /// `Op::CreateIndex`.
+    CreateIndex,
+    /// `Op::Insert`.
+    Insert,
+    /// `Op::Fetch`.
+    Fetch,
+    /// `Op::Remove`.
+    Remove,
+    /// `Op::Modify`.
+    Modify,
+    /// `Op::Nearest`.
+    Nearest,
+    /// `Op::PutKv`.
+    PutKv,
+    /// `Op::GetKv`.
+    GetKv,
+    /// `Op::Begin`.
+    Begin,
+    /// `Op::Commit`.
+    Commit,
+    /// `Op::Rollback`.
+    Rollback,
+    /// `Op::SetConsistency`.
+    SetConsistency,
+}
+
+impl OpKind {
+    fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "CreateTable" => Self::CreateTable,
+            "DropTable" => Self::DropTable,
+            "CreateIndex" => Self::CreateIndex,
+            "Insert" => Self::Insert,
+            "Fetch" => Self::Fetch,
+            "Remove" => Self::Remove,
+            "Modify" => Self::Modify,
+            "Nearest" => Self::Nearest,
+            "PutKv" => Self::PutKv,
+            "GetKv" => Self::GetKv,
+            "Begin" => Self::Begin,
+            "Commit" => Self::Commit,
+            "Rollback" => Self::Rollback,
+            "SetConsistency" => Self::SetConsistency,
+            _ => return None,
+        })
+    }
+
+    // (slot naam, kism, zaroori?) jo is op ke liye maane jaate hain.
+    fn spec(self) -> &'static [(&'static str, SlotKind, bool)] {
+        use SlotKind::*;
+        match self {
+            Self::CreateTable => &[
+                ("name", Ident, true),
+                ("cols", ColDefs, true),
+                ("keys", IdentList, false),
+                ("partition", IdentList, false),
+                ("clustering", IdentList, false),
+            ],
+            Self::DropTable => &[("name", Ident, true)],
+            Self::CreateIndex => &[
+                ("table", Ident, true),
+                ("col", Ident, true),
+                ("m", Int, false),
+                ("ef", Int, false),
+            ],
+            Self::Insert => &[
+                ("table", Ident, true),
+                ("cols", IdentList, true),
+                ("rows", RowList, true),
+            ],
+            Self::Fetch => &[
+                ("table", Ident, true),
+                ("cols", Projection, true),
+                ("filter", Expr, false),
+                ("limit", Int, false),
+            ],
+            Self::Remove => &[("table", Ident, true), ("filter", Expr, true)],
+            Self::Modify => &[
+                ("table", Ident, true),
+                ("set", Assignments, true),
+                ("filter", Expr, true),
+            ],
+            Self::Nearest => &[
+                ("table", Ident, true),
+                ("col", Ident, true),
+                ("query", Vector, true),
+                ("k", Int, true),
+                ("filter", Expr, false),
+            ],
+            Self::PutKv => &[("key", Literal, true), ("value", Literal, true)],
+            Self::GetKv => &[("key", Literal, true)],
+            Self::Begin | Self::Commit | Self::Rollback => &[],
+            Self::SetConsistency => &[("level", Level, true)],
+        }
+    }
+}
+
+/// Ek compile hua command.
+#[derive(Clone, Debug)]
+pub struct Command {
+    /// Language file mein naam (`[commands.<naam>]`).
+    pub name: String,
+    /// Kaun sa `Op`.
+    pub kind: OpKind,
+    /// Pattern.
+    pub nodes: Vec<Node>,
+    /// `CreateTable` ka model.
+    pub model: DataModel,
+    /// `CreateIndex` ki kism: true = Hnsw.
+    pub hnsw: bool,
+    /// `SetConsistency` ke level words.
+    pub levels: Vec<(Vec<Tok>, Consistency)>,
+}
+
+/// Operators ke token sequences.
+#[derive(Clone, Debug)]
+pub struct Operators {
+    /// Barabar.
+    pub eq: Vec<Tok>,
+    /// Chhota.
+    pub lt: Vec<Tok>,
+    /// Bada.
+    pub gt: Vec<Tok>,
+    /// Aur.
+    pub and: Vec<Tok>,
+    /// Ya.
+    pub or: Vec<Tok>,
+    /// Nahi.
+    pub not: Vec<Tok>,
+}
+
+/// Literal words.
+#[derive(Clone, Debug)]
+pub struct Literals {
+    /// Sach.
+    pub true_: Vec<Tok>,
+    /// Jhooth.
+    pub false_: Vec<Tok>,
+    /// Khaali.
+    pub null: Vec<Tok>,
+}
+
+/// Type words.
+#[derive(Clone, Debug)]
+pub struct Types {
+    /// i64.
+    pub int: Vec<Tok>,
+    /// f64.
+    pub float: Vec<Tok>,
+    /// Text.
+    pub text: Vec<Tok>,
+    /// Bool.
+    pub bool: Vec<Tok>,
+    /// Bytes.
+    pub bytes: Vec<Tok>,
+    /// Json.
+    pub json: Vec<Tok>,
+    /// Vector.
+    pub vector: Vec<Tok>,
+    /// "Is column mein null chalega".
+    pub nullable: Vec<Tok>,
+}
+
+/// Load hui language.
+#[derive(Clone, Debug)]
+pub struct Language {
+    /// Naam.
+    pub name: String,
+    /// Words ka case dekhna hai?
+    pub case_sensitive: bool,
+    /// Lexer.
+    pub lexer: Lexer,
+    /// Statement ka ant.
+    pub statement_end: Tok,
+    /// Operators.
+    pub operators: Operators,
+    /// Literal words.
+    pub literals: Literals,
+    /// Type words.
+    pub types: Types,
+    /// `select *` jaisa star (agar language mein hai).
+    pub star: Option<Vec<Tok>>,
+    /// Commands.
+    pub commands: Vec<Command>,
+    // Reserved words (normalised): naam (ident) inme se nahi ho sakte.
+    reserved: HashSet<String>,
+}
+
+// Value ke andar saare `{{...}}` ke naam.
+fn collect_placeholders(v: &toml::Value, out: &mut BTreeSet<String>) {
+    match v {
+        toml::Value::String(s) => {
+            let mut rest = s.as_str();
+            while let Some(a) = rest.find("{{") {
+                match rest[a + 2..].find("}}") {
+                    Some(b) => {
+                        out.insert(rest[a + 2..a + 2 + b].trim().to_string());
+                        rest = &rest[a + 2 + b + 2..];
+                    }
+                    None => {
+                        out.insert(rest[a..].to_string());
+                        break;
+                    }
+                }
+            }
+        }
+        toml::Value::Table(t) => t.values().for_each(|x| collect_placeholders(x, out)),
+        toml::Value::Array(a) => a.iter().for_each(|x| collect_placeholders(x, out)),
+        _ => {}
+    }
+}
+
+impl Language {
+    /// Language file (TOML text) load + validate.
+    pub fn from_toml(text: &str) -> Result<Self> {
+        let value: toml::Value =
+            toml::from_str(text).map_err(|e| LangError::Toml(e.to_string()))?;
+        let mut left = BTreeSet::new();
+        collect_placeholders(&value, &mut left);
+        if !left.is_empty() {
+            return Err(LangError::UnfilledTemplate(left.into_iter().collect()));
+        }
+        let raw: Raw = value
+            .try_into()
+            .map_err(|e: toml::de::Error| LangError::Toml(e.to_string()))?;
+        Self::build(raw)
+    }
+
+    fn build(raw: Raw) -> Result<Self> {
+        let invalid = |m: String| LangError::Invalid(m);
+        // Pehle sab strings se symbols jama karo (lexer ke liye): jo alphanumeric word nahi.
+        let mut all: Vec<String> = Vec::new();
+        let m = &raw.meta;
+        all.extend([m.statement_end.clone()]);
+        all.extend(m.star.clone());
+        let o = &raw.operators;
+        all.extend([
+            o.eq.clone(),
+            o.lt.clone(),
+            o.gt.clone(),
+            o.and.clone(),
+            o.or.clone(),
+            o.not.clone(),
+        ]);
+        let l = &raw.literals;
+        all.extend([l.true_.clone(), l.false_.clone(), l.null.clone()]);
+        let t = &raw.types;
+        all.extend([
+            t.int.clone(),
+            t.float.clone(),
+            t.text.clone(),
+            t.bool.clone(),
+            t.bytes.clone(),
+            t.json.clone(),
+            t.vector.clone(),
+            t.nullable.clone(),
+        ]);
+        for c in raw.commands.values() {
+            all.extend(c.pattern.split_whitespace().map(str::to_string));
+            if let Some(lv) = &c.levels {
+                all.extend(lv.values().cloned());
+            }
+        }
+        let newline_token = m.statement_end == "\n";
+        let mut symbols: Vec<String> = Vec::new();
+        for s in &all {
+            for piece in s.split_whitespace() {
+                if piece.starts_with('<') && piece.ends_with('>') && piece.contains(':') {
+                    continue; // slot
+                }
+                // Piece ko sirf-word aur symbol hisson mein todo: symbol hissa lexer ko batao.
+                let mut cur = String::new();
+                for ch in piece.chars() {
+                    if ch.is_alphanumeric() || ch == '_' {
+                        if !cur.is_empty() {
+                            symbols.push(std::mem::take(&mut cur));
+                        }
+                    } else {
+                        cur.push(ch);
+                    }
+                }
+                if !cur.is_empty() {
+                    symbols.push(cur);
+                }
+            }
+        }
+        let comment = m.comment.clone().filter(|c| !c.is_empty());
+        let lexer = Lexer::new(symbols, newline_token, comment);
+        let toks = |s: &str, what: &str| -> Result<Vec<Tok>> {
+            let v: Vec<Tok> = lexer
+                .lex(s)
+                .map_err(|e| invalid(format!("{what}: {e}")))?
+                .into_iter()
+                .map(|x| x.tok)
+                .collect();
+            if v.is_empty() {
+                return Err(invalid(format!("{what}: khaali")));
+            }
+            Ok(v)
+        };
+        let statement_end = if newline_token {
+            Tok::Newline
+        } else {
+            let v = toks(&m.statement_end, "meta.statement_end")?;
+            if v.len() != 1 {
+                return Err(invalid(
+                    "meta.statement_end ek hi token hona chahiye".into(),
+                ));
+            }
+            v[0].clone()
+        };
+        let operators = Operators {
+            eq: toks(&o.eq, "operators.eq")?,
+            lt: toks(&o.lt, "operators.lt")?,
+            gt: toks(&o.gt, "operators.gt")?,
+            and: toks(&o.and, "operators.and")?,
+            or: toks(&o.or, "operators.or")?,
+            not: toks(&o.not, "operators.not")?,
+        };
+        let literals = Literals {
+            true_: toks(&l.true_, "literals.true")?,
+            false_: toks(&l.false_, "literals.false")?,
+            null: toks(&l.null, "literals.null")?,
+        };
+        let types = Types {
+            int: toks(&t.int, "types.int")?,
+            float: toks(&t.float, "types.float")?,
+            text: toks(&t.text, "types.text")?,
+            bool: toks(&t.bool, "types.bool")?,
+            bytes: toks(&t.bytes, "types.bytes")?,
+            json: toks(&t.json, "types.json")?,
+            vector: toks(&t.vector, "types.vector")?,
+            nullable: toks(&t.nullable, "types.nullable")?,
+        };
+        let star = m
+            .star
+            .as_deref()
+            .map(|s| toks(s, "meta.star"))
+            .transpose()?;
+
+        let mut commands = Vec::new();
+        for (name, rc) in &raw.commands {
+            let kind = OpKind::parse(&rc.op)
+                .ok_or_else(|| invalid(format!("command `{name}`: anjaana op `{}`", rc.op)))?;
+            let nodes = pattern::compile(&rc.pattern, &lexer, name)?;
+            // Slots ka milan op ke spec se.
+            let present = pattern::slots(&nodes);
+            let spec = kind.spec();
+            for (sname, skind, _top) in &present {
+                match spec.iter().find(|(n, _, _)| n == sname) {
+                    None => {
+                        return Err(invalid(format!(
+                            "command `{name}`: slot `{sname}` is op ke liye nahi hai"
+                        )))
+                    }
+                    Some((_, k, _)) if k != skind => {
+                        return Err(invalid(format!(
+                            "command `{name}`: slot `{sname}` ki kism {k:?} honi chahiye"
+                        )))
+                    }
+                    _ => {}
+                }
+            }
+            for (sname, _, required) in spec {
+                if *required && !present.iter().any(|(n, _, top)| n == sname && *top) {
+                    return Err(invalid(format!("command `{name}`: zaroori slot `{sname}` pattern mein (optional [..] ke bahar) nahi")));
+                }
+            }
+            let model = match rc.model.as_deref() {
+                None | Some("relational") => DataModel::Relational,
+                Some("wide_column") => DataModel::WideColumn,
+                Some("document") => DataModel::Document,
+                Some(x) => return Err(invalid(format!("command `{name}`: anjaana model `{x}`"))),
+            };
+            if rc.model.is_some() && kind != OpKind::CreateTable {
+                return Err(invalid(format!(
+                    "command `{name}`: `model` sirf CreateTable par"
+                )));
+            }
+            let hnsw = match rc.index.as_deref() {
+                None | Some("secondary") => false,
+                Some("hnsw") => true,
+                Some(x) => return Err(invalid(format!("command `{name}`: anjaana index `{x}`"))),
+            };
+            if rc.index.is_some() && kind != OpKind::CreateIndex {
+                return Err(invalid(format!(
+                    "command `{name}`: `index` sirf CreateIndex par"
+                )));
+            }
+            if !hnsw && present.iter().any(|(n, _, _)| n == "m" || n == "ef") {
+                return Err(invalid(format!(
+                    "command `{name}`: `m`/`ef` sirf index = \"hnsw\" par"
+                )));
+            }
+            let mut levels = Vec::new();
+            if kind == OpKind::SetConsistency {
+                let lv = rc
+                    .levels
+                    .as_ref()
+                    .ok_or_else(|| invalid(format!("command `{name}`: `levels` chahiye")))?;
+                for (k, w) in lv {
+                    let c = match k.as_str() {
+                        "strong" => Consistency::Strong,
+                        "eventual" => Consistency::Eventual,
+                        _ => {
+                            return Err(invalid(format!(
+                                "command `{name}`: anjaana level `{k}` (strong/eventual)"
+                            )))
+                        }
+                    };
+                    levels.push((toks(w, &format!("{name}.levels.{k}"))?, c));
+                }
+                if levels.len() != 2 {
+                    return Err(invalid(format!(
+                        "command `{name}`: levels mein strong aur eventual dono chahiye"
+                    )));
+                }
+            } else if rc.levels.is_some() {
+                return Err(invalid(format!(
+                    "command `{name}`: `levels` sirf SetConsistency par"
+                )));
+            }
+            commands.push(Command {
+                name: name.clone(),
+                kind,
+                nodes,
+                model,
+                hnsw,
+                levels,
+            });
+        }
+        if commands.is_empty() {
+            return Err(invalid("koi command nahi".into()));
+        }
+
+        let mut lang = Self {
+            name: raw.meta.name.clone(),
+            case_sensitive: raw.meta.case_sensitive,
+            lexer,
+            statement_end,
+            operators,
+            literals,
+            types,
+            star,
+            commands,
+            reserved: HashSet::new(),
+        };
+        lang.reserved = lang.collect_reserved();
+        Ok(lang)
+    }
+
+    // Har Word jo language ka hissa hai (naam ke roop mein mana).
+    fn collect_reserved(&self) -> HashSet<String> {
+        fn words(nodes: &[Node], out: &mut Vec<Tok>) {
+            for n in nodes {
+                match n {
+                    Node::Lit(t) => out.extend(t.iter().cloned()),
+                    Node::Opt(g) => words(g, out),
+                    Node::Slot { .. } => {}
+                }
+            }
+        }
+        let mut all: Vec<Tok> = Vec::new();
+        for c in &self.commands {
+            words(&c.nodes, &mut all);
+            for (t, _) in &c.levels {
+                all.extend(t.iter().cloned());
+            }
+        }
+        let (o, l, t) = (&self.operators, &self.literals, &self.types);
+        for v in [
+            &o.eq,
+            &o.lt,
+            &o.gt,
+            &o.and,
+            &o.or,
+            &o.not,
+            &l.true_,
+            &l.false_,
+            &l.null,
+            &t.int,
+            &t.float,
+            &t.text,
+            &t.bool,
+            &t.bytes,
+            &t.json,
+            &t.vector,
+            &t.nullable,
+        ] {
+            all.extend(v.iter().cloned());
+        }
+        all.extend(self.star.iter().flatten().cloned());
+        all.into_iter()
+            .filter_map(|t| match t {
+                Tok::Word(w) => Some(self.norm(&w)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Word ko tulna ke liye normalise (case-insensitive ho to lowercase).
+    pub fn norm(&self, w: &str) -> String {
+        if self.case_sensitive {
+            w.to_string()
+        } else {
+            w.to_lowercase()
+        }
+    }
+
+    /// Kya ye word language ka reserved word hai?
+    pub fn is_reserved(&self, w: &str) -> bool {
+        self.reserved.contains(&self.norm(w))
+    }
+
+    /// Do tokens barabar hain (Word par case ka dhyan)?
+    pub fn tok_eq(&self, a: &Tok, b: &Tok) -> bool {
+        match (a, b) {
+            (Tok::Word(x), Tok::Word(y)) => self.norm(x) == self.norm(y),
+            _ => a == b,
+        }
+    }
+}
