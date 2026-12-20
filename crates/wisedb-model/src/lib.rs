@@ -10,6 +10,7 @@ pub mod error;
 pub mod keys;
 pub mod schema;
 pub mod store;
+pub mod vector;
 
 pub use catalog::Catalog;
 pub use datum::Datum;
@@ -18,4 +19,4 @@ pub use encoding::{
 };
 pub use error::{ModelError, Result};
 pub use schema::{ColType, ColumnDef, DataModel, IndexDef, Metric, TableSchema, VectorColDef};
-pub use store::{ModelStore, WideRow};
+pub use store::{ModelStore, VectorHit, WideRow};

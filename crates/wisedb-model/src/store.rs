@@ -15,9 +15,12 @@ use crate::encoding::{
 use crate::error::{ModelError, Result};
 use crate::keys::{
     doc_key, doc_prefix, index_key, index_prefix, index_value_prefix, prefix_end, row_key,
-    row_prefix, wide_cell_key, wide_partition_prefix,
+    row_prefix, vector_key, vector_prefix, wide_cell_key, wide_partition_prefix,
 };
 use crate::schema::{DataModel, IndexDef, TableSchema};
+use crate::vector::{decode_vector, distance, encode_vector, is_finite};
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
 
 /// Wide-column ki ek logical row: clustering key aur uske cells (naam, value), cell-naam ke order mein.
 #[derive(Clone, Debug, PartialEq)]
@@ -26,6 +29,40 @@ pub struct WideRow {
     pub clustering: Vec<Datum>,
     /// (column ka naam, value).
     pub cells: Vec<(String, Datum)>,
+}
+
+/// Vector search ka ek nateeja.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VectorHit {
+    /// Row ka primary key.
+    pub pk: Vec<Datum>,
+    /// Query se distance (chhota = nazdeek).
+    pub distance: f32,
+}
+
+// Max-heap ka item: (distance, pk bytes) ke hisaab se order. pk bytes order-preserving hain, to tie-break wahi hai jo pk order.
+struct HeapItem {
+    distance: f32,
+    pk_bytes: Vec<u8>,
+}
+
+impl PartialEq for HeapItem {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+impl Eq for HeapItem {}
+impl PartialOrd for HeapItem {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for HeapItem {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.distance
+            .total_cmp(&other.distance)
+            .then_with(|| self.pk_bytes.cmp(&other.pk_bytes))
+    }
 }
 
 /// Teeno models ke operations (stateless; sab kuch `Txn` ke zariye).
@@ -143,10 +180,19 @@ impl ModelStore {
             for ix in &schema.indexes {
                 txn.delete(&index_key(ix.id, &old_row[ix.col], &pk)?)?;
             }
+            // Purana vector bhi hatao (naya Null ho sakta hai).
+            for vc in &schema.vector_cols {
+                txn.delete(&vector_key(vc.index_id, &pk)?)?;
+            }
         }
         txn.put(&key, &encode_row(&row))?;
         for ix in &schema.indexes {
             txn.put(&index_key(ix.id, &row[ix.col], &pk)?, b"")?;
+        }
+        for vc in &schema.vector_cols {
+            if let Datum::Vector(v) = &row[vc.col] {
+                txn.put(&vector_key(vc.index_id, &pk)?, &encode_vector(v))?;
+            }
         }
         Ok(())
     }
@@ -171,6 +217,9 @@ impl ModelStore {
         let old_row = decode_row(&old, schema.columns.len())?;
         for ix in &schema.indexes {
             txn.delete(&index_key(ix.id, &old_row[ix.col], pk)?)?;
+        }
+        for vc in &schema.vector_cols {
+            txn.delete(&vector_key(vc.index_id, pk)?)?;
         }
         txn.delete(&key)?;
         Ok(true)
@@ -265,6 +314,74 @@ impl ModelStore {
             .find(|ix| ix.name == index_name)
             .ok_or_else(|| ModelError::NotFound(format!("index `{index_name}`")))?;
         Ok(scan_prefix(txn, &index_prefix(ix.id), None)?.len())
+    }
+
+    // ---------------------------------------------------------------- vector
+
+    /// Brute-force nearest neighbours: `column` ke saare vectors scan karke sabse nazdeek `k`.
+    ///
+    /// Distance chhota = nazdeek (`vector::distance`). Barabari par primary key ka order. Transaction ki apni
+    /// likhi hui rows bhi shaamil. `Null` vectors skip. Query ka dim/finiteness check hota hai.
+    /// Memory O(k): max-heap jisme sabse door wala upar rehta hai.
+    pub fn vector_search(
+        txn: &Txn,
+        schema: &TableSchema,
+        column: &str,
+        query: &[f32],
+        k: usize,
+    ) -> Result<Vec<VectorHit>> {
+        require(schema, DataModel::Relational)?;
+        let col = schema
+            .columns
+            .iter()
+            .position(|c| c.name == column)
+            .ok_or_else(|| ModelError::NotFound(format!("column `{column}`")))?;
+        let vc = schema
+            .vector_cols
+            .iter()
+            .find(|v| v.col == col)
+            .ok_or_else(|| ModelError::NotFound(format!("vector column `{column}`")))?;
+        if query.len() != usize::from(vc.dim) {
+            return Err(ModelError::TypeMismatch(format!(
+                "query dim {} hai, {} chahiye",
+                query.len(),
+                vc.dim
+            )));
+        }
+        if !is_finite(query) {
+            return Err(ModelError::TypeMismatch("query mein NaN/infinity".into()));
+        }
+        if k == 0 {
+            return Ok(Vec::new());
+        }
+        let prefix = vector_prefix(vc.index_id);
+        let end = prefix_end(&prefix)
+            .ok_or_else(|| ModelError::Decode("prefix ka upper bound nahi".into()))?;
+        let mut heap: BinaryHeap<HeapItem> = BinaryHeap::with_capacity(k + 1);
+        for item in txn.scan(&prefix, &end)? {
+            let (key, value) = item?;
+            let v = decode_vector(&value, usize::from(vc.dim))?;
+            let cand = HeapItem {
+                distance: distance(vc.metric, query, &v),
+                pk_bytes: key[prefix.len()..].to_vec(),
+            };
+            if heap.len() < k {
+                heap.push(cand);
+            } else if heap.peek().is_some_and(|worst| cand < *worst) {
+                heap.pop();
+                heap.push(cand);
+            }
+        }
+        // `into_sorted_vec`: ascending = sabse nazdeek pehle.
+        heap.into_sorted_vec()
+            .into_iter()
+            .map(|h| {
+                Ok(VectorHit {
+                    pk: decode_key(&h.pk_bytes)?,
+                    distance: h.distance,
+                })
+            })
+            .collect()
     }
 
     // ---------------------------------------------------------------- wide column

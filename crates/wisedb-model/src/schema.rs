@@ -92,6 +92,9 @@ pub struct VectorColDef {
     pub dim: u16,
     /// Distance metric.
     pub metric: Metric,
+    /// Vector key space ka id (catalog table banate waqt bharta hai; naya schema banate waqt 0 rakho).
+    #[serde(default)]
+    pub index_id: u32,
 }
 
 /// Relational table par secondary index (value -> primary key).
@@ -247,6 +250,9 @@ impl TableSchema {
         if self.clustering_desc.len() > self.clustering_key.len() {
             return Err(invalid("clustering_desc clustering_key se lamba"));
         }
+        if !self.vector_cols.is_empty() && self.model != DataModel::Relational {
+            return Err(invalid("vector columns sirf relational table par"));
+        }
         let mut seen = HashSet::new();
         for v in &self.vector_cols {
             let col = self
@@ -281,6 +287,12 @@ impl TableSchema {
                 Datum::Null => {
                     return Err(ModelError::TypeMismatch(format!(
                         "`{}` null nahi ho sakta",
+                        col.name
+                    )))
+                }
+                Datum::Vector(v) if col.ty.accepts(d) && !crate::vector::is_finite(v) => {
+                    return Err(ModelError::TypeMismatch(format!(
+                        "`{}`: NaN/infinity vector mein mana",
                         col.name
                     )))
                 }
