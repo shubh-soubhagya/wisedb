@@ -187,21 +187,28 @@ fn main() {
         100.0 * hit as f64 / (10 * queries.len()) as f64
     );
 
-    // 6. hybrid: filter (cat) + vector
-    let mut lat = Vec::new();
-    let t0 = Instant::now();
-    for qv in &queries {
-        let t = Instant::now();
-        db.run(&format!(
-            "kw_near 10 kw_in items.emb kw_to {qv} kw_when cat == 'k3'"
-        ));
-        lat.push(t.elapsed());
-    }
+    // 6. hybrid: filter (cat) + vector. Pehle `cat` par index NAHI: filter poori table scan karta hai (executor ka
+    // plan_filter), phir index ke saath: filter index se seedha pks deta hai.
+    let hybrid = |db: &mut Db, name: &str| {
+        let mut lat = Vec::new();
+        let t0 = Instant::now();
+        for qv in &queries {
+            let t = Instant::now();
+            db.run(&format!(
+                "kw_near 10 kw_in items.emb kw_to {qv} kw_when cat == 'k3'"
+            ));
+            lat.push(t.elapsed());
+        }
+        row(name, queries.len(), t0.elapsed(), lat);
+    };
     println!("\n| scenario | ops | ops/s | p50 | p99 |\n|---|---|---|---|---|");
-    row(
-        "hybrid nearest 10 + cat filter (10%)",
-        queries.len(),
-        t0.elapsed(),
-        lat,
+    hybrid(
+        &mut db,
+        "hybrid nearest 10 + cat filter (10%), cat par index nahi",
+    );
+    db.run("kw_make kw_idx items.cat");
+    hybrid(
+        &mut db,
+        "hybrid nearest 10 + cat filter (10%), cat par index",
     );
 }

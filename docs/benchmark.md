@@ -11,7 +11,8 @@
 | filter city == (secondary index, 400 hits) | 200 | 355 | 2.7 ms | 4.5 ms |
 | nearest 10 (exact, 10k x 32d) | 100 | 64 | 15.4 ms | 25.3 ms |
 | nearest 10 (HNSW) | 100 | 568 | 1.6 ms | 2.9 ms |
-| hybrid nearest 10 + filter (10% rows) | 100 | 32 | 30.2 ms | 40.6 ms |
+| hybrid nearest 10 + `cat` filter (10%), `cat` par index nahi | 100 | 30 | 31.2 ms | 86.7 ms |
+| hybrid nearest 10 + `cat` filter (10%), `cat` par index | 100 | 102 | 9.5 ms | 14.0 ms |
 
 - HNSW recall@10 vs exact: **99.0%** (100 random queries).
 - `make ann` statement 0.07 s, par graph **pehli query par** banta hai: 4.4 s (10k x 32d, m=16, ef=100). Pehli baar bench ne ye 4.4 s HNSW ke p99 mein jod diya tha aur "build 0.1 s" dikhaya, jo galat tha; ab pehli query alag naapi jaati hai.
@@ -20,5 +21,5 @@
 - **fsync hi single-write ka bottleneck hai**: ~2.9 ms/write (339/s) vs batch mein ~15k rows/s. Cluster mein ~43 writes/s (3 nodes fsync + network).
 - **Index ka fayda**: 46 ms (scan) -> 2.7 ms (index), ~17x. Index lookup phir bhi 400 rows decode karta hai.
 - **HNSW**: exact se ~10x tez (1.6 vs 15 ms) 99% recall par; keemat build time (4.4 s, 10k vectors) aur graph persist nahi hota (restart par dobara).
-- **Hybrid 30 ms, exact (15 ms) se bhi dheema**: 10% filter par 1000 rows prefilter-scan + decode ka kharch HNSW ke fayde se zyada hai. Ye asli kamzori hai, optimize nahi ki.
+- **Hybrid: filter column par index ho to 3x tez (31 -> 9.5 ms)**. Index na ho to executor ka `plan_filter` poori table scan (10k rows decode) karta hai, aur wahi kharch hybrid ko exact (15 ms) se bhi dheema bana deta hai. Pehle maine isse galat samjha tha ("prefilter ka kharch"); asal wajah bench mein `cat` par index na hona tha. Index ke saath bhi 9.5 ms HNSW ke 1.6 ms se zyada hai (1000 matching rows par exact-prefilter chalta hai); is par tuning nahi ki.
 - Limits: 20k rows / 10k vectors chhota scale hai; ek client thread; concurrent throughput naapa nahi; network gRPC overhead alag.
