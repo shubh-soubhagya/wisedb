@@ -125,6 +125,11 @@ Docs intent ke hisaab se folders mein baante gaye hain. Index: [docs/README.md](
 | [docs/concepts/server-cli.md](docs/concepts/server-cli.md) | Server/CLI concept. | Docs. |
 | [docs/daily-log/day-23-server-cli.md](docs/daily-log/day-23-server-cli.md) | Day 23 record. | Roz ka record. |
 | [docs/decisions/0021-server-cli.md](docs/decisions/0021-server-cli.md) | Day 23 faisle. | Docs. |
+| [crates/wisedb-raft/](crates/wisedb-raft/) | Day 24-25: openraft (src/{lib,types,store,sm,network,node}.rs, tests/cluster.rs). | Code. |
+| [crates/wisedb-server/src/cluster.rs](crates/wisedb-server/src/cluster.rs) | Cluster mode backend, `transport.rs` (gRPC Raft transport). | Code. |
+| [docs/concepts/raft.md](docs/concepts/raft.md) | Raft concept. | Docs. |
+| [docs/daily-log/day-24-25-raft.md](docs/daily-log/day-24-25-raft.md) | Day 24-25 record. | Roz ka record. |
+| [docs/decisions/0022-raft.md](docs/decisions/0022-raft.md) | Day 24-25 faisle. | Docs. |
 | [docs/concepts/hybrid-query.md](docs/concepts/hybrid-query.md) | Hybrid query concept. | Docs. |
 | [docs/daily-log/day-20-hybrid-query.md](docs/daily-log/day-20-hybrid-query.md) | Day 20 record. | Roz ka record. |
 | [docs/decisions/0018-hybrid-query.md](docs/decisions/0018-hybrid-query.md) | Day 20 faisle. | Docs. |

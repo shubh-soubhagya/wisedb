@@ -6,7 +6,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use tonic::{Request, Response, Status};
 use wisedb_exec::{Executor, Session};
 use wisedb_lang::{Consistency, Language, Op};
+use wisedb_raft::RaftNode;
 
+use crate::cluster::ClusterBackend;
 use crate::convert::result_to_pb;
 use crate::pb::wise_db_server::WiseDb;
 use crate::pb::{self, ExecuteRequest, ExecuteResponse};
@@ -24,6 +26,8 @@ pub struct WiseDbService {
     lang: Arc<Language>,
     exec: Arc<Executor>,
     sessions: Mutex<HashMap<String, Arc<Mutex<Session>>>>,
+    /// `Some` = cluster mode: writes Raft se, reads local (dekho `cluster`).
+    cluster: Option<Arc<ClusterBackend>>,
 }
 
 impl WiseDbService {
@@ -33,6 +37,22 @@ impl WiseDbService {
             lang: Arc::new(lang),
             exec: Arc::new(exec),
             sessions: Mutex::new(HashMap::new()),
+            cluster: None,
+        }
+    }
+
+    /// Cluster mode: `lang` aur `exec` wahi jo `node` ke state machine ke hain.
+    pub fn clustered(lang: Arc<Language>, exec: Arc<Executor>, node: Arc<RaftNode>) -> Self {
+        let backend = Arc::new(ClusterBackend::new(
+            Arc::clone(&lang),
+            Arc::clone(&exec),
+            node,
+        ));
+        Self {
+            lang,
+            exec,
+            sessions: Mutex::new(HashMap::new()),
+            cluster: Some(backend),
         }
     }
 
@@ -69,6 +89,7 @@ fn run_text(
             return ExecuteResponse {
                 results: vec![],
                 error: e.to_string(),
+                leader_addr: String::new(),
             }
         }
     };
@@ -87,6 +108,7 @@ fn run_text(
                 return ExecuteResponse {
                     results,
                     error: e.to_string(),
+                    leader_addr: String::new(),
                 }
             }
         }
@@ -94,6 +116,7 @@ fn run_text(
     ExecuteResponse {
         results,
         error: String::new(),
+        leader_addr: String::new(),
     }
 }
 
@@ -110,6 +133,13 @@ impl WiseDb for WiseDbService {
             Ok(pb::Consistency::Default) => None,
             Err(_) => return Err(Status::invalid_argument("anjaana consistency")),
         };
+        if let Some(cluster) = &self.cluster {
+            return Ok(Response::new(
+                cluster
+                    .run_text(&req.session_id, &req.text, consistency)
+                    .await,
+            ));
+        }
         let session = self.session(&req.session_id);
         let (lang, exec) = (Arc::clone(&self.lang), Arc::clone(&self.exec));
         // Executor sync aur blocking (disk) hai: tokio worker ko na rokne ke liye alag thread.
@@ -120,5 +150,31 @@ impl WiseDb for WiseDbService {
         .await
         .map_err(|e| Status::internal(format!("worker fail: {e}")))?;
         Ok(Response::new(resp))
+    }
+
+    async fn raft(
+        &self,
+        request: Request<pb::RaftMessage>,
+    ) -> Result<Response<pb::RaftMessage>, Status> {
+        let Some(cluster) = &self.cluster else {
+            return Err(Status::failed_precondition(
+                "ye server cluster mode mein nahi",
+            ));
+        };
+        let msg = request.into_inner();
+        // Raft ka mana karna `error` field mein (transport error nahi): bhejne wala use `Unreachable` maanta hai.
+        let reply = match cluster.node().handle_rpc(&msg.kind, &msg.payload).await {
+            Ok(payload) => pb::RaftMessage {
+                kind: String::new(),
+                payload,
+                error: String::new(),
+            },
+            Err(error) => pb::RaftMessage {
+                kind: String::new(),
+                payload: Vec::new(),
+                error,
+            },
+        };
+        Ok(Response::new(reply))
     }
 }

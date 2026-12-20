@@ -42,6 +42,7 @@ Repo ki har file ka kaam [../FILES.md](../FILES.md) mein hai. Har din ke test co
 - [command-layer.md](concepts/command-layer.md): `Op`, language TOML, generic parser, template validate.
 - [executor.md](concepts/executor.md): `Executor`, `Session`, auto-commit, planner, `Nearest`.
 - [server-cli.md](concepts/server-cli.md): gRPC `Execute`, sessions, `spawn_blocking`, REPL.
+- [raft.md](concepts/raft.md): openraft, statement replication, log store, snapshot, cluster mode.
 
 ### daily-log/
 - [day-02-memtable.md](daily-log/day-02-memtable.md)
@@ -66,6 +67,7 @@ Repo ki har file ka kaam [../FILES.md](../FILES.md) mein hai. Har din ke test co
 - [day-21-command-layer.md](daily-log/day-21-command-layer.md)
 - [day-22-executor.md](daily-log/day-22-executor.md)
 - [day-23-server-cli.md](daily-log/day-23-server-cli.md)
+- [day-24-25-raft.md](daily-log/day-24-25-raft.md)
 
 ### decisions/
 - [0001-crate-name-wisedb-storage.md](decisions/0001-crate-name-wisedb-storage.md)
@@ -89,6 +91,7 @@ Repo ki har file ka kaam [../FILES.md](../FILES.md) mein hai. Har din ke test co
 - [0019-command-layer.md](decisions/0019-command-layer.md): language = data, ambiguity = error, template validate.
 - [0020-executor.md](decisions/0020-executor.md): stateless executor, auto-commit, Applier, planner.
 - [0021-server-cli.md](decisions/0021-server-cli.md): text server par parse, sessions, spawn_blocking, vendored protoc.
+- [0022-raft.md](decisions/0022-raft.md): statement replication, atomic Command, applied marker, alag log Db.
 
 ## Likhne ke niyam
 - Har naye kaam ke saath uska doc update karo (setup, daily-log, ya decision).

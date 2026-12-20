@@ -173,6 +173,17 @@ pub fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
+/// Model data ke key range ka (exclusive) ant: `0x00..DATA_END`. Isse upar ke prefixes (Raft meta wagairah) data nahi hain.
+pub const DATA_END: u8 = 0x20;
+
+/// Meta key (`0xF2 ++ name`): model data ke range se bahar, atomic commit mein model ke saath likhi ja sakti hai.
+pub fn meta_key(name: &[u8]) -> Vec<u8> {
+    let mut k = Vec::with_capacity(1 + name.len());
+    k.push(0xF2);
+    k.extend_from_slice(name);
+    k
+}
+
 /// Raw key-value ki key: `10 ++ user_key`.
 pub fn kv_key(user_key: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(1 + user_key.len());

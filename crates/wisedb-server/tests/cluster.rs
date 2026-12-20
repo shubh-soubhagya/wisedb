@@ -1,0 +1,245 @@
+//! Cluster mode gRPC par: 3 servers (asli sockets), writes Raft se, redirect, atomic transaction, EVENTUAL reads.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+use tokio_stream::wrappers::TcpListenerStream;
+use tonic::transport::Channel;
+use wisedb_exec::Executor;
+use wisedb_lang::Language;
+use wisedb_model::ModelDb;
+use wisedb_raft::{NodeOptions, RaftNode, Transport};
+use wisedb_server::pb::wise_db_client::WiseDbClient;
+use wisedb_server::pb::{ExecuteRequest, ExecuteResponse};
+use wisedb_server::{GrpcTransport, WiseDbServer, WiseDbService};
+use wisedb_storage::MvccDb;
+use wisedb_txn::TxnManager;
+
+struct Cluster {
+    _root: TempDir,
+    addrs: Vec<String>,
+}
+
+async fn start(n: u64) -> Cluster {
+    let root = TempDir::new().unwrap();
+    let lang = Arc::new(Language::from_toml(include_str!("../../../lang/test.lang.toml")).unwrap());
+    // Pehle saare ports le lo (peers map ke liye), phir nodes banao.
+    let mut listeners = Vec::new();
+    for _ in 0..n {
+        listeners.push(TcpListener::bind("127.0.0.1:0").await.unwrap());
+    }
+    let addrs: Vec<String> = listeners
+        .iter()
+        .map(|l| format!("http://{}", l.local_addr().unwrap()))
+        .collect();
+    let members: BTreeMap<u64, String> = addrs
+        .iter()
+        .enumerate()
+        .map(|(i, a)| (i as u64 + 1, a.clone()))
+        .collect();
+    for (i, listener) in listeners.into_iter().enumerate() {
+        let id = i as u64 + 1;
+        let dir = root.path().join(format!("n{id}"));
+        std::fs::create_dir_all(dir.join("db")).unwrap();
+        let mgr = TxnManager::open(Arc::new(MvccDb::open(dir.join("db")).unwrap())).unwrap();
+        let exec = Arc::new(Executor::new(ModelDb::new(mgr)));
+        let transport: Arc<dyn Transport> = Arc::new(GrpcTransport::new());
+        let opts = NodeOptions {
+            election_min_ms: 300,
+            election_max_ms: 600,
+            heartbeat_ms: 80,
+            ..NodeOptions::default()
+        };
+        let node = RaftNode::start(id, &dir, Arc::clone(&exec), transport, opts)
+            .await
+            .unwrap();
+        if id == 1 {
+            node.initialize(members.clone()).await.unwrap();
+        }
+        let svc = WiseDbService::clustered(Arc::clone(&lang), exec, node);
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(WiseDbServer::new(svc))
+                .serve_with_incoming(TcpListenerStream::new(listener)),
+        );
+    }
+    Cluster { _root: root, addrs }
+}
+
+async fn connect(addr: &str) -> WiseDbClient<Channel> {
+    WiseDbClient::connect(addr.to_string()).await.unwrap()
+}
+
+// Text bhejo; `leader_addr` aaye (aur kuch chala nahi) to wahan dobara; election chal rahi ho to thoda ruk kar.
+async fn exec(c: &Cluster, via: usize, session: &str, text: &str) -> ExecuteResponse {
+    let mut addr = c.addrs[via].clone();
+    let end = Instant::now() + Duration::from_secs(30);
+    loop {
+        let resp = connect(&addr)
+            .await
+            .execute(ExecuteRequest {
+                session_id: session.into(),
+                text: text.into(),
+                consistency: 0,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        if resp.error.is_empty() || !resp.results.is_empty() {
+            return resp;
+        }
+        assert!(Instant::now() < end, "kabhi theek nahi hua: {}", resp.error);
+        if !resp.leader_addr.is_empty() {
+            addr = resp.leader_addr;
+        } else if resp.error.contains("leader") || resp.error.contains("raft") {
+            tokio::time::sleep(Duration::from_millis(150)).await; // abhi leader chuna ja raha hai
+        } else {
+            return resp;
+        }
+    }
+}
+
+fn rows(r: &ExecuteResponse) -> usize {
+    r.results.last().map_or(0, |x| x.rows.len())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writes_go_through_raft_and_reads_follow_the_rules() {
+    let c = start(3).await;
+    // koi bhi node se bhejo: follower ho to leader par redirect
+    let r = exec(
+        &c,
+        2,
+        "",
+        "kw_make kw_tbl t ( id t_int, v t_text ) kw_key ( id );",
+    )
+    .await;
+    assert_eq!(r.error, "");
+    let r = exec(
+        &c,
+        1,
+        "",
+        "kw_put t ( id, v ) kw_rows (1,'a'), (2,'b'); kw_put t ( id, v ) kw_rows (3,'c');",
+    )
+    .await;
+    assert_eq!(r.error, "");
+    assert_eq!(r.results.len(), 2);
+    // leader par seedha read (strong default)
+    assert_eq!(rows(&exec(&c, 0, "", "kw_get id kw_from t;").await), 3);
+
+    // Har node par EVENTUAL level se local read: dheere dheere teeno mein 3 rows.
+    let end = Instant::now() + Duration::from_secs(20);
+    for (i, addr) in c.addrs.iter().enumerate() {
+        loop {
+            let r = connect(addr)
+                .await
+                .execute(ExecuteRequest {
+                    session_id: "".into(),
+                    text: "kw_get id kw_from t;".into(),
+                    consistency: wisedb_server::pb::Consistency::Eventual as i32,
+                })
+                .await
+                .unwrap()
+                .into_inner();
+            if rows(&r) == 3 {
+                break;
+            }
+            assert!(
+                Instant::now() < end,
+                "node {i} mein data nahi aaya: {}",
+                r.error
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    // Follower par default level ka read: mana, leader ka pata ke saath.
+    let mut redirected = 0;
+    for addr in &c.addrs {
+        let r = connect(addr)
+            .await
+            .execute(ExecuteRequest {
+                session_id: "".into(),
+                text: "kw_get id kw_from t;".into(),
+                consistency: 0,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        if !r.leader_addr.is_empty() {
+            redirected += 1;
+            assert!(r.results.is_empty() && !r.error.is_empty());
+            assert!(c.addrs.contains(&r.leader_addr));
+        }
+    }
+    assert_eq!(redirected, 2, "do followers ko mana karna chahiye");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn transaction_is_one_atomic_replicated_command() {
+    let c = start(3).await;
+    exec(&c, 0, "", "kw_make kw_tbl t ( id t_int ) kw_key ( id );").await;
+    exec(&c, 0, "", "kw_put t ( id ) kw_rows (1);").await;
+    // Begin leader par hona chahiye: redirect khud follow hoga, session leader par banega.
+    let begin = exec(&c, 1, "tx", "kw_begin;").await;
+    assert_eq!(begin.error, "");
+    // leader dhoondo: jis par Begin chala, uska session. Baaki statements usi par bhejo.
+    let leader = {
+        let mut found = None;
+        for a in &c.addrs {
+            let r = connect(a)
+                .await
+                .execute(ExecuteRequest {
+                    session_id: "tx".into(),
+                    text: "kw_put t ( id ) kw_rows (2);".into(),
+                    consistency: 0,
+                })
+                .await
+                .unwrap()
+                .into_inner();
+            if r.error.is_empty() {
+                found = Some(a.clone());
+                break;
+            }
+        }
+        found.expect("kisi node par session nahi mila")
+    };
+    // duplicate pk (1 pehle se hai): Commit poora rad, (2) bhi nahi likha jaana chahiye
+    let mut cl = connect(&leader).await;
+    let send = |text: &str| ExecuteRequest {
+        session_id: "tx".into(),
+        text: text.into(),
+        consistency: 0,
+    };
+    cl.execute(send("kw_put t ( id ) kw_rows (1);"))
+        .await
+        .unwrap();
+    let commit = cl.execute(send("kw_commit;")).await.unwrap().into_inner();
+    assert!(
+        !commit.error.is_empty(),
+        "duplicate par commit fail hona chahiye"
+    );
+    let all = exec(&c, 0, "", "kw_get id kw_from t;").await;
+    assert_eq!(rows(&all), 1, "adhi transaction nahi likhni chahiye");
+
+    // theek transaction: dono rows ek saath
+    cl.execute(send(
+        "kw_begin; kw_put t ( id ) kw_rows (5); kw_put t ( id ) kw_rows (6);",
+    ))
+    .await
+    .unwrap();
+    let ok = cl.execute(send("kw_commit;")).await.unwrap().into_inner();
+    assert_eq!(ok.error, "");
+    assert_eq!(rows(&exec(&c, 0, "", "kw_get id kw_from t;").await), 3);
+    // transaction ke andar read: mana
+    cl.execute(send("kw_begin;")).await.unwrap();
+    let r = cl
+        .execute(send("kw_get id kw_from t;"))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(r.error.contains("transaction ke andar read"), "{}", r.error);
+}

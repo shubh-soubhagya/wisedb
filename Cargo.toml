@@ -11,6 +11,8 @@ license = "MIT OR Apache-2.0"
 # Crate apne Cargo.toml mein `naam.workspace = true` likh kar yahi version leta hai.
 [workspace.dependencies]
 bytes = "1.12.2"
+futures-util = "0.3"
+openraft = { version = "0.10.2", features = ["serde"] }
 prost = "0.14"
 protoc-bin-vendored = "3.3.0"
 rustyline = "19"
@@ -34,6 +36,7 @@ xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
 wisedb-exec = { path = "crates/wisedb-exec" }
 wisedb-lang = { path = "crates/wisedb-lang" }
 wisedb-model = { path = "crates/wisedb-model" }
+wisedb-raft = { path = "crates/wisedb-raft" }
 wisedb-server = { path = "crates/wisedb-server" }
 wisedb-storage = { path = "crates/wisedb-storage" }
 wisedb-txn = { path = "crates/wisedb-txn" }
