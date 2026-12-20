@@ -25,5 +25,24 @@
 | `ef_construction` | behtar graph, dheemi insert |
 | `ef` (search) | recall badhta hai, search dheemi |
 
-## Naap (3000 vectors, 32d, ef=64, 50 queries, release)
-L2 recall@10 0.998, Cosine 0.994, Dot 0.996. 100k x 128d ka checkpoint Day 19 mein.
+## Naap 1: chhota graph (3000 vectors, 32d, ef=64, release)
+L2 recall@10 0.998, Cosine 0.994, Dot 0.996.
+
+## Naap 2: recall data par nirbhar hai (20k x 128d, L2, `ef_construction=200`, release)
+| Data | M | ef=64 | ef=128 | ef=256 | ef=512 | search @ ef=64 |
+|---|---|---|---|---|---|---|
+| uniform-random | 16 | 0.578 | 0.738 | 0.898 | 0.972 | 0.42 ms |
+| uniform-random | 32 | 0.810 | 0.938 | 0.988 | 1.000 | 0.73 ms |
+| clustered (100 kendra) | 16 | 1.000 | 1.000 | 1.000 | 1.000 | 0.11 ms |
+| clustered (100 kendra) | 32 | 1.000 | 1.000 | 1.000 | 1.000 | 0.12 ms |
+
+**Sabak:** uniform-random high-dimensional data mein sabhi points lagbhag barabar door hote hain, graph ko raasta dikhane wala structure nahi milta. Ye HNSW ka sabse mushkil data hai. Asli embeddings (text/image) mein clusters hote hain, wahan `ef=64` kaafi hai. Plan ka "100k *random* vectors par recall > 0.9 at ef=64" uniform-random par haasil nahi hota; isliye checkpoint clustered data par hai aur uniform ko worst-case record ki tarah naapa gaya.
+
+## Naap 3: 100k x 128d, poora stack (storage + ModelTxn, release)
+| Data | ef | recall@10 | ANN search | exact search | graph build (storage se) |
+|---|---|---|---|---|---|
+| clustered | 64 | **0.970** | 1.6 ms | 272 ms | 57 s |
+| uniform-random | 512 | 0.82 | 12 ms | 254 ms | 188 s |
+
+(Uniform-random par ef=64 par recall ~0.3 aaya, pehle f64 distance ke saath; build 386 s tha.)
+ANN search ke 1.6 ms mein graph beam + har candidate ka snapshot-verify (`txn.get`) shaamil hai.

@@ -1,0 +1,497 @@
+//! HNSW ko storage aur transactions se jodna: `ModelDb` (shared) aur `ModelTxn` (ek transaction).
+//!
+//! **Source of truth = storage.** Vectors storage (`06 index_id enc(pk)` keys) mein hain; HNSW graph sirf ek memory
+//! mein rakha cache hai jo kabhi bhi vectors se dobara ban sakta hai (crash/restart par yahi hota hai).
+//!
+//! Graph kab badalta hai? `ModelTxn` apne vector changes `pending` mein jama karta hai; **commit safal hone ke baad**
+//! hi graph mein lagte hain (rollback par kuch nahi). Do commits ke apply ka kram commit ke kram se alag ho sakta
+//! hai, isliye har pk par "aakhri lagaya hua commit_ts" yaad rehta hai: purana op naye ko nahi kuchal sakta.
+//!
+//! Search ek **snapshot par sahi** rehta hai: graph se candidates aate hain, phir har candidate ka vector transaction ke
+//! snapshot se dobara padha jaata hai (apni likhi hui samet) aur distance wahin se nikalta hai. Isse:
+//! - snapshot ke baad insert hue vectors nahi dikhte, apni uncommitted inserts dikhti hain;
+//! - badla hua vector ho to sahi (snapshot wala) distance milta hai.
+//!
+//! Seema (jaan-boojhkar): snapshot ke **baad delete/update** hui row graph se nikal chuki ho to is purane snapshot ko
+//! wo nahi milegi (recall thoda kam; exact `vector_search` hamesha poora hai). Aur commit aur graph-apply ke beech
+//! ki chhoti si khidki mein naya commit search mein der se dikh sakta hai.
+
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+use serde_json::Value;
+use wisedb_storage::Ts;
+use wisedb_txn::{Txn, TxnManager};
+
+use crate::catalog::Catalog;
+use crate::datum::Datum;
+use crate::encoding::{decode_key, encode_key};
+use crate::error::{ModelError, Result};
+use crate::hnsw::{Hnsw, HnswParams};
+use crate::keys::{prefix_end, vector_prefix};
+use crate::schema::{DataModel, TableSchema, VectorColDef};
+use crate::store::{ModelStore, VectorHit, WideRow};
+use crate::vector::{decode_vector, distance};
+
+// Lock poisoning se na ghabrao: andar ka data har step par consistent chhoda jaata hai.
+fn rd<T>(l: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    l.read().unwrap_or_else(|e| e.into_inner())
+}
+fn wr<T>(l: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    l.write().unwrap_or_else(|e| e.into_inner())
+}
+
+// Ek pk ka haal graph mein: kaunsa node (None = deleted) aur kis commit_ts se.
+#[derive(Clone, Copy, Debug)]
+struct Entry {
+    node: Option<u64>,
+    ts: u64,
+}
+
+/// Ek vector column ka graph + pk <-> node id ka naksha.
+#[derive(Debug)]
+pub struct AnnIndex {
+    hnsw: Hnsw,
+    pks: HashMap<Vec<u8>, Entry>, // encoded pk -> haal
+    rev: HashMap<u64, Vec<u8>>,   // node id -> encoded pk
+    next_node: u64,
+}
+
+impl AnnIndex {
+    fn new(vc: &VectorColDef, params: HnswParams) -> Result<Self> {
+        Ok(Self {
+            hnsw: Hnsw::new(usize::from(vc.dim), vc.metric, params)?,
+            pks: HashMap::new(),
+            rev: HashMap::new(),
+            next_node: 0,
+        })
+    }
+
+    /// `pk` (encoded) ka vector `vector` karo (`None` = delete), commit `ts` par. Purane ts ka op ignore.
+    fn apply(&mut self, pk: &[u8], vector: Option<&[f32]>, ts: u64) -> Result<()> {
+        if self.pks.get(pk).is_some_and(|e| e.ts >= ts) {
+            return Ok(());
+        }
+        if let Some(Entry {
+            node: Some(old), ..
+        }) = self.pks.get(pk)
+        {
+            self.hnsw.delete(*old);
+            self.rev.remove(old);
+        }
+        let node = match vector {
+            Some(v) => {
+                // Har baar naya node id: purane ko soft-delete ho chuka, graph mein raaste ke liye rehta hai.
+                let node = self.next_node;
+                self.next_node += 1;
+                self.hnsw.insert(node, v.to_vec())?;
+                self.rev.insert(node, pk.to_vec());
+                Some(node)
+            }
+            None => None,
+        };
+        self.pks.insert(pk.to_vec(), Entry { node, ts });
+        Ok(())
+    }
+
+    /// Live vectors ki ginti.
+    pub fn len(&self) -> usize {
+        self.hnsw.len()
+    }
+
+    /// Koi live vector nahi?
+    pub fn is_empty(&self) -> bool {
+        self.hnsw.is_empty()
+    }
+}
+
+// Commit ke baad graph mein lagne wala ek badlav.
+#[derive(Clone, Debug)]
+struct PendingOp {
+    index_id: u32,
+    pk: Vec<u8>,
+    vector: Option<Vec<f32>>,
+}
+
+/// Shared database handle: transactions ka manager + ANN graphs ka registry.
+#[derive(Debug)]
+pub struct ModelDb {
+    manager: Arc<TxnManager>,
+    params: HnswParams,
+    indexes: RwLock<HashMap<u32, Arc<RwLock<AnnIndex>>>>, // vector index_id -> graph
+}
+
+impl ModelDb {
+    /// Default HNSW params ke saath.
+    pub fn new(manager: Arc<TxnManager>) -> Arc<Self> {
+        Self::with_params(manager, HnswParams::default())
+    }
+
+    /// Apne HNSW params ke saath.
+    pub fn with_params(manager: Arc<TxnManager>, params: HnswParams) -> Arc<Self> {
+        Arc::new(Self {
+            manager,
+            params,
+            indexes: RwLock::new(HashMap::new()),
+        })
+    }
+
+    /// Neeche ka transaction manager.
+    pub fn manager(&self) -> &Arc<TxnManager> {
+        &self.manager
+    }
+
+    /// Naya transaction.
+    pub fn begin(self: &Arc<Self>) -> ModelTxn {
+        ModelTxn {
+            db: Arc::clone(self),
+            txn: self.manager.begin(),
+            pending: Vec::new(),
+        }
+    }
+
+    // Graph lo; na ho to storage ke vectors se banao. Banate waqt registry ka write lock rehta hai, to commit ke
+    // apply ruk jaate hain: jo commit snapshot mein hai wo snapshot se aata hai, jo baad ka hai wo baad mein lagta hai.
+    fn index(&self, vc: &VectorColDef) -> Result<Arc<RwLock<AnnIndex>>> {
+        if let Some(ix) = rd(&self.indexes).get(&vc.index_id) {
+            return Ok(Arc::clone(ix));
+        }
+        let mut map = wr(&self.indexes);
+        if let Some(ix) = map.get(&vc.index_id) {
+            return Ok(Arc::clone(ix));
+        }
+        let snap = self.manager.begin();
+        let ts = snap.read_ts().0;
+        let prefix = vector_prefix(vc.index_id);
+        let end = prefix_end(&prefix)
+            .ok_or_else(|| ModelError::Decode("prefix ka upper bound nahi".into()))?;
+        let mut ix = AnnIndex::new(vc, self.params)?;
+        for item in snap.scan(&prefix, &end)? {
+            let (key, value) = item?;
+            let v = decode_vector(&value, usize::from(vc.dim))?;
+            ix.apply(&key[prefix.len()..], Some(&v), ts)?;
+        }
+        let ix = Arc::new(RwLock::new(ix));
+        map.insert(vc.index_id, Arc::clone(&ix));
+        Ok(ix)
+    }
+
+    // Commit ke baad: pending badlav un graphs mein lagao jo bane hue hain (baaki lazily storage se banenge).
+    fn apply(&self, ts: Ts, pending: Vec<PendingOp>) -> Result<()> {
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let map = rd(&self.indexes);
+        for op in pending {
+            if let Some(ix) = map.get(&op.index_id) {
+                wr(ix).apply(&op.pk, op.vector.as_deref(), ts.0)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Graph abhi bana hua hai? (testing/monitoring)
+    #[doc(hidden)]
+    pub fn ann_len(&self, vector_index_id: u32) -> Option<usize> {
+        rd(&self.indexes)
+            .get(&vector_index_id)
+            .map(|ix| rd(ix).len())
+    }
+
+    /// Graph phenk do; agli search storage ke vectors se dobara banayegi. (Restart jaisa.)
+    pub fn drop_ann_indexes(&self) {
+        wr(&self.indexes).clear();
+    }
+}
+
+/// Ek transaction jo vectors ka graph bhi sambhalta hai. Vector wali table ke liye `ModelStore` seedha mat chalao;
+/// is wrapper se chalao, warna graph storage se alag ho jayega (`drop_ann_indexes` se theek hota hai).
+#[derive(Debug)]
+pub struct ModelTxn {
+    db: Arc<ModelDb>,
+    txn: Txn,
+    pending: Vec<PendingOp>,
+}
+
+impl ModelTxn {
+    /// Snapshot ts.
+    pub fn read_ts(&self) -> Ts {
+        self.txn.read_ts()
+    }
+
+    /// Sirf-padhne ke liye neeche ka `Txn`.
+    pub fn raw(&self) -> &Txn {
+        &self.txn
+    }
+
+    /// Commit. Safal hone ke baad hi graph badalta hai.
+    pub fn commit(self) -> Result<Ts> {
+        let Self { db, txn, pending } = self;
+        let ts = txn.commit()?;
+        db.apply(ts, pending)?;
+        Ok(ts)
+    }
+
+    /// Rollback: storage aur graph dono mein kuch nahi.
+    pub fn rollback(self) {}
+
+    // ---- catalog
+    /// Nayi table (dekho `Catalog::create_table`).
+    pub fn create_table(&mut self, schema: TableSchema) -> Result<TableSchema> {
+        Catalog::create_table(&mut self.txn, schema)
+    }
+    /// Table ka schema.
+    pub fn get_table(&self, name: &str) -> Result<Option<TableSchema>> {
+        Catalog::get_table(&self.txn, name)
+    }
+    /// Secondary index (dekho `ModelStore::create_index`).
+    pub fn create_index(&mut self, table: &str, index: &str, column: &str) -> Result<TableSchema> {
+        ModelStore::create_index(&mut self.txn, table, index, column)
+    }
+
+    // ---- relational (vector columns ka graph-pending yahin banta hai)
+    fn record(&mut self, schema: &TableSchema, row: Option<&[Datum]>, pk: &[Datum]) -> Result<()> {
+        if schema.vector_cols.is_empty() {
+            return Ok(());
+        }
+        let pk_bytes = encode_key(pk)?;
+        for vc in &schema.vector_cols {
+            let vector = match row.map(|r| &r[vc.col]) {
+                Some(Datum::Vector(v)) => Some(v.clone()),
+                _ => None,
+            };
+            self.pending.push(PendingOp {
+                index_id: vc.index_id,
+                pk: pk_bytes.clone(),
+                vector,
+            });
+        }
+        Ok(())
+    }
+
+    fn pk_of(schema: &TableSchema, row: &[Datum]) -> Vec<Datum> {
+        schema.primary_key.iter().map(|&i| row[i].clone()).collect()
+    }
+
+    /// Nayi row (dekho `ModelStore::insert_row`).
+    pub fn insert_row(&mut self, schema: &TableSchema, row: Vec<Datum>) -> Result<()> {
+        ModelStore::insert_row(&mut self.txn, schema, row.clone())?;
+        self.record(schema, Some(&row), &Self::pk_of(schema, &row))
+    }
+    /// Row likho/badlo.
+    pub fn upsert_row(&mut self, schema: &TableSchema, row: Vec<Datum>) -> Result<()> {
+        ModelStore::upsert_row(&mut self.txn, schema, row.clone())?;
+        self.record(schema, Some(&row), &Self::pk_of(schema, &row))
+    }
+    /// Row hatao.
+    pub fn delete_row(&mut self, schema: &TableSchema, pk: &[Datum]) -> Result<bool> {
+        let was = ModelStore::delete_row(&mut self.txn, schema, pk)?;
+        if was {
+            self.record(schema, None, pk)?;
+        }
+        Ok(was)
+    }
+    /// Primary key se row.
+    pub fn get_row(&self, schema: &TableSchema, pk: &[Datum]) -> Result<Option<Vec<Datum>>> {
+        ModelStore::get_row(&self.txn, schema, pk)
+    }
+    /// Rows, pk order mein.
+    pub fn scan_rows(&self, schema: &TableSchema, limit: Option<usize>) -> Result<Vec<Vec<Datum>>> {
+        ModelStore::scan_rows(&self.txn, schema, limit)
+    }
+    /// Secondary index se rows.
+    pub fn find_by_index(
+        &self,
+        schema: &TableSchema,
+        index: &str,
+        value: &Datum,
+    ) -> Result<Vec<Vec<Datum>>> {
+        ModelStore::find_by_index(&self.txn, schema, index, value)
+    }
+
+    // ---- vector search
+    /// Exact brute-force search (storage se, dekho `ModelStore::vector_search`).
+    pub fn vector_search(
+        &self,
+        schema: &TableSchema,
+        column: &str,
+        query: &[f32],
+        k: usize,
+    ) -> Result<Vec<VectorHit>> {
+        ModelStore::vector_search(&self.txn, schema, column, query, k)
+    }
+
+    /// Approximate (HNSW) search. `ef` beam ki chaudai (bada = behtar recall, dheema; `max(ef, k)` use hota hai).
+    ///
+    /// Graph pehli baar storage ke vectors se banta hai (bade table par kuch der). Nateeje is transaction ke snapshot
+    /// par verify hote hain (upar module doc dekho). Barabari par pk order.
+    pub fn vector_search_ann(
+        &self,
+        schema: &TableSchema,
+        column: &str,
+        query: &[f32],
+        k: usize,
+        ef: usize,
+    ) -> Result<Vec<VectorHit>> {
+        if schema.model != DataModel::Relational {
+            return Err(ModelError::WrongModel(format!(
+                "`{}` relational nahi hai",
+                schema.name
+            )));
+        }
+        let col = schema
+            .columns
+            .iter()
+            .position(|c| c.name == column)
+            .ok_or_else(|| ModelError::NotFound(format!("column `{column}`")))?;
+        let vc = schema
+            .vector_cols
+            .iter()
+            .find(|v| v.col == col)
+            .ok_or_else(|| ModelError::NotFound(format!("vector column `{column}`")))?;
+        if query.len() != usize::from(vc.dim) {
+            return Err(ModelError::TypeMismatch(format!(
+                "query dim {} hai, {} chahiye",
+                query.len(),
+                vc.dim
+            )));
+        }
+        if k == 0 {
+            return Ok(Vec::new());
+        }
+        let ix = self.db.index(vc)?;
+        // Candidates: graph ke nateeje + is transaction ke apne (uncommitted) upserts.
+        let mut cand: Vec<Vec<u8>> = {
+            let g = rd(&ix);
+            g.hnsw
+                .search(query, ef.max(k), ef.max(k), None)?
+                .into_iter()
+                .filter_map(|(node, _)| g.rev.get(&node).cloned())
+                .collect()
+        };
+        for op in &self.pending {
+            if op.index_id == vc.index_id && op.vector.is_some() {
+                cand.push(op.pk.clone());
+            }
+        }
+        cand.sort();
+        cand.dedup();
+        // Verify: snapshot (+ apni likhi hui) se vector padho, distance wahin se.
+        let prefix = vector_prefix(vc.index_id);
+        let mut hits: Vec<(f32, Vec<u8>)> = Vec::with_capacity(cand.len());
+        for pk in cand {
+            let mut key = prefix.clone();
+            key.extend_from_slice(&pk);
+            if let Some(bytes) = self.txn.get(&key)? {
+                let v = decode_vector(&bytes, usize::from(vc.dim))?;
+                hits.push((distance(vc.metric, query, &v), pk));
+            }
+        }
+        hits.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        hits.truncate(k);
+        hits.into_iter()
+            .map(|(d, pk)| {
+                Ok(VectorHit {
+                    pk: decode_key(&pk)?,
+                    distance: d,
+                })
+            })
+            .collect()
+    }
+
+    // ---- wide-column aur document (vector se alag; seedha pass-through)
+    /// Dekho `ModelStore::put_cells`.
+    pub fn put_cells(
+        &mut self,
+        schema: &TableSchema,
+        partition: &[Datum],
+        clustering: &[Datum],
+        cells: &[(&str, Datum)],
+    ) -> Result<()> {
+        ModelStore::put_cells(&mut self.txn, schema, partition, clustering, cells)
+    }
+    /// Dekho `ModelStore::get_cells`.
+    pub fn get_cells(
+        &self,
+        schema: &TableSchema,
+        partition: &[Datum],
+        clustering: &[Datum],
+    ) -> Result<Vec<(String, Datum)>> {
+        ModelStore::get_cells(&self.txn, schema, partition, clustering)
+    }
+    /// Dekho `ModelStore::scan_partition`.
+    pub fn scan_partition(
+        &self,
+        schema: &TableSchema,
+        partition: &[Datum],
+        limit: Option<usize>,
+    ) -> Result<Vec<WideRow>> {
+        ModelStore::scan_partition(&self.txn, schema, partition, limit)
+    }
+    /// Dekho `ModelStore::delete_wide_row`.
+    pub fn delete_wide_row(
+        &mut self,
+        schema: &TableSchema,
+        partition: &[Datum],
+        clustering: &[Datum],
+    ) -> Result<usize> {
+        ModelStore::delete_wide_row(&mut self.txn, schema, partition, clustering)
+    }
+    /// Dekho `ModelStore::put_doc`.
+    pub fn put_doc(&mut self, schema: &TableSchema, id: &Datum, doc: &Value) -> Result<()> {
+        ModelStore::put_doc(&mut self.txn, schema, id, doc)
+    }
+    /// Dekho `ModelStore::get_doc`.
+    pub fn get_doc(&self, schema: &TableSchema, id: &Datum) -> Result<Option<Value>> {
+        ModelStore::get_doc(&self.txn, schema, id)
+    }
+    /// Dekho `ModelStore::delete_doc`.
+    pub fn delete_doc(&mut self, schema: &TableSchema, id: &Datum) -> Result<bool> {
+        ModelStore::delete_doc(&mut self.txn, schema, id)
+    }
+    /// Dekho `ModelStore::scan_docs`.
+    pub fn scan_docs(
+        &self,
+        schema: &TableSchema,
+        limit: Option<usize>,
+    ) -> Result<Vec<(Datum, Value)>> {
+        ModelStore::scan_docs(&self.txn, schema, limit)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schema::Metric;
+
+    fn vc() -> VectorColDef {
+        VectorColDef {
+            col: 0,
+            dim: 2,
+            metric: Metric::L2,
+            index_id: 1,
+        }
+    }
+
+    #[test]
+    fn older_op_cannot_overwrite_newer() {
+        let mut ix = AnnIndex::new(&vc(), HnswParams::default()).unwrap();
+        // ts 5 pehle lagta hai, ts 3 baad mein (kram ulta): ts 5 jeetna chahiye.
+        ix.apply(b"k", Some(&[5.0, 5.0]), 5).unwrap();
+        ix.apply(b"k", Some(&[3.0, 3.0]), 3).unwrap();
+        assert_eq!(ix.len(), 1);
+        let node = ix.pks[b"k".as_slice()].node.unwrap();
+        assert_eq!(ix.rev[&node], b"k");
+        let hit = ix.hnsw.search(&[5.0, 5.0], 1, 8, None).unwrap();
+        assert_eq!(hit[0].1, 0.0);
+        // Purana delete naye insert ko nahi mita sakta.
+        ix.apply(b"k", None, 4).unwrap();
+        assert_eq!(ix.len(), 1);
+        // Naya delete mita deta hai.
+        ix.apply(b"k", None, 6).unwrap();
+        assert!(ix.is_empty());
+        // Delete ke baad purana insert wapas nahi aata.
+        ix.apply(b"k", Some(&[1.0, 1.0]), 5).unwrap();
+        assert!(ix.is_empty());
+    }
+}

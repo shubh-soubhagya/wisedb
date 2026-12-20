@@ -267,3 +267,87 @@ proptest! {
         }
     }
 }
+
+/// Recall kis cheez par nirbhar hai: data ki kism, `M`, `ef`. (Day 19: 100k uniform-random 128d par ef=64 par recall kam aaya.)
+/// `cargo test -p wisedb-model --release --test hnsw -- --ignored --nocapture tuning`
+#[test]
+#[ignore]
+fn tuning_recall_vs_ef_m_and_data() {
+    const N: usize = 20_000;
+    const D: usize = 128;
+    let mut rng = Lcg(77);
+    // Clustered: 100 kendra, har point = kendra + chhota shor (asli embeddings jaisa structure).
+    let centers: Vec<Vec<f32>> = (0..100).map(|_| rng.vec(D)).collect();
+    let clustered = |rng: &mut Lcg| {
+        let c = &centers[(rng.f().abs() * 1e6) as usize % 100];
+        c.iter().map(|x| x + rng.f() * 0.1).collect::<Vec<f32>>()
+    };
+    for (name, clustered_data) in [("uniform-random", false), ("clustered", true)] {
+        let data: Vec<Vec<f32>> = (0..N)
+            .map(|_| {
+                if clustered_data {
+                    clustered(&mut rng)
+                } else {
+                    rng.vec(D)
+                }
+            })
+            .collect();
+        let queries: Vec<Vec<f32>> = (0..50)
+            .map(|_| {
+                if clustered_data {
+                    clustered(&mut rng)
+                } else {
+                    rng.vec(D)
+                }
+            })
+            .collect();
+        let mut flat = FlatIndex::new(D, Metric::L2);
+        for (i, v) in data.iter().enumerate() {
+            flat.insert(i as u64, v.clone()).unwrap();
+        }
+        let truth: Vec<HashSet<u64>> = queries
+            .iter()
+            .map(|q| {
+                flat.search(q, 10, None)
+                    .unwrap()
+                    .into_iter()
+                    .map(|(i, _)| i)
+                    .collect()
+            })
+            .collect();
+        for m in [16usize, 32] {
+            let t0 = std::time::Instant::now();
+            let mut h = Hnsw::new(
+                D,
+                Metric::L2,
+                HnswParams {
+                    m,
+                    ef_construction: 200,
+                    seed: 1,
+                },
+            )
+            .unwrap();
+            for (i, v) in data.iter().enumerate() {
+                h.insert(i as u64, v.clone()).unwrap();
+            }
+            let build = t0.elapsed();
+            for ef in [64usize, 128, 256, 512] {
+                let t = std::time::Instant::now();
+                let mut hit = 0;
+                for (q, tr) in queries.iter().zip(&truth) {
+                    hit += h
+                        .search(q, 10, ef, None)
+                        .unwrap()
+                        .iter()
+                        .filter(|(i, _)| tr.contains(i))
+                        .count();
+                }
+                println!(
+                    "{name:15} M={m:2} ef={ef:3} recall@10={:.3} search={:?} (build {build:?})",
+                    hit as f64 / 500.0,
+                    t.elapsed() / 50
+                );
+            }
+        }
+    }
+}
