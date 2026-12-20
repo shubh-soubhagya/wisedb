@@ -94,6 +94,49 @@ impl Executor {
         }
     }
 
+    /// Neeche ka database (snapshot dump/restore, Raft ke liye).
+    pub fn db(&self) -> &Arc<ModelDb> {
+        &self.db
+    }
+
+    /// `ops` ko **ek hi transaction** mein chalao: sab hon ya kuch nahi. `meta` keys usi commit mein likhi jaati hain
+    /// (Raft ka "ye entry apply ho gayi" marker data ke saath atomic rahe, warna crash par double-apply ho sakta hai).
+    /// Control ops (`Begin` wagairah) yahan nahi chalte. Koi op fail ho to transaction drop = kuch nahi likha.
+    pub fn execute_atomic(
+        &self,
+        ops: Vec<Op>,
+        meta: &[(Vec<u8>, Vec<u8>)],
+    ) -> Result<Vec<QueryResult>> {
+        let mut txn = self.db.begin();
+        let mut out = Vec::with_capacity(ops.len());
+        for op in ops {
+            if matches!(
+                op,
+                Op::Begin | Op::Commit | Op::Rollback | Op::SetConsistency(_)
+            ) {
+                return Err(ExecError::Unsupported(
+                    "atomic batch mein control op nahi chalta".into(),
+                ));
+            }
+            out.push(self.run(&mut txn, op)?);
+        }
+        for (k, v) in meta {
+            txn.meta_put(k, v)?;
+        }
+        self.applier.commit(txn)?;
+        Ok(out)
+    }
+
+    /// Sirf `meta` keys likho (jab entry ka asar nahi hua, par apply hui maani jaaye).
+    pub fn write_meta(&self, meta: &[(Vec<u8>, Vec<u8>)]) -> Result<()> {
+        let mut txn = self.db.begin();
+        for (k, v) in meta {
+            txn.meta_put(k, v)?;
+        }
+        self.applier.commit(txn)?;
+        Ok(())
+    }
+
     fn table(&self, txn: &ModelTxn, name: &str) -> Result<TableSchema> {
         txn.get_table(name)?
             .ok_or_else(|| ExecError::NoSuchTable(name.to_string()))

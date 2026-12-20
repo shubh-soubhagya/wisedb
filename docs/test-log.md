@@ -2,7 +2,7 @@
 
 Har din ke baad ye sab chalaya gaya: `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo doc` (warnings = error), aur `cargo test --workspace` **3 baar** (flaky concurrency tests pakadne ke liye). Sab green. "Ignored" tests alag se `--release -- --ignored` se chalte hain (neeche).
 
-## Workspace test counts (aaj ki sthiti, Day 23)
+## Workspace test counts (aaj ki sthiti, Day 25)
 | Crate / file | Tests |
 |---|---|
 | wisedb-storage (unit + db_tests) | 124 (2 ignored) |
@@ -20,6 +20,8 @@ Har din ke baad ye sab chalaya gaya: `cargo fmt --all`, `cargo clippy --workspac
 | wisedb-model `vector` | 6 (1 ignored: brute-force speed) |
 | wisedb-lang `lang` | 13 |
 | wisedb-server `grpc` | 5 |
+| wisedb-server `cluster` | 2 |
+| wisedb-raft `cluster` | 6 |
 | wisedb-exec `exec` | 10 |
 
 ## Din ke hisaab se (naye tests)
@@ -38,6 +40,7 @@ Har din ke baad ye sab chalaya gaya: `cargo fmt --all`, `cargo clippy --workspac
 | 18 | hnsw 10 | backlink banana band -> 7/10 fail |
 | 19 | ann 5 + 1 unit | n/a (checkpoint neeche) |
 | 21 | lang 12 | `not` ka handling band -> 3 fail |
+| 24-25 | raft cluster 6, server cluster 2 | `install_snapshot` khaali -> 1 fail (snapshot test); apply mein ops hata diye -> 5 fail |
 | 23 | server grpc 5, lang +1 | session lookup hamesha naya session -> 1 fail |
 | 22 | exec 10 | `plan_filter` ko `Filter::None` kiya -> 1 fail (nearest test) |
 | 20 | hybrid 7 | filter closure tod diya -> 3 fail (pehli koshish mein mutation laga hi nahi tha; dobara sahi kiya) |
@@ -71,3 +74,7 @@ Sabse sambhav shak: timing-sensitive storage tests (background flusher / group c
 **Day 22 update:** workspace 3 run, har ek ka poora output save kiya (229 pass, 0 fail, 7 ignored, teeno run). Flaky storage test is baar nahi dikha, to naam abhi bhi nahi pata.
 
 **Day 23 update:** workspace 3 run, har ek ka poora output save (235 pass, 0 fail, 7 ignored, teeno run). Flaky storage test phir nahi dikha.
+
+**Day 24-25 update:** workspace 3 run, har ek ka poora output save (243 pass, 0 fail, 7 ignored, teeno run). Flaky storage test phir nahi dikha.
+**Raft checkpoint (haath se, release, 3 processes):** 10,000 sequential writes leader ke through = 3m52s (~43 writes/s, har write 3 nodes par fsync); teeno nodes ka poora data md5 se identical. Leader kill -> naya leader, writes chale, purana node wapas aakar catch up, teeno phir identical.
+**Pakda gaya khokhla test:** pehla snapshot test pass ho gaya par log purge hua hi nahi tha (snapshot kabhi bheja nahi gaya). Ab test assert karta hai ki leader ka log purge ho chuka hai.

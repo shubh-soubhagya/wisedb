@@ -28,7 +28,7 @@ use crate::datum::Datum;
 use crate::encoding::{decode_key, encode_key};
 use crate::error::{ModelError, Result};
 use crate::hnsw::{Hnsw, HnswParams};
-use crate::keys::{kv_key, prefix_end, vector_prefix};
+use crate::keys::{kv_key, meta_key, prefix_end, vector_prefix, DATA_END};
 use crate::schema::{DataModel, HnswSettings, TableSchema, VectorColDef};
 use crate::store::{ModelStore, VectorHit, WideRow};
 use crate::vector::{decode_vector, distance};
@@ -196,6 +196,51 @@ impl ModelDb {
         Ok(())
     }
 
+    /// Poora model data (`0x00..0x20` key range, latest versions) `(key, value)` jodon mein: Raft snapshot ke liye.
+    /// Saath mein meta key `meta_name` ki value, **usi snapshot se** (data aur marker ek hi samay ke hon).
+    /// Meta aur reserved keys data mein shamil nahi.
+    #[allow(clippy::type_complexity)]
+    pub fn dump_data(
+        &self,
+        meta_name: &[u8],
+    ) -> Result<(Vec<(Vec<u8>, Vec<u8>)>, Option<Vec<u8>>)> {
+        let snap = self.manager.snapshot();
+        let mut out = Vec::new();
+        for item in snap.scan(&[0x00], &[DATA_END])? {
+            let (k, v) = item?;
+            out.push((k.to_vec(), v.to_vec()));
+        }
+        let meta = snap.get(&meta_key(meta_name))?.map(|b| b.to_vec());
+        Ok((out, meta))
+    }
+
+    /// `dump_data` ka ulta: maujooda model data mita kar `entries` likhta hai, saath mein `meta` keys, sab ek
+    /// transaction mein. ANN graphs hata deta hai (agli search storage se naye sire se banayegi).
+    pub fn restore_data(
+        self: &Arc<Self>,
+        entries: &[(Vec<u8>, Vec<u8>)],
+        meta: &[(Vec<u8>, Vec<u8>)],
+    ) -> Result<()> {
+        let mut txn = self.manager.begin();
+        // Purane keys pehle collect (scan chalte hue delete nahi).
+        let old: Vec<Vec<u8>> = txn
+            .scan(&[0x00], &[DATA_END])?
+            .map(|i| i.map(|(k, _)| k.to_vec()))
+            .collect::<std::result::Result<_, _>>()?;
+        for k in old {
+            txn.delete(&k)?;
+        }
+        for (k, v) in entries {
+            txn.put(k, v)?;
+        }
+        for (k, v) in meta {
+            txn.put(&meta_key(k), v)?;
+        }
+        txn.commit()?;
+        self.drop_ann_indexes();
+        Ok(())
+    }
+
     /// Graph abhi bana hua hai? (testing/monitoring)
     #[doc(hidden)]
     pub fn ann_len(&self, vector_index_id: u32) -> Option<usize> {
@@ -328,6 +373,18 @@ impl ModelTxn {
         // Purana graph (agar tha) naye settings se nahi bana: hata do, agli search naya banayegi.
         wr(&self.db.indexes).remove(&id);
         Ok(schema)
+    }
+
+    /// Meta key likho (Raft ka applied-marker jaisi cheezein). Model data ke key range (`0x00..0x20`) se bahar hai,
+    /// to `ModelDb::dump_data` mein nahi aati, par isi transaction ke saath atomic commit hoti hai.
+    pub fn meta_put(&mut self, name: &[u8], value: &[u8]) -> Result<()> {
+        self.txn.put(&meta_key(name), value)?;
+        Ok(())
+    }
+
+    /// Meta key padho.
+    pub fn meta_get(&self, name: &[u8]) -> Result<Option<Vec<u8>>> {
+        Ok(self.txn.get(&meta_key(name))?.map(|b| b.to_vec()))
     }
 
     /// Raw key-value likho (model keys se alag namespace).

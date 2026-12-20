@@ -25,7 +25,7 @@ impl Session {
 }
 
 /// Ek statement ka nateeja.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum QueryResult {
     /// Kaam ho gaya, lautane ko kuch nahi.
     Ok,

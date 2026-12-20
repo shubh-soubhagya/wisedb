@@ -101,6 +101,41 @@ fn print_response(resp: &ExecuteResponse) {
     }
 }
 
+// Server se judi connection. `leader_addr` aaye (follower ne mana kiya) to leader se judkar wahi text dobara bhejta hai,
+// par sirf jab kuch chala hi nahi tha (warna adha script do baar chal jaata).
+struct Conn {
+    client: WiseDbClient<tonic::transport::Channel>,
+    session_id: String,
+}
+
+impl Conn {
+    async fn send(&mut self, text: String) -> Result<ExecuteResponse, String> {
+        let mut redirects = 0;
+        loop {
+            let req = ExecuteRequest {
+                session_id: self.session_id.clone(),
+                text: text.clone(),
+                consistency: 0,
+            };
+            let resp = self
+                .client
+                .execute(req)
+                .await
+                .map_err(|e| e.message().to_string())?
+                .into_inner();
+            if !resp.leader_addr.is_empty() && resp.results.is_empty() && redirects < 3 {
+                redirects += 1;
+                eprintln!("(leader {} par dobara bhej raha hoon)", resp.leader_addr);
+                self.client = WiseDbClient::connect(resp.leader_addr.clone())
+                    .await
+                    .map_err(|e| format!("leader {} se connect nahi hua: {e}", resp.leader_addr))?;
+                continue;
+            }
+            return Ok(resp);
+        }
+    }
+}
+
 async fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let addr = arg(&args, "--addr").unwrap_or_else(|| "http://127.0.0.1:7878".into());
@@ -116,16 +151,7 @@ async fn run() -> Result<(), String> {
         std::process::id(),
         std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_nanos())
     );
-
-    let send = |text: String| {
-        let req = ExecuteRequest {
-            session_id: session_id.clone(),
-            text,
-            consistency: 0,
-        };
-        let mut c = client.clone();
-        async move { c.execute(req).await.map(|r| r.into_inner()) }
-    };
+    let mut conn = Conn { client, session_id };
 
     // Script mode: -f file, ya stdin pipe.
     let script = match arg(&args, "-f") {
@@ -140,7 +166,7 @@ async fn run() -> Result<(), String> {
         None => None,
     };
     if let Some(script) = script {
-        let resp = send(script).await.map_err(|e| e.to_string())?;
+        let resp = conn.send(script).await?;
         print_response(&resp);
         return if resp.error.is_empty() {
             Ok(())
@@ -170,9 +196,9 @@ async fn run() -> Result<(), String> {
                 buf.push('\n');
                 // Statement poora hua to bhejo, nahi to agli line ka intezaar.
                 if lang.is_complete(&buf) {
-                    match send(std::mem::take(&mut buf)).await {
+                    match conn.send(std::mem::take(&mut buf)).await {
                         Ok(resp) => print_response(&resp),
-                        Err(e) => eprintln!("rpc error: {}", e.message()),
+                        Err(e) => eprintln!("rpc error: {e}"),
                     }
                 }
             }

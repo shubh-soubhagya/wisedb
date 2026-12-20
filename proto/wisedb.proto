@@ -5,6 +5,16 @@ package wisedb;
 service WiseDb {
   // Text ke saare statements chalao (session ke andar).
   rpc Execute (ExecuteRequest) returns (ExecuteResponse);
+  // Nodes ke beech Raft messages (internal; client use nahi karta).
+  rpc Raft (RaftMessage) returns (RaftMessage);
+}
+
+message RaftMessage {
+  // "append" / "vote" / "pre_vote" / "snapshot" (request mein), response mein khaali.
+  string kind = 1;
+  bytes payload = 2;
+  // Sirf response mein: khaali = theek, warna Raft ne mana kiya.
+  string error = 3;
 }
 
 enum Consistency {
@@ -26,6 +36,8 @@ message ExecuteResponse {
   repeated ResultSet results = 1;
   // Khaali = sab theek. Warna pehla fail hua statement (results mein uske pehle wale hain).
   string error = 2;
+  // Cluster mode mein: ye node leader nahi tha; leader ka gRPC address (client wahan dobara bheje). Maloom na ho to khaali.
+  string leader_addr = 3;
 }
 
 message Value {

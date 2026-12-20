@@ -4,7 +4,7 @@
 use wisedb_model::{ColumnDef, DataModel, Datum};
 
 /// Table ki keys. Relational mein `primary`; wide-column mein `partition` + `clustering`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct KeySpec {
     /// Primary key columns.
     pub primary: Vec<String>,
@@ -15,7 +15,7 @@ pub struct KeySpec {
 }
 
 /// Index ki kism.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum IndexKind {
     /// Secondary index (barabari se dhoondhne ke liye).
     Secondary,
@@ -29,7 +29,7 @@ pub enum IndexKind {
 }
 
 /// Kaun se columns laane hain.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Projection {
     /// Saare columns.
     All,
@@ -38,7 +38,7 @@ pub enum Projection {
 }
 
 /// Tulna ka operator.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum CmpOp {
     /// Barabar.
     Eq,
@@ -49,7 +49,7 @@ pub enum CmpOp {
 }
 
 /// Filter expression.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Expr {
     /// `column <op> value`.
     Cmp {
@@ -69,7 +69,7 @@ pub enum Expr {
 }
 
 /// Read ki consistency.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Consistency {
     /// Leader / majority se (sabse taaza).
     Strong,
@@ -78,7 +78,7 @@ pub enum Consistency {
 }
 
 /// Database ki fixed capabilities.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Op {
     /// Nayi table / collection.
     CreateTable {

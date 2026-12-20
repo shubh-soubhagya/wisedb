@@ -1,0 +1,213 @@
+//! Cluster mode: writes Raft ke zariye, reads local.
+//!
+//! - **Write ops** (`CreateTable`, `DropTable`, `CreateIndex`, `Insert`, `Remove`, `Modify`, `PutKv`): har ek ek
+//!   `Command` (ek atomic transaction) ban kar leader ke through majority ko jaata hai.
+//! - **`Begin` .. `Commit`**: beech ke writes session mein jama hote hain, `Commit` par **ek** Command (atomic). Cluster
+//!   mode mein transaction ke andar read nahi (reads ko replicated state ke ek maane hue point par chalana hoga).
+//! - **Reads** (`Fetch`, `Nearest`, `GetKv`): is node ki local state par. Follower par sirf `EVENTUAL` level mein
+//!   (purana data ho sakta hai); warna leader ka pata de kar mana (client wahan dobara bheje).
+//! - Follower ko write mila to `leader_addr` ke saath error (forwarding v2 mein).
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use wisedb_exec::{Executor, QueryResult, Session};
+use wisedb_lang::{Consistency, Language, Op};
+use wisedb_raft::{ProposeError, RaftNode};
+
+use crate::convert::result_to_pb;
+use crate::pb::ExecuteResponse;
+
+#[derive(Default)]
+struct ClusterSession {
+    /// `Some` = `Begin` ho chuka, ops jama ho rahe hain.
+    buffer: Option<Vec<Op>>,
+    consistency: Option<Consistency>,
+}
+
+/// Cluster mode ka backend.
+pub struct ClusterBackend {
+    lang: Arc<Language>,
+    exec: Arc<Executor>,
+    node: Arc<RaftNode>,
+    sessions: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<ClusterSession>>>>,
+}
+
+fn is_write(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::CreateTable { .. }
+            | Op::DropTable { .. }
+            | Op::CreateIndex { .. }
+            | Op::Insert { .. }
+            | Op::Remove { .. }
+            | Op::Modify { .. }
+            | Op::PutKv { .. }
+    )
+}
+
+// Ek statement ka nateeja ya rukne ki wajah.
+enum Stop {
+    Error(String),
+    Redirect { msg: String, leader: Option<String> },
+}
+
+impl ClusterBackend {
+    /// `node` ke upar.
+    pub fn new(lang: Arc<Language>, exec: Arc<Executor>, node: Arc<RaftNode>) -> Self {
+        Self {
+            lang,
+            exec,
+            node,
+            sessions: Default::default(),
+        }
+    }
+
+    /// Raft node (RPC handler ke liye).
+    pub fn node(&self) -> &Arc<RaftNode> {
+        &self.node
+    }
+
+    fn session(&self, id: &str) -> Arc<tokio::sync::Mutex<ClusterSession>> {
+        if id.is_empty() {
+            return Default::default();
+        }
+        let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(map.entry(id.to_string()).or_default())
+    }
+
+    /// `text` ke statements chalao (service ke `run_text` jaisa contract: pehle poora parse, phir ek-ek).
+    pub async fn run_text(
+        &self,
+        session_id: &str,
+        text: &str,
+        consistency: Option<Consistency>,
+    ) -> ExecuteResponse {
+        let ops = match self.lang.parse_script(text) {
+            Ok(o) => o,
+            Err(e) => {
+                return ExecuteResponse {
+                    error: e.to_string(),
+                    ..Default::default()
+                }
+            }
+        };
+        let session = self.session(session_id);
+        let mut s = session.lock().await;
+        if consistency.is_some() {
+            s.consistency = consistency;
+        }
+        let mut results = Vec::new();
+        for op in ops {
+            match self.run_op(&mut s, op).await {
+                Ok(r) => results.extend(r.iter().map(result_to_pb)),
+                Err(Stop::Error(e)) => {
+                    return ExecuteResponse {
+                        results,
+                        error: e,
+                        leader_addr: String::new(),
+                    }
+                }
+                Err(Stop::Redirect { msg, leader }) => {
+                    return ExecuteResponse {
+                        results,
+                        error: msg,
+                        leader_addr: leader.unwrap_or_default(),
+                    }
+                }
+            }
+        }
+        ExecuteResponse {
+            results,
+            ..Default::default()
+        }
+    }
+
+    async fn propose(&self, ops: Vec<Op>) -> Result<Vec<QueryResult>, Stop> {
+        match self.node.propose(ops).await {
+            Ok(r) => match r.error {
+                None => Ok(r.results),
+                Some(e) => Err(Stop::Error(e)),
+            },
+            Err(ProposeError::NotLeader {
+                leader_id,
+                leader_addr,
+            }) => Err(Stop::Redirect {
+                msg: format!("ye node leader nahi hai (leader: {leader_id:?})"),
+                leader: leader_addr,
+            }),
+            Err(e) => Err(Stop::Error(e.to_string())),
+        }
+    }
+
+    async fn run_op(&self, s: &mut ClusterSession, op: Op) -> Result<Vec<QueryResult>, Stop> {
+        let err = |m: &str| Stop::Error(m.to_string());
+        match op {
+            Op::Begin => {
+                // Buffer isi node ki memory mein rehta hai: Commit usi leader tak pahunche, isliye shuru hi leader par.
+                if !self.node.is_leader() {
+                    return Err(Stop::Redirect {
+                        msg: "transaction leader par shuru karo".into(),
+                        leader: self.node.leader().map(|l| l.1),
+                    });
+                }
+                if s.buffer.is_some() {
+                    return Err(err("transaction pehle se khuli hai"));
+                }
+                s.buffer = Some(Vec::new());
+                Ok(vec![QueryResult::Ok])
+            }
+            Op::Rollback => {
+                s.buffer
+                    .take()
+                    .ok_or_else(|| err("koi transaction khuli nahi hai"))?;
+                Ok(vec![QueryResult::Ok])
+            }
+            Op::Commit => {
+                let ops = s
+                    .buffer
+                    .take()
+                    .ok_or_else(|| err("koi transaction khuli nahi hai"))?;
+                if ops.is_empty() {
+                    return Ok(vec![QueryResult::Ok]);
+                }
+                let mut r = self.propose(ops).await?;
+                // Jama kiye gaye ops ke nateeje + Commit ka apna `Ok`.
+                r.push(QueryResult::Ok);
+                Ok(r)
+            }
+            Op::SetConsistency(c) => {
+                s.consistency = Some(c);
+                Ok(vec![QueryResult::Ok])
+            }
+            op if is_write(&op) => match s.buffer.as_mut() {
+                // Transaction ke andar: abhi sirf jama; asli nateeja Commit par.
+                Some(buf) => {
+                    buf.push(op);
+                    Ok(vec![QueryResult::Ok])
+                }
+                None => self.propose(vec![op]).await,
+            },
+            op => {
+                if s.buffer.is_some() {
+                    return Err(err(
+                        "cluster mode mein transaction ke andar read nahi chalta (Commit ke baad padho)",
+                    ));
+                }
+                if !self.node.is_leader() && s.consistency != Some(Consistency::Eventual) {
+                    return Err(Stop::Redirect {
+                        msg: "read ke liye leader chahiye (ya level EVENTUAL karo)".into(),
+                        leader: self.node.leader().map(|l| l.1),
+                    });
+                }
+                // Local, blocking executor: tokio worker ko rokne se bachane ke liye alag thread.
+                let exec = Arc::clone(&self.exec);
+                tokio::task::spawn_blocking(move || exec.execute(&mut Session::new(), op))
+                    .await
+                    .map_err(|e| Stop::Error(e.to_string()))?
+                    .map(|r| vec![r])
+                    .map_err(|e| Stop::Error(e.to_string()))
+            }
+        }
+    }
+}

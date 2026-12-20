@@ -102,3 +102,50 @@ impl PartialEq for Datum {
 }
 
 impl Eq for Datum {}
+
+// ---- serde: wire format Json ko text bana ke bhejta hai, kyunki bincode jaise non-self-describing formats
+// `serde_json::Value` ko seedha nahi sambhal sakte (Raft log / network ke liye zaroori).
+#[derive(serde::Serialize, serde::Deserialize)]
+enum Wire {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Text(String),
+    Bytes(Vec<u8>),
+    Json(String),
+    Vector(Vec<f32>),
+}
+
+impl serde::Serialize for Datum {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Datum::Null => Wire::Null,
+            Datum::Bool(b) => Wire::Bool(*b),
+            Datum::Int(i) => Wire::Int(*i),
+            Datum::Float(f) => Wire::Float(*f),
+            Datum::Text(t) => Wire::Text(t.clone()),
+            Datum::Bytes(b) => Wire::Bytes(b.clone()),
+            Datum::Json(j) => Wire::Json(j.to_string()),
+            Datum::Vector(v) => Wire::Vector(v.clone()),
+        }
+        .serialize(s)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Datum {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Ok(match Wire::deserialize(d)? {
+            Wire::Null => Datum::Null,
+            Wire::Bool(b) => Datum::Bool(b),
+            Wire::Int(i) => Datum::Int(i),
+            Wire::Float(f) => Datum::Float(f),
+            Wire::Text(t) => Datum::Text(t),
+            Wire::Bytes(b) => Datum::Bytes(b),
+            Wire::Json(j) => {
+                Datum::Json(serde_json::from_str(&j).map_err(serde::de::Error::custom)?)
+            }
+            Wire::Vector(v) => Datum::Vector(v),
+        })
+    }
+}

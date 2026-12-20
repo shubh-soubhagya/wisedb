@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 serde_json.workspace = true
+serde.workspace = true
 thiserror.workspace = true
 wisedb-lang.workspace = true
 wisedb-model.workspace = true
