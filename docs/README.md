@@ -36,6 +36,7 @@ Repo ki har file ka kaam [../FILES.md](../FILES.md) mein hai.
 - [key-encoding.md](concepts/key-encoding.md): order-preserving encoding, composite/desc keys, key kinds.
 - [model-store.md](concepts/model-store.md): relational/wide/document ops, secondary index, `Txn::scan`.
 - [vector-search.md](concepts/vector-search.md): vector storage, distance metrics, top-k heap, brute-force ki raftaar.
+- [hnsw.md](concepts/hnsw.md): HNSW graph, levels, beam search, heuristic, soft delete, dials.
 
 ### daily-log/
 - [day-02-memtable.md](daily-log/day-02-memtable.md)
@@ -54,6 +55,7 @@ Repo ki har file ka kaam [../FILES.md](../FILES.md) mein hai.
 - [day-15-key-encoding-catalog.md](daily-log/day-15-key-encoding-catalog.md)
 - [day-16-model-store.md](daily-log/day-16-model-store.md)
 - [day-17-vectors.md](daily-log/day-17-vectors.md)
+- [day-18-hnsw.md](daily-log/day-18-hnsw.md)
 
 ### decisions/
 - [0001-crate-name-wisedb-storage.md](decisions/0001-crate-name-wisedb-storage.md)
@@ -71,6 +73,7 @@ Repo ki har file ka kaam [../FILES.md](../FILES.md) mein hai.
 - [0013-key-encoding-and-catalog.md](decisions/0013-key-encoding-and-catalog.md): serde_json schema, non-keyable types, id counter.
 - [0014-model-store.md](decisions/0014-model-store.md): stateless store, `Txn::scan`, index layout.
 - [0015-vector-brute-force.md](decisions/0015-vector-brute-force.md): vector key space, distance convention, brute-force pehle.
+- [0016-hnsw-in-memory.md](decisions/0016-hnsw-in-memory.md): in-memory graph, storage-agnostic algorithm, soft delete.
 
 ## Likhne ke niyam
 - Har naye kaam ke saath uska doc update karo (setup, daily-log, ya decision).
