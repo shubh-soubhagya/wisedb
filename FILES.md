@@ -130,6 +130,9 @@ Docs intent ke hisaab se folders mein baante gaye hain. Index: [docs/README.md](
 | [docs/concepts/raft.md](docs/concepts/raft.md) | Raft concept. | Docs. |
 | [docs/daily-log/day-24-25-raft.md](docs/daily-log/day-24-25-raft.md) | Day 24-25 record. | Roz ka record. |
 | [docs/decisions/0022-raft.md](docs/decisions/0022-raft.md) | Day 24-25 faisle. | Docs. |
+| [docs/concepts/consistency.md](docs/concepts/consistency.md) | Day 26: STRONG/EVENTUAL. | Docs. |
+| [docs/daily-log/day-26-consistency.md](docs/daily-log/day-26-consistency.md) | Day 26 record. | Roz ka record. |
+| [docs/decisions/0023-consistency.md](docs/decisions/0023-consistency.md) | Day 26 faisle. | Docs. |
 | [docs/concepts/hybrid-query.md](docs/concepts/hybrid-query.md) | Hybrid query concept. | Docs. |
 | [docs/daily-log/day-20-hybrid-query.md](docs/daily-log/day-20-hybrid-query.md) | Day 20 record. | Roz ka record. |
 | [docs/decisions/0018-hybrid-query.md](docs/decisions/0018-hybrid-query.md) | Day 20 faisle. | Docs. |
