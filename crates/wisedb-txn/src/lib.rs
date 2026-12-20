@@ -32,6 +32,7 @@ const LAST_TS_KEY: &[u8] = b"\0wisedb\0last_ts";
 
 /// Transaction ke errors.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum TxnError {
     /// Kisi aur transaction ne meri likhi key ko mere snapshot ke baad commit kar diya. Dobara try karo.
     #[error("write conflict: key kisi aur transaction ne commit kar di")]
@@ -214,7 +215,8 @@ impl TxnManager {
         Ts(self.lock().last_committed)
     }
 
-    /// Conflict history mein abhi kitni keys hain (testing/monitoring ke liye).
+    /// Conflict history mein abhi kitni keys hain (testing/monitoring ke liye; stable API nahi).
+    #[doc(hidden)]
     pub fn tracked_keys(&self) -> usize {
         self.lock().recent.len()
     }
@@ -885,6 +887,11 @@ mod tests {
         Rollback(usize),
         // Flush + compaction (GC chalta hai): chalte transactions ko fir bhi apna snapshot dikhna chahiye.
         Compact,
+        // Process crash (saaf): saare chalte transactions ud jaate hain, committed data bachta hai.
+        Restart,
+        // Commit, phir crash jisme us commit ka WAL record beech se kat gaya (crash commit ke dauran).
+        // `cut` batata hai record ka kitna hissa kata (seed).
+        TornCommit(usize, u16),
     }
 
     fn op_strategy() -> impl Strategy<Value = Op> {
@@ -896,7 +903,38 @@ mod tests {
             4 => (0usize..3).prop_map(Op::Commit),
             1 => (0usize..3).prop_map(Op::Rollback),
             2 => Just(Op::Compact),
+            1 => Just(Op::Restart),
+            2 => (0usize..3, any::<u16>()).prop_map(|(s, c)| Op::TornCommit(s, c)),
         ]
+    }
+
+    // Sabse naya WAL file aur uski lambai (id sabse bada = sabse naya).
+    fn newest_wal(dir: &TempDir) -> (std::path::PathBuf, u64) {
+        let mut wals: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == "wal"))
+            .collect();
+        wals.sort();
+        let wal = wals.pop().unwrap();
+        let len = std::fs::metadata(&wal).unwrap().len();
+        (wal, len)
+    }
+
+    // Crash: manager (aur Db) bina kuch kiye gira do, `torn` ho to sabse naye WAL ka aakhri `cut` bytes kaat do, phir
+    // dobara kholo. Sab chalte transactions pehle hi hata diye gaye hone chahiye (wo process ke saath mar jaate hain).
+    fn crash_restart(
+        dir: &TempDir,
+        mgr: Arc<TxnManager>,
+        torn: Option<(std::path::PathBuf, u64)>,
+    ) -> Arc<TxnManager> {
+        drop(mgr);
+        if let Some((wal, cut)) = torn {
+            let len = std::fs::metadata(&wal).unwrap().len();
+            let file = std::fs::OpenOptions::new().write(true).open(&wal).unwrap();
+            file.set_len(len - cut).unwrap();
+        }
+        open(dir)
     }
 
     // Model ka ek chalta transaction.
@@ -906,7 +944,7 @@ mod tests {
     }
 
     proptest! {
-        #![proptest_config(ProptestConfig::with_cases(32))]
+        #![proptest_config(ProptestConfig::with_cases(64))]
 
         #[test]
         fn matches_snapshot_isolation_model(ops in proptest::collection::vec(op_strategy(), 0..80)) {
@@ -981,6 +1019,46 @@ mod tests {
                             t.rollback();
                             models[s] = None;
                         }
+                    }
+                    Op::Restart => {
+                        txns.iter_mut().for_each(|t| *t = None);
+                        models.iter_mut().for_each(|m| *m = None);
+                        mgr = crash_restart(&dir, mgr, None);
+                        prop_assert_eq!(mgr.last_committed(), Ts(last));
+                    }
+                    Op::TornCommit(s, seed) => {
+                        // Sirf wo transaction jo likhta hai aur conflict nahi karta; baaki ko normal commit jaisa.
+                        let (Some(t), Some(m)) = (txns[s].take(), models[s].take()) else {
+                            continue;
+                        };
+                        let conflict = m.writes.keys().any(|k| {
+                            log.iter().any(|(cts, w)| *cts > m.read_ts && w.contains_key(k))
+                        });
+                        let (wal_before, len_before) = newest_wal(&dir);
+                        let result = t.commit();
+                        if m.writes.is_empty() {
+                            prop_assert_eq!(result.unwrap(), Ts(m.read_ts));
+                            continue;
+                        }
+                        if conflict {
+                            prop_assert!(matches!(result, Err(TxnError::Conflict)));
+                            continue;
+                        }
+                        prop_assert_eq!(result.unwrap(), Ts(last + 1));
+                        let (wal_after, len_after) = newest_wal(&dir);
+                        txns.iter_mut().for_each(|t| *t = None);
+                        models.iter_mut().for_each(|m| *m = None);
+                        if wal_after == wal_before && len_after > len_before {
+                            // Commit ka record isi WAL ke aakhir mein hai: usme se 1..=poora kaat do. Commit kho jaata hai.
+                            let cut = 1 + u64::from(seed) % (len_after - len_before);
+                            mgr = crash_restart(&dir, mgr, Some((wal_after, cut)));
+                        } else {
+                            // WAL rotate ho gaya (purana sync ho chuka): commit durable, bas restart.
+                            last += 1;
+                            log.push((last, m.writes));
+                            mgr = crash_restart(&dir, mgr, None);
+                        }
+                        prop_assert_eq!(mgr.last_committed(), Ts(last));
                     }
                 }
             }

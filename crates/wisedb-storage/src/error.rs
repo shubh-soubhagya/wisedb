@@ -8,6 +8,7 @@ use thiserror::Error;
 /// Caller `match` karke dekh sakta hai ki kya galat hua: disk ka masla (`Io`)
 /// ya data hi kharab mila (`Corruption`).
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum StorageError {
     /// File padhne/likhne mein OS ne error diya (disk full, permission, ...).
     ///

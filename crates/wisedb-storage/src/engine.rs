@@ -31,7 +31,7 @@ pub trait Engine: Send + Sync {
     ///
     /// Har item `Result` hai: scan chalte waqt disk ka block kharab mila to error milta hai, chup-chaap galat data nahi.
     ///
-    /// Box<dyn Iterator> isliye ki alag engines ke iterator ke type alag hote hain
+    /// `Box<dyn Iterator>` isliye ki alag engines ke iterator ke type alag hote hain
     /// aur trait object tabhi bana sakte hain jab return type ek hi ho.
     fn scan(&self, start: &[u8], end: &[u8]) -> Result<ScanIter<'_>>;
 
