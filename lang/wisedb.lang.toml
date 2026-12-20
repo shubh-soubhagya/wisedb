@@ -52,7 +52,7 @@ pattern = "{{KW_CREATE_WIDE_TABLE}} <name:ident> ( <cols:coldefs> ) {{KW_PARTITI
 [commands.create_collection]
 op = "CreateTable"
 model = "document"
-pattern = "{{KW_CREATE_COLLECTION}} <name:ident> ( <cols:coldefs> )"
+pattern = "{{KW_CREATE_COLLECTION}} <name:ident>"
 
 [commands.drop_table]
 op = "DropTable"

@@ -892,6 +892,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "wisedb-exec"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "wisedb-lang",
+ "wisedb-model",
+ "wisedb-storage",
+ "wisedb-txn",
+]
+
+[[package]]
 name = "wisedb-lang"
 version = "0.1.0"
 dependencies = [

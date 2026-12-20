@@ -2,7 +2,7 @@
 
 Har din ke baad ye sab chalaya gaya: `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo doc` (warnings = error), aur `cargo test --workspace` **3 baar** (flaky concurrency tests pakadne ke liye). Sab green. "Ignored" tests alag se `--release -- --ignored` se chalte hain (neeche).
 
-## Workspace test counts (aaj ki sthiti, Day 21)
+## Workspace test counts (aaj ki sthiti, Day 22)
 | Crate / file | Tests |
 |---|---|
 | wisedb-storage (unit + db_tests) | 124 (2 ignored) |
@@ -19,6 +19,7 @@ Har din ke baad ye sab chalaya gaya: `cargo fmt --all`, `cargo clippy --workspac
 | wisedb-model `store` | 7 |
 | wisedb-model `vector` | 6 (1 ignored: brute-force speed) |
 | wisedb-lang `lang` | 12 |
+| wisedb-exec `exec` | 10 |
 
 ## Din ke hisaab se (naye tests)
 | Din | Naya kya | Mutation check |
@@ -36,6 +37,7 @@ Har din ke baad ye sab chalaya gaya: `cargo fmt --all`, `cargo clippy --workspac
 | 18 | hnsw 10 | backlink banana band -> 7/10 fail |
 | 19 | ann 5 + 1 unit | n/a (checkpoint neeche) |
 | 21 | lang 12 | `not` ka handling band -> 3 fail |
+| 22 | exec 10 | `plan_filter` ko `Filter::None` kiya -> 1 fail (nearest test) |
 | 20 | hybrid 7 | filter closure tod diya -> 3 fail (pehli koshish mein mutation laga hi nahi tha; dobara sahi kiya) |
 
 ## Ignored / release naap
@@ -63,3 +65,5 @@ Day 20 commit (`cc460d6`) ka run abhi check nahi hua.
 Day 21 ke workspace test (3 run) mein run #2 mein **wisedb-storage ka ek test FAIL** hua (123 pass, 1 fail). Naam pakda nahi gaya: us run ka output maine sirf pass-count tak filter kiya tha. Dobara: storage lib tests akele 12 baar aur poora workspace 10 baar, **sab pass**. To ye bahut kam hone wali flakiness hai (lagbhag 1 / 25+ runs), jo Ubuntu CI run 13 ke fail se jud sakti hai, par **sabit nahi**.
 Sabse sambhav shak: timing-sensitive storage tests (background flusher / group commit / compaction ka intezaar). Ye anuman hai, kisi test ko doshi nahi thehraya.
 **Agla kadam:** jab bhi dobara ho, poora output save karo (`cargo test --workspace 2>&1 | tee out.txt`), sirf counts nahi, taaki test ka naam aur panic message mile.
+
+**Day 22 update:** workspace 3 run, har ek ka poora output save kiya (229 pass, 0 fail, 7 ignored, teeno run). Flaky storage test is baar nahi dikha, to naam abhi bhi nahi pata.

@@ -24,5 +24,7 @@ pub use encoding::{
 pub use error::{ModelError, Result};
 pub use hnsw::{FlatIndex, Hnsw, HnswParams};
 pub use hybrid::{Filter, HybridHit, HybridOptions, HybridResult, HybridStrategy};
-pub use schema::{ColType, ColumnDef, DataModel, IndexDef, Metric, TableSchema, VectorColDef};
+pub use schema::{
+    ColType, ColumnDef, DataModel, HnswSettings, IndexDef, Metric, TableSchema, VectorColDef,
+};
 pub use store::{ModelStore, VectorHit, WideRow};

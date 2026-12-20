@@ -34,6 +34,8 @@ pub mod kind {
     pub const VECTOR: u8 = 0x06;
     /// HNSW graph node.
     pub const HNSW: u8 = 0x07;
+    /// Raw key-value (user ke seedhe get/put; model keys se alag namespace).
+    pub const KV: u8 = 0x10;
 }
 
 fn start(kind: u8, id: u32) -> Vec<u8> {
@@ -169,4 +171,12 @@ pub fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
         }
     }
     None
+}
+
+/// Raw key-value ki key: `10 ++ user_key`.
+pub fn kv_key(user_key: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + user_key.len());
+    out.push(kind::KV);
+    out.extend_from_slice(user_key);
+    out
 }

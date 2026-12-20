@@ -130,6 +130,8 @@ impl Language {
                 cur.pos += 1;
                 Ok(Datum::Text(s.clone()))
             }
+            // Vector literal `[1, 2.5]`: row/assignment/filter mein vector column ke liye.
+            Some(Tok::Sym(b)) if b == "[" => Ok(Datum::Vector(self.vector(cur)?)),
             _ => {
                 if self.eat_seq(cur, &self.literals.true_) {
                     Ok(Datum::Bool(true))
@@ -435,9 +437,10 @@ impl Language {
         let c = &mut caps;
         Ok(match cmd.kind {
             OpKind::CreateTable => {
+                // `cols` optional: document collection schemaless hoti hai.
                 let cols = match c.remove("cols") {
                     Some(Value::ColDefs(v)) => v,
-                    _ => return Err("slot `cols` nahi mila".into()),
+                    _ => Vec::new(),
                 };
                 let keys = KeySpec {
                     primary: list(c, "keys"),

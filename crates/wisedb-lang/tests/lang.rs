@@ -68,16 +68,19 @@ fn every_op_type_parses() {
         (keys.partition, keys.clustering),
         (vec!["d".to_string()], vec!["ts".to_string()])
     );
+    // Document collection: schemaless, columns nahi.
     assert!(matches!(
-        l.parse("kw_make kw_doc posts ( )").unwrap_err(),
+        l.parse("kw_make kw_doc posts").unwrap(),
+        Op::CreateTable { model: DataModel::Document, cols, .. } if cols.is_empty()
+    ));
+    assert!(matches!(
+        l.parse("kw_make kw_doc posts ( body t_json )").unwrap_err(),
         LangError::Parse { .. }
-    )); // coldefs khaali nahi
+    ));
+    // Row mein vector literal.
     assert!(matches!(
-        l.parse("kw_make kw_doc posts ( body t_json )").unwrap(),
-        Op::CreateTable {
-            model: DataModel::Document,
-            ..
-        }
+        l.parse("kw_put docs ( id, emb ) kw_rows ( 1, [0.5, 1] )").unwrap(),
+        Op::Insert { rows, .. } if rows == vec![vec![Datum::Int(1), Datum::Vector(vec![0.5, 1.0])]]
     ));
     // Drop, indexes.
     assert_eq!(

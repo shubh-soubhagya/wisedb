@@ -40,6 +40,7 @@ fn items(metric: Metric) -> TableSchema {
             dim: 3,
             metric,
             index_id: 0,
+            hnsw: None,
         }],
         indexes: vec![],
         clustering_desc: vec![],

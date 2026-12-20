@@ -83,6 +83,15 @@ pub enum Metric {
     Dot,
 }
 
+/// HNSW (ANN) index ke settings. `None` fields = default.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HnswSettings {
+    /// Graph ka `M` (neighbours).
+    pub m: Option<usize>,
+    /// Search ka default `ef` (beam ki chaudai).
+    pub ef: Option<usize>,
+}
+
 /// Vector column ka index-setting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VectorColDef {
@@ -95,6 +104,9 @@ pub struct VectorColDef {
     /// Vector key space ka id (catalog table banate waqt bharta hai; naya schema banate waqt 0 rakho).
     #[serde(default)]
     pub index_id: u32,
+    /// `Some` = is column par ANN (HNSW) index bana hai; `None` = sirf exact (brute-force) search.
+    #[serde(default)]
+    pub hnsw: Option<HnswSettings>,
 }
 
 /// Relational table par secondary index (value -> primary key).

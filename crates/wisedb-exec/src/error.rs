@@ -1,0 +1,44 @@
+//! Executor ke errors.
+
+use thiserror::Error;
+
+/// `Executor::execute` ke errors.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum ExecError {
+    /// Model layer ka error (schema, type, table pehle se hai, ...).
+    #[error(transparent)]
+    Model(#[from] wisedb_model::ModelError),
+    /// Transaction / storage ka error (conflict samet).
+    #[error(transparent)]
+    Txn(#[from] wisedb_txn::TxnError),
+    /// Text parse nahi hua.
+    #[error(transparent)]
+    Lang(#[from] wisedb_lang::LangError),
+    /// Is naam ki table nahi hai.
+    #[error("table `{0}` nahi hai")]
+    NoSuchTable(String),
+    /// Table mein ye column nahi hai.
+    #[error("table `{table}` mein column `{column}` nahi hai")]
+    NoSuchColumn {
+        /// Table.
+        table: String,
+        /// Column.
+        column: String,
+    },
+    /// Value ya expression galat (type mismatch, galat shape).
+    #[error("bad value: {0}")]
+    BadValue(String),
+    /// Ye abhi supported nahi.
+    #[error("abhi supported nahi: {0}")]
+    Unsupported(String),
+    /// Commit / rollback par koi transaction khuli nahi.
+    #[error("koi transaction khuli nahi hai")]
+    NoTransaction,
+    /// Begin par transaction pehle se khuli hai.
+    #[error("transaction pehle se khuli hai")]
+    TransactionOpen,
+}
+
+/// Executor ka `Result`.
+pub type Result<T> = std::result::Result<T, ExecError>;

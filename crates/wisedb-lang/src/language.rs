@@ -138,7 +138,7 @@ impl OpKind {
         match self {
             Self::CreateTable => &[
                 ("name", Ident, true),
-                ("cols", ColDefs, true),
+                ("cols", ColDefs, false),
                 ("keys", IdentList, false),
                 ("partition", IdentList, false),
                 ("clustering", IdentList, false),
