@@ -1,0 +1,199 @@
+//! Config: `DbOptions` ko TOML se load karna aur check karna.
+//!
+//! Saari keys optional hain (na likhi ho to default). **Anjaani key error hai**: `memtable_size_limt` jaisi typo
+//! chupchaap ignore hone se behtar hai ki turant pakdi jaaye. Values `validate` se check hoti hain.
+//!
+//! ```toml
+//! memtable_size_limit = 4194304
+//! max_immutables = 2
+//! block_cache_bytes = 33554432
+//! l0_compaction_trigger = 4
+//! target_file_size = 8388608
+//! sync_mode = "every_write"        # ya "os_decides", ya { every_n = 1000 }
+//!
+//! [sstable]
+//! block_size = 4096
+//! bloom_bits_per_key = 10
+//! ```
+
+use std::path::Path;
+
+use crate::db::DbOptions;
+use crate::error::{Result, StorageError};
+
+fn invalid(msg: impl Into<String>) -> StorageError {
+    StorageError::InvalidConfig(msg.into())
+}
+
+impl DbOptions {
+    /// TOML text se options. Na likhi keys default par; anjaani key ya galat value par `InvalidConfig`.
+    pub fn from_toml_str(text: &str) -> Result<Self> {
+        let options: DbOptions = toml::from_str(text).map_err(|e| invalid(e.to_string()))?;
+        options.validate()?;
+        Ok(options)
+    }
+
+    /// TOML file se options (dekho [`DbOptions::from_toml_str`]).
+    pub fn from_toml_file(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| invalid(format!("{} padh nahi paaye: {e}", path.display())))?;
+        Self::from_toml_str(&text)
+    }
+
+    /// Values ki seema check karta hai. `Db::open_with_options` bhi isse chalata hai.
+    pub fn validate(&self) -> Result<()> {
+        if self.memtable_size_limit == 0 {
+            return Err(invalid("memtable_size_limit 0 nahi ho sakta"));
+        }
+        if self.max_immutables == 0 {
+            return Err(invalid("max_immutables kam se kam 1 hona chahiye"));
+        }
+        if self.l0_compaction_trigger == 0 {
+            return Err(invalid("l0_compaction_trigger kam se kam 1 hona chahiye"));
+        }
+        if self.target_file_size == 0 {
+            return Err(invalid("target_file_size 0 nahi ho sakta"));
+        }
+        // Bahut chhota block har entry ko apna block bana deta hai; bahut bada ek lookup mein MBs padhwata hai.
+        if !(64..=16 * 1024 * 1024).contains(&self.sstable.block_size) {
+            return Err(invalid(
+                "sstable.block_size 64 bytes se 16 MiB ke beech hona chahiye",
+            ));
+        }
+        if self.sstable.bloom_bits_per_key > 64 {
+            return Err(invalid(
+                "sstable.bloom_bits_per_key 64 se zyada nahi ho sakta",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wal::SyncMode;
+
+    // Khaali config = default.
+    #[test]
+    fn empty_toml_gives_defaults() {
+        assert_eq!(DbOptions::from_toml_str("").unwrap(), DbOptions::default());
+    }
+
+    // Saari keys override.
+    #[test]
+    fn every_key_can_be_set() {
+        let options = DbOptions::from_toml_str(
+            r#"
+            memtable_size_limit = 1000000
+            max_immutables = 3
+            block_cache_bytes = 0
+            l0_compaction_trigger = 6
+            target_file_size = 2000000
+            sync_mode = { every_n = 500 }
+
+            [sstable]
+            block_size = 8192
+            bloom_bits_per_key = 12
+            "#,
+        )
+        .unwrap();
+        assert_eq!(options.memtable_size_limit, 1_000_000);
+        assert_eq!(options.max_immutables, 3);
+        assert_eq!(options.block_cache_bytes, 0);
+        assert_eq!(options.l0_compaction_trigger, 6);
+        assert_eq!(options.target_file_size, 2_000_000);
+        assert_eq!(options.sync_mode, SyncMode::EveryN(500));
+        assert_eq!(options.sstable.block_size, 8192);
+        assert_eq!(options.sstable.bloom_bits_per_key, 12);
+    }
+
+    // Sirf kuch keys: baaki default.
+    #[test]
+    fn partial_config_keeps_other_defaults() {
+        let options =
+            DbOptions::from_toml_str("sync_mode = \"os_decides\"\n[sstable]\nblock_size = 1024")
+                .unwrap();
+        assert_eq!(options.sync_mode, SyncMode::OsDecides);
+        assert_eq!(options.sstable.block_size, 1024);
+        assert_eq!(
+            options.sstable.bloom_bits_per_key,
+            DbOptions::default().sstable.bloom_bits_per_key
+        );
+        assert_eq!(
+            options.memtable_size_limit,
+            DbOptions::default().memtable_size_limit
+        );
+        assert_eq!(
+            DbOptions::from_toml_str("sync_mode = \"every_write\"")
+                .unwrap()
+                .sync_mode,
+            SyncMode::EveryWrite
+        );
+    }
+
+    // Typo / anjaani key, galat type, galat sync_mode: sab InvalidConfig.
+    #[test]
+    fn bad_input_is_rejected() {
+        for text in [
+            "memtable_size_limt = 5",
+            "[sstable]\nblock_sizee = 4096",
+            "memtable_size_limit = \"bada\"",
+            "memtable_size_limit = -1",
+            "sync_mode = \"kabhi_kabhi\"",
+            "sync_mode = { every_n = \"x\" }",
+            "this is not toml",
+        ] {
+            assert!(
+                matches!(
+                    DbOptions::from_toml_str(text),
+                    Err(StorageError::InvalidConfig(_))
+                ),
+                "{text:?}"
+            );
+        }
+    }
+
+    // Seema se bahar values.
+    #[test]
+    fn out_of_range_values_are_rejected() {
+        for text in [
+            "memtable_size_limit = 0",
+            "max_immutables = 0",
+            "l0_compaction_trigger = 0",
+            "target_file_size = 0",
+            "[sstable]\nblock_size = 8",
+            "[sstable]\nblock_size = 1073741824",
+            "[sstable]\nbloom_bits_per_key = 65",
+        ] {
+            assert!(
+                matches!(
+                    DbOptions::from_toml_str(text),
+                    Err(StorageError::InvalidConfig(_))
+                ),
+                "{text:?}"
+            );
+        }
+        // bloom 0 = band: theek.
+        assert!(DbOptions::from_toml_str("[sstable]\nbloom_bits_per_key = 0").is_ok());
+    }
+
+    // File se load, aur file na ho to saaf error.
+    #[test]
+    fn loads_from_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wisedb.toml");
+        std::fs::write(&path, "l0_compaction_trigger = 9").unwrap();
+        assert_eq!(
+            DbOptions::from_toml_file(&path)
+                .unwrap()
+                .l0_compaction_trigger,
+            9
+        );
+        assert!(matches!(
+            DbOptions::from_toml_file(dir.path().join("nahi.toml")),
+            Err(StorageError::InvalidConfig(_))
+        ));
+    }
+}

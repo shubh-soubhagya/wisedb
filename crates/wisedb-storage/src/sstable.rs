@@ -76,7 +76,8 @@ pub struct SsTableInfo {
 }
 
 /// Writer ke settings.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct SsTableOptions {
     /// Data block ka target size bytes mein. Bada block = kam index, par har lookup mein zyada padhna.
     pub block_size: usize,

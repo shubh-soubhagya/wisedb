@@ -2,7 +2,7 @@
 
 Rust mein bana ek hybrid multi-model database (learning project). Abhi storage engine (LSM tree) ban raha hai.
 
-## Status (Day 12)
+## Status (Day 13)
 
 | Hissa | Kya hai |
 |---|---|
@@ -15,6 +15,7 @@ Rust mein bana ek hybrid multi-model database (learning project). Abhi storage e
 | Transactions (`wisedb-txn`) | Snapshot isolation, optimistic write-write conflict check, atomic commit |
 | Snapshots + GC | `TxnManager::snapshot()`, watermark se purane versions compaction mein hatte hain |
 | Performance | Group commit, block cache, EveryN buffering, criterion benchmarks |
+| Config + metrics | `DbOptions` TOML se (`wisedb.example.toml`), `tracing` logs, `Db::metrics()` counters |
 | Compaction | L0 -> L1 (sorted, non-overlapping), tombstones drop, atomic manifest edit |
 
 Query layer aage ke hisse hain.
@@ -47,6 +48,17 @@ Dheema checkpoint tests (1M puts, 5M overwrites):
 ```powershell
 cargo test --release -p wisedb-storage -- --ignored
 ```
+
+## Config, logs, metrics
+
+```rust
+let options = DbOptions::from_toml_file("wisedb.toml")?;   // namuna: wisedb.example.toml
+let db = Db::open_with_options("data", options)?;
+println!("{}", db.metrics());                               // puts, gets, flushes, bloom skips, cache hits...
+```
+
+Logs `tracing` se nikalte hain (open, flush, compaction, errors). Dekhne ke liye apne binary mein koi subscriber lagao
+(jaise `tracing_subscriber::fmt().init()`); library khud kuch print nahi karti.
 
 ## Docs
 

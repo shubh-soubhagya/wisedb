@@ -1021,3 +1021,100 @@ fn db_works_with_block_cache_disabled() {
     assert_eq!(db.get(b"k0250").unwrap(), Some(b("v")));
     assert_eq!(live_scan(&db).len(), 500);
 }
+
+// ---- Day 13: config, metrics ----
+
+// Counters har kaam par badhte hain aur snapshot mein dikhte hain.
+#[test]
+fn metrics_count_operations() {
+    let dir = tempdir().unwrap();
+    let db = open(&dir, opts(usize::MAX));
+    assert_eq!(db.metrics(), crate::MetricsSnapshot::default());
+    for i in 0..100u32 {
+        db.put(b(&format!("k{i:03}")), b("v")).unwrap();
+    }
+    db.delete(b("k000")).unwrap();
+    let mut batch = WriteBatch::new();
+    batch.put(b("x"), b("1"));
+    batch.put(b("y"), b("2"));
+    db.write_batch(batch).unwrap();
+    db.write_batch(WriteBatch::new()).unwrap();
+    assert_eq!(db.get(b"k001").unwrap(), Some(b("v")));
+    assert_eq!(db.get(b"k000").unwrap(), None);
+    assert_eq!(db.get(b"missing").unwrap(), None);
+    let _ = db.scan(b"a", b"z").unwrap().count();
+    let m = db.metrics();
+    assert_eq!((m.puts, m.deletes, m.batches, m.batch_ops), (100, 1, 1, 2));
+    assert_eq!((m.gets, m.get_hits, m.scans), (3, 1, 1));
+    assert_eq!((m.flushes, m.compactions), (0, 0));
+    // Flush aur compaction ginte hain.
+    db.flush().unwrap();
+    assert_eq!(db.metrics().flushes, 1);
+    db.compact().unwrap();
+    assert_eq!(db.metrics().compactions, 1);
+    // Ab data SSTable mein: Bloom aur cache ginte hain. Maujood keys ke baad na-maujood keys par filter bachaye.
+    let before = db.metrics();
+    for i in 0..200u32 {
+        let _ = db.get(format!("absent{i:03}").as_bytes()).unwrap();
+    }
+    let after = db.metrics();
+    assert!(after.bloom_skips >= before.bloom_skips);
+    assert!(after.gets - before.gets == 200);
+    // Filter ka kaam: range ke andar ki na-maujood keys mein se zyadatar skip.
+    let mut skipped = 0;
+    for i in 0..200u32 {
+        let before = db.metrics().bloom_skips;
+        let _ = db.get(format!("k{i:03}x").as_bytes()).unwrap();
+        skipped += db.metrics().bloom_skips - before;
+    }
+    assert!(skipped > 150, "bloom ne sirf {skipped}/200 skip kiye");
+    assert!(db.metrics().to_string().contains("puts=100"));
+}
+
+// Block cache ke hits/misses metrics mein.
+#[test]
+fn metrics_include_block_cache() {
+    let dir = tempdir().unwrap();
+    let db = open(&dir, opts(usize::MAX));
+    for i in 0..300u32 {
+        db.put(b(&format!("k{i:04}")), b("value")).unwrap();
+    }
+    db.flush().unwrap();
+    for _ in 0..3 {
+        assert_eq!(db.get(b"k0100").unwrap(), Some(b("value")));
+    }
+    let m = db.metrics();
+    assert_eq!(m.block_cache_misses, 1);
+    assert_eq!(m.block_cache_hits, 2);
+}
+
+// Galat options par open Err (config se bachi huyi galti bhi).
+#[test]
+fn open_rejects_invalid_options() {
+    let dir = tempdir().unwrap();
+    let result = Db::open_with_options(
+        dir.path(),
+        DbOptions {
+            max_immutables: 0,
+            ..opts(1024)
+        },
+    );
+    assert!(matches!(result, Err(crate::StorageError::InvalidConfig(_))));
+}
+
+// TOML se aayi options se Db khule aur chale.
+#[test]
+fn db_opens_from_toml_options() {
+    let dir = tempdir().unwrap();
+    let options = DbOptions::from_toml_str(
+        "memtable_size_limit = 2048\nsync_mode = \"os_decides\"\nl0_compaction_trigger = 2\n[sstable]\nblock_size = 256",
+    )
+    .unwrap();
+    let db = open(&dir, options);
+    for i in 0..400u32 {
+        db.put(b(&format!("k{i:04}")), b("v")).unwrap();
+    }
+    db.flush().unwrap();
+    assert_eq!(live_scan(&db).len(), 400);
+    assert!(db.metrics().flushes >= 1);
+}

@@ -24,6 +24,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use crate::cache::BlockCache;
+use crate::metrics::Metrics;
 
 use bytes::Bytes;
 
@@ -249,6 +250,8 @@ pub struct SsTable {
     block_reads: AtomicU64,
     // Shared block cache aur is table ki file id (cache key ke liye). `None` = cache nahi.
     cache: Option<(Arc<BlockCache>, u64)>,
+    // Counters (Bloom checks/skips). `None` = ginti nahi.
+    metrics: Option<Arc<Metrics>>,
 }
 
 impl SsTable {
@@ -265,6 +268,12 @@ impl SsTable {
     /// `id` har table ke liye alag aur kabhi dobara use na hone wala hona chahiye.
     pub fn open_cached(path: &Path, cache: Arc<BlockCache>, id: u64) -> Result<Self> {
         Self::open_with_cache(path, Some((cache, id)))
+    }
+
+    /// Counters jodta hai (Bloom checks/skips); `Db` kholne ke baad table par lagata hai.
+    pub(crate) fn with_metrics(mut self, metrics: Arc<Metrics>) -> Self {
+        self.metrics = Some(metrics);
+        self
     }
 
     fn open_with_cache(path: &Path, cache: Option<(Arc<BlockCache>, u64)>) -> Result<Self> {
@@ -322,6 +331,7 @@ impl SsTable {
             file_size,
             block_reads: AtomicU64::new(0),
             cache,
+            metrics: None,
         })
     }
 
@@ -335,8 +345,17 @@ impl SsTable {
             return Ok(None);
         }
         // 2. Bloom: "pakka nahi hai" to disk nahi. (Band filter par hash bhi nahi nikaalte.)
-        if !self.bloom.is_disabled() && !self.bloom.may_contain(key_hash(key)) {
-            return Ok(None);
+        if !self.bloom.is_disabled() {
+            let maybe = self.bloom.may_contain(key_hash(key));
+            if let Some(m) = &self.metrics {
+                Metrics::inc(&m.bloom_checks);
+                if !maybe {
+                    Metrics::inc(&m.bloom_skips);
+                }
+            }
+            if !maybe {
+                return Ok(None);
+            }
         }
         // 3. Index se wo ek block jisme key ho sakti hai.
         let Some(block_idx) = self.block_for(key) else {

@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::batch::{BatchOp, WriteBatch};
 use crate::cache::BlockCache;
@@ -42,6 +42,7 @@ use crate::fsutil::sync_dir;
 use crate::manifest::{Manifest, VersionEdit};
 use crate::memtable::{Entry, MemTable, MemTableCursor};
 use crate::merge::{EntryResult, MergeIterator};
+use crate::metrics::{Metrics, MetricsSnapshot};
 use crate::sstable::{write_memtable_with, SsTableBuilder, SsTableOptions};
 use crate::sstable_reader::SsTable;
 use crate::wal::{encode_record, replay_prefix, SyncMode, Wal, WalRecord};
@@ -54,7 +55,8 @@ const LOCK_FILE: &str = "LOCK";
 const WAIT_SLICE: Duration = Duration::from_millis(200);
 
 /// Db ki settings.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct DbOptions {
     /// MemTable itne bytes (key+value) ka ho jaaye to flush ke liye freeze hota hai. Default 4 MiB.
     pub memtable_size_limit: usize,
@@ -183,8 +185,8 @@ struct Inner {
     // Group commit ki state aur uska signal.
     group: Mutex<Group>,
     group_cv: Condvar,
-    // Shared block cache (band ho to `None`).
-    cache: Option<Arc<BlockCache>>,
+    // Saanjhi cheezein jo har SSTable ko milti hain (block cache, counters).
+    ctx: TableCtx,
     // Ek waqt par ek hi compaction (flusher ka ya `Db::compact` ka).
     compaction: Mutex<()>,
     // Upar ki layer (MVCC) ka compaction niyam, agar laga ho.
@@ -257,8 +259,14 @@ fn acquire_lock(dir: &Path) -> Result<File> {
     }
 }
 
+// Har khuli SSTable ko jo saanjhi cheezein deni hain: block cache (agar on) aur counters.
+struct TableCtx {
+    cache: Option<Arc<BlockCache>>,
+    metrics: Arc<Metrics>,
+}
+
 // Ek SSTable kholo, aur file na ho to saaf Corruption batao (manifest kehta hai honi chahiye).
-fn open_table(dir: &Path, id: u64, cache: &Option<Arc<BlockCache>>) -> Result<Arc<TableHandle>> {
+fn open_table(dir: &Path, id: u64, ctx: &TableCtx) -> Result<Arc<TableHandle>> {
     let path = sst_path(dir, id);
     if !path.exists() {
         return Err(StorageError::Corruption(format!(
@@ -268,10 +276,13 @@ fn open_table(dir: &Path, id: u64, cache: &Option<Arc<BlockCache>>) -> Result<Ar
     }
     Ok(Arc::new(TableHandle {
         id,
-        table: Arc::new(match cache {
-            Some(cache) => SsTable::open_cached(&path, Arc::clone(cache), id)?,
-            None => SsTable::open(&path)?,
-        }),
+        table: Arc::new(
+            match &ctx.cache {
+                Some(cache) => SsTable::open_cached(&path, Arc::clone(cache), id)?,
+                None => SsTable::open(&path)?,
+            }
+            .with_metrics(Arc::clone(&ctx.metrics)),
+        ),
     }))
 }
 
@@ -319,6 +330,7 @@ impl Inner {
 
     // Pehla background error yaad rakho aur sab waiters ko jagao.
     fn set_error(&self, err: &StorageError) {
+        tracing::error!(error = %err, "background kaam fail hua, ab writes band (fail-stop)");
         let mut guard = self.bg_error.lock().unwrap_or_else(PoisonError::into_inner);
         if guard.is_none() {
             *guard = Some(err.to_string());
@@ -523,12 +535,14 @@ impl Inner {
         let Some(imm) = snapshot.immutables.last().cloned() else {
             return Ok(false);
         };
+        let started = Instant::now();
 
         // 1. SSTable likho (tmp -> fsync -> rename) aur kholo.
         let id = self.alloc_id();
         let path = sst_path(&self.dir, id);
         write_memtable_with(&imm.mem, &path, self.options.sstable)?;
-        let table = open_table(&self.dir, id, &self.cache)?;
+        let table = open_table(&self.dir, id, &self.ctx)?;
+        let (entries, bytes) = (table.table.entry_count(), table.table.file_size());
 
         // 2. Manifest: table jodo + wo WAL bekaar karo jinka data ab SSTable mein hai. `min_log` = bache hue
         //    sabse purane MemTable ka WAL. (Snapshot purana ho sakta hai, par tab bhi ye sirf kam-ya-barabar
@@ -570,6 +584,14 @@ impl Inner {
         // 4. Purana WAL hatao. Fail hua to bhi theek: manifest ke hisaab se wo bekaar hai, startup par hat jaayega.
         let _ = fs::remove_file(wal_path(&self.dir, imm.wal_id));
         self.notify_space();
+        Metrics::inc(&self.ctx.metrics.flushes);
+        tracing::info!(
+            table_id = id,
+            entries,
+            bytes,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "memtable SSTable mein flush hua"
+        );
         Ok(true)
     }
 
@@ -669,6 +691,7 @@ impl Inner {
             return Ok(false);
         }
         let inputs_l0 = snapshot.l0.clone();
+        let started = Instant::now();
 
         // L0 ki combined key range.
         let lo = inputs_l0.iter().map(|t| table_first(t)).min();
@@ -754,9 +777,18 @@ impl Inner {
 
         // Purani files hatao. Chal rahe readers ke paas `Arc` hai, wo apni file padh lete hain; file ka delete
         // fail ho to bhi theek: manifest mein nahi hai, startup par orphan ki tarah hat jaayegi.
+        let removed_count = removed.len();
         for id in removed {
             let _ = fs::remove_file(sst_path(&self.dir, id));
         }
+        Metrics::inc(&self.ctx.metrics.compactions);
+        tracing::info!(
+            inputs = removed_count,
+            outputs = outputs.len(),
+            full,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "compaction poora hua"
+        );
         Ok(true)
     }
 
@@ -809,7 +841,7 @@ impl Inner {
         let path = sst_path(&self.dir, id);
         builder.finish(&path)?;
         // Kholne se pehle list mein dalna padega taaki open fail par bhi file hat sake: isliye pehle handle.
-        match open_table(&self.dir, id, &self.cache) {
+        match open_table(&self.dir, id, &self.ctx) {
             Ok(handle) => {
                 outputs.push(handle);
                 Ok(())
@@ -858,6 +890,8 @@ impl Db {
     /// Startup ke kadam: directory lock; manifest replay; live SSTables kholna; bekaar/adhoori files hatana;
     /// bache hue WAL replay karke L0 SSTable mein flush karna; naya WAL shuru karna; flusher thread chalana.
     pub fn open_with_options(dir: impl AsRef<Path>, options: DbOptions) -> Result<Self> {
+        // Galat settings par shuru mein hi saaf error (config se aayi values bhi yahin check hoti hain).
+        options.validate()?;
         let dir = dir.as_ref().to_path_buf();
         fs::create_dir_all(&dir)?;
         let lock = acquire_lock(&dir)?;
@@ -865,6 +899,10 @@ impl Db {
         // Saari tables ke beech ek hi block cache.
         let cache = (options.block_cache_bytes > 0)
             .then(|| Arc::new(BlockCache::new(options.block_cache_bytes)));
+        let ctx = TableCtx {
+            cache,
+            metrics: Arc::new(Metrics::default()),
+        };
 
         // Directory mein padi files gino: ids aur adhoori (.tmp) files.
         let mut sst_ids = BTreeSet::new();
@@ -895,8 +933,8 @@ impl Db {
         let mut l1: Vec<Arc<TableHandle>> = Vec::new();
         for (&id, &level) in mstate.tables.iter().rev() {
             match level {
-                0 => l0.push(open_table(&dir, id, &cache)?),
-                1 => l1.push(open_table(&dir, id, &cache)?),
+                0 => l0.push(open_table(&dir, id, &ctx)?),
+                1 => l1.push(open_table(&dir, id, &ctx)?),
                 _ => {
                     return Err(StorageError::Corruption(format!(
                         "table {id} level {level} par hai, par sirf level 0 aur 1 supported hain"
@@ -937,6 +975,7 @@ impl Db {
             replayed_wals.push(id);
         }
 
+        let replayed_count = replayed_wals.len();
         let new_wal_id = next_file_id.fetch_add(1, Ordering::SeqCst);
         if !replayed_wals.is_empty() {
             // Recovered data ko seedha L0 SSTable bana do (LevelDB ki tarah), taaki purane WAL hat sakein
@@ -948,7 +987,7 @@ impl Db {
             if !recovered.is_empty() {
                 let id = next_file_id.fetch_add(1, Ordering::SeqCst);
                 write_memtable_with(&recovered, &sst_path(&dir, id), options.sstable)?;
-                l0.insert(0, open_table(&dir, id, &cache)?);
+                l0.insert(0, open_table(&dir, id, &ctx)?);
                 edit.add_tables.push((id, 0));
             }
             edit.next_file_id = Some(next_file_id.load(Ordering::SeqCst));
@@ -960,6 +999,13 @@ impl Db {
 
         let wal = Wal::open(&wal_path(&dir, new_wal_id), options.sync_mode)?;
         sync_dir(&dir)?;
+        tracing::info!(
+            dir = %dir.display(),
+            l0_tables = l0.len(),
+            l1_tables = l1.len(),
+            recovered_wals = replayed_count,
+            "wisedb khula"
+        );
 
         let inner = Arc::new(Inner {
             dir,
@@ -990,7 +1036,7 @@ impl Db {
             flush_lock: Mutex::new(()),
             flush_cv: Condvar::new(),
             manifest: Mutex::new(manifest),
-            cache,
+            ctx,
             compaction: Mutex::new(()),
             filter: RwLock::new(None),
             next_file_id,
@@ -1043,6 +1089,17 @@ impl Db {
             }
             ws = inner.wait_space(ws)?;
         }
+    }
+
+    /// Counters ki tasveer: kitne puts/gets/flushes/compactions hue, Bloom aur block cache ne kitna bachaya.
+    pub fn metrics(&self) -> MetricsSnapshot {
+        let mut snapshot = self.inner.ctx.metrics.snapshot();
+        if let Some(cache) = &self.inner.ctx.cache {
+            snapshot.block_cache_hits = cache.hits();
+            snapshot.block_cache_misses = cache.misses();
+        }
+        snapshot.group_syncs = self.inner.lock_group().sync_calls;
+        snapshot
     }
 
     /// Abhi ki haalat ka saar.
@@ -1098,18 +1155,26 @@ impl Drop for Db {
 
 impl Engine for Db {
     fn put(&self, key: Key, value: Value) -> Result<()> {
+        Metrics::inc(&self.inner.ctx.metrics.puts);
         self.inner.write(&WalRecord::Put { key, value })
     }
 
     fn get(&self, key: &[u8]) -> Result<Option<Value>> {
+        let metrics = &self.inner.ctx.metrics;
+        Metrics::inc(&metrics.gets);
         // Tombstone (Delete) ka matlab "nahi mila", aur neeche dekhna bhi nahi.
-        Ok(match self.inner.get_entry(key)? {
+        let found = match self.inner.get_entry(key)? {
             Some(Entry::Put(value)) => Some(value),
             Some(Entry::Delete) | None => None,
-        })
+        };
+        if found.is_some() {
+            Metrics::inc(&metrics.get_hits);
+        }
+        Ok(found)
     }
 
     fn delete(&self, key: Key) -> Result<()> {
+        Metrics::inc(&self.inner.ctx.metrics.deletes);
         self.inner.write(&WalRecord::Delete { key })
     }
 
@@ -1119,6 +1184,7 @@ impl Engine for Db {
         // Sources `Arc` rakhte hain, isliye iterator `Db` ko borrow nahi karta aur flush/swap se nahi tootta.
         // Note: MemTable cursor live hai, to scan chalte waqt hui nayi writes dikh sakti hain
         // (snapshot isolation nahi; wo Week 2 ke MVCC mein aayega).
+        Metrics::inc(&self.inner.ctx.metrics.scans);
         let state = self.inner.snapshot();
         let mut sources: Vec<Box<dyn Iterator<Item = EntryResult>>> = Vec::new();
         sources.push(Box::new(
@@ -1152,6 +1218,8 @@ impl Engine for Db {
         if batch.is_empty() {
             return Ok(());
         }
+        Metrics::inc(&self.inner.ctx.metrics.batches);
+        Metrics::add(&self.inner.ctx.metrics.batch_ops, batch.len() as u64);
         self.inner.write(&WalRecord::Batch(batch))
     }
 }

@@ -32,6 +32,7 @@ Repo ki har file ka kaam [../FILES.md](../FILES.md) mein hai.
 - [transactions.md](concepts/transactions.md): snapshot isolation, first-committer-wins, write skew, commit ka kram.
 - [mvcc-gc.md](concepts/mvcc-gc.md): watermark, purane versions ka GC, `expand_range`, `compact_all`.
 - [performance.md](concepts/performance.md): group commit, block cache, EveryN buffering, benchmark ke numbers.
+- [config-and-observability.md](concepts/config-and-observability.md): TOML config, validation, `tracing` logs, counters.
 
 ### daily-log/
 - [day-02-memtable.md](daily-log/day-02-memtable.md)
@@ -45,6 +46,7 @@ Repo ki har file ka kaam [../FILES.md](../FILES.md) mein hai.
 - [day-10-transactions.md](daily-log/day-10-transactions.md)
 - [day-11-snapshots-gc.md](daily-log/day-11-snapshots-gc.md)
 - [day-12-performance.md](daily-log/day-12-performance.md)
+- [day-13-config-metrics.md](daily-log/day-13-config-metrics.md)
 
 ### decisions/
 - [0001-crate-name-wisedb-storage.md](decisions/0001-crate-name-wisedb-storage.md)
@@ -57,6 +59,7 @@ Repo ki har file ka kaam [../FILES.md](../FILES.md) mein hai.
 - [0008-transaction-design.md](decisions/0008-transaction-design.md)
 - [0009-mvcc-gc-design.md](decisions/0009-mvcc-gc-design.md)
 - [0010-performance-choices.md](decisions/0010-performance-choices.md)
+- [0011-config-and-metrics.md](decisions/0011-config-and-metrics.md)
 
 ## Likhne ke niyam
 - Har naye kaam ke saath uska doc update karo (setup, daily-log, ya decision).
