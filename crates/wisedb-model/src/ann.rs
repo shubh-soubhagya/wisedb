@@ -28,8 +28,8 @@ use crate::datum::Datum;
 use crate::encoding::{decode_key, encode_key};
 use crate::error::{ModelError, Result};
 use crate::hnsw::{Hnsw, HnswParams};
-use crate::keys::{prefix_end, vector_prefix};
-use crate::schema::{DataModel, TableSchema, VectorColDef};
+use crate::keys::{kv_key, prefix_end, vector_prefix};
+use crate::schema::{DataModel, HnswSettings, TableSchema, VectorColDef};
 use crate::store::{ModelStore, VectorHit, WideRow};
 use crate::vector::{decode_vector, distance};
 
@@ -165,7 +165,13 @@ impl ModelDb {
         let prefix = vector_prefix(vc.index_id);
         let end = prefix_end(&prefix)
             .ok_or_else(|| ModelError::Decode("prefix ka upper bound nahi".into()))?;
-        let mut ix = AnnIndex::new(vc, self.params)?;
+        // Index ke apne settings (`M`) default se upar.
+        let mut params = self.params;
+        if let Some(m) = vc.hnsw.and_then(|h| h.m) {
+            params.m = m;
+            params.ef_construction = params.ef_construction.max(m);
+        }
+        let mut ix = AnnIndex::new(vc, params)?;
         for item in snap.scan(&prefix, &end)? {
             let (key, value) = item?;
             let v = decode_vector(&value, usize::from(vc.dim))?;
@@ -282,6 +288,57 @@ impl ModelTxn {
     /// Secondary index (dekho `ModelStore::create_index`).
     pub fn create_index(&mut self, table: &str, index: &str, column: &str) -> Result<TableSchema> {
         ModelStore::create_index(&mut self.txn, table, index, column)
+    }
+
+    /// Table hatao: schema, rows/cells/docs, secondary index entries aur vectors, sab usi transaction mein.
+    /// Naam na ho to `NotFound`. (Table id dobara use nahi hota, to purane graph ka koi asar nahi.)
+    pub fn drop_table(&mut self, name: &str) -> Result<()> {
+        let schema = Catalog::get_table(&self.txn, name)?
+            .ok_or_else(|| ModelError::NotFound(format!("table `{name}`")))?;
+        ModelStore::drop_table(&mut self.txn, &schema)?;
+        // Is transaction ke pending vector badlav us table ke the: graph mein na lagao.
+        let dead: Vec<u32> = schema.vector_cols.iter().map(|v| v.index_id).collect();
+        self.pending.retain(|op| !dead.contains(&op.index_id));
+        Ok(())
+    }
+
+    /// Vector column par ANN (HNSW) index chalu karo: schema mein settings likhta hai. Naya schema lautata hai.
+    /// Pehle se ho to settings badal jaati hain (graph agli baar phir se banta hai).
+    pub fn enable_ann(
+        &mut self,
+        table: &str,
+        column: &str,
+        settings: HnswSettings,
+    ) -> Result<TableSchema> {
+        let mut schema = Catalog::get_table(&self.txn, table)?
+            .ok_or_else(|| ModelError::NotFound(format!("table `{table}`")))?;
+        let col = schema
+            .columns
+            .iter()
+            .position(|c| c.name == column)
+            .ok_or_else(|| ModelError::NotFound(format!("column `{column}`")))?;
+        let vc = schema
+            .vector_cols
+            .iter_mut()
+            .find(|v| v.col == col)
+            .ok_or_else(|| ModelError::NotFound(format!("vector column `{column}`")))?;
+        vc.hnsw = Some(settings);
+        let id = vc.index_id;
+        Catalog::put_schema(&mut self.txn, &schema)?;
+        // Purana graph (agar tha) naye settings se nahi bana: hata do, agli search naya banayegi.
+        wr(&self.db.indexes).remove(&id);
+        Ok(schema)
+    }
+
+    /// Raw key-value likho (model keys se alag namespace).
+    pub fn kv_put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        self.txn.put(&kv_key(key), value)?;
+        Ok(())
+    }
+
+    /// Raw key-value padho.
+    pub fn kv_get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        Ok(self.txn.get(&kv_key(key))?.map(|b| b.to_vec()))
     }
 
     // ---- relational (vector columns ka graph-pending yahin banta hai)
@@ -505,6 +562,7 @@ mod tests {
             dim: 2,
             metric: Metric::L2,
             index_id: 1,
+            hnsw: None,
         }
     }
 

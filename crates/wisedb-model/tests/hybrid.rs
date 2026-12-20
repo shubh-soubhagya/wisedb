@@ -47,6 +47,7 @@ fn docs_schema() -> TableSchema {
             dim: D as u16,
             metric: Metric::L2,
             index_id: 0,
+            hnsw: None,
         }],
         indexes: vec![],
         clustering_desc: vec![],

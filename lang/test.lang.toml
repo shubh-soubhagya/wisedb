@@ -43,7 +43,7 @@ pattern = "kw_make kw_wide <name:ident> ( <cols:coldefs> ) kw_part ( <partition:
 [commands.create_doc]
 op = "CreateTable"
 model = "document"
-pattern = "kw_make kw_doc <name:ident> ( <cols:coldefs> )"
+pattern = "kw_make kw_doc <name:ident>"
 
 [commands.drop_table]
 op = "DropTable"

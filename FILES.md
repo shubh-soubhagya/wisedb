@@ -115,6 +115,10 @@ Docs intent ke hisaab se folders mein baante gaye hain. Index: [docs/README.md](
 | [docs/concepts/command-layer.md](docs/concepts/command-layer.md) | Command layer concept. | Docs. |
 | [docs/daily-log/day-21-command-layer.md](docs/daily-log/day-21-command-layer.md) | Day 21 record. | Roz ka record. |
 | [docs/decisions/0019-command-layer.md](docs/decisions/0019-command-layer.md) | Day 21 faisle. | Docs. |
+| [crates/wisedb-exec/](crates/wisedb-exec/) | Day 22: executor (src/{lib,executor,session,applier,eval,error}.rs, tests/exec.rs). | Code. |
+| [docs/concepts/executor.md](docs/concepts/executor.md) | Executor concept. | Docs. |
+| [docs/daily-log/day-22-executor.md](docs/daily-log/day-22-executor.md) | Day 22 record. | Roz ka record. |
+| [docs/decisions/0020-executor.md](docs/decisions/0020-executor.md) | Day 22 faisle. | Docs. |
 | [docs/concepts/hybrid-query.md](docs/concepts/hybrid-query.md) | Hybrid query concept. | Docs. |
 | [docs/daily-log/day-20-hybrid-query.md](docs/daily-log/day-20-hybrid-query.md) | Day 20 record. | Roz ka record. |
 | [docs/decisions/0018-hybrid-query.md](docs/decisions/0018-hybrid-query.md) | Day 20 faisle. | Docs. |

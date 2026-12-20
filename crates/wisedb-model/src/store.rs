@@ -15,7 +15,7 @@ use crate::encoding::{
 use crate::error::{ModelError, Result};
 use crate::keys::{
     doc_key, doc_prefix, index_key, index_prefix, index_value_prefix, prefix_end, row_key,
-    row_prefix, vector_key, vector_prefix, wide_cell_key, wide_partition_prefix,
+    row_prefix, vector_key, vector_prefix, wide_cell_key, wide_partition_prefix, wide_prefix,
 };
 use crate::schema::{DataModel, IndexDef, TableSchema};
 use crate::vector::{decode_vector, distance, encode_vector, is_finite};
@@ -155,6 +155,27 @@ fn clustering_order(schema: &TableSchema) -> Vec<SortOrder> {
 }
 
 impl ModelStore {
+    // ---------------------------------------------------------------- drop
+
+    /// Table ka sab kuch hatao: rows / wide cells / docs, secondary index entries, vectors, aur schema.
+    /// (Bahut badi table par ye ek bada transaction hai: abhi seedha saari keys delete.)
+    pub fn drop_table(txn: &mut Txn, schema: &TableSchema) -> Result<()> {
+        let mut prefixes = vec![
+            row_prefix(schema.id),
+            wide_prefix(schema.id),
+            doc_prefix(schema.id),
+        ];
+        prefixes.extend(schema.indexes.iter().map(|ix| index_prefix(ix.id)));
+        prefixes.extend(schema.vector_cols.iter().map(|v| vector_prefix(v.index_id)));
+        for prefix in prefixes {
+            for (key, _) in scan_prefix(txn, &prefix, None)? {
+                txn.delete(&key)?;
+            }
+        }
+        txn.delete(&crate::keys::catalog_key(&schema.name))?;
+        Ok(())
+    }
+
     // ---------------------------------------------------------------- relational
 
     /// Nayi row. Primary key pehle se ho to `RowExists`. Secondary indexes usi transaction mein likhe jaate hain.
