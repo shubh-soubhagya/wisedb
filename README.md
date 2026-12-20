@@ -1,8 +1,8 @@
 # WiseDB
 
-Rust mein bana ek hybrid multi-model database (learning project). Abhi storage engine (LSM tree) ban raha hai.
+Rust mein bana ek hybrid multi-model database (learning project): LSM storage + MVCC transactions + relational / wide-column / document / key-value + vector search (HNSW) + hybrid queries + gRPC server aur CLI + Raft replication. Query language ke shabd aap khud tay karte hain (`lang/wisedb.lang.toml`).
 
-## Status (Day 28)
+## Status (Day 29, 1-month plan ka lagbhag poora)
 
 | Hissa | Kya hai |
 |---|---|
@@ -22,8 +22,34 @@ Rust mein bana ek hybrid multi-model database (learning project). Abhi storage e
 | Server + CLI (`wisedb-server`, `wisedb-cli`) | gRPC `Execute(text)`, sessions, REPL: `wisedb-server --data d1 --lang <file>`, `wisedb-cli --lang <file>` |
 | Replication (`wisedb-raft`) | openraft: 3-node cluster (`--id N --peers ...`), writes majority commit, leader failover, snapshot catch-up, atomic transactions, tunable consistency (STRONG linearizable / EVENTUAL) |
 | Compaction | L0 -> L1 (sorted, non-overlapping), tombstones drop, atomic manifest edit |
+| Bench + demo (`wisedb-bench`) | `bench` (8 scenarios), `demo` (articles app); numbers [docs/benchmark.md](docs/benchmark.md) mein |
 
-Query layer aage ke hisse hain.
+## Jaldi shuru karo (PowerShell)
+
+Aapki language file `lang/wisedb.lang.toml` ek khaali template hai (42 `{{...}}` bharne hain); jab tak bharti nahi, server/CLI start nahi honge. Tab tak test language (dummy words `kw_*`) se aazma sakte ho:
+
+```powershell
+# demo app (in-process) aur benchmark
+cargo run --release -p wisedb-bench --bin demo
+cargo run --release -p wisedb-bench --bin bench
+
+# server + CLI (do terminal)
+cargo run --release -p wisedb-server -- --data data1 --lang lang/test.lang.toml
+cargo run --release -p wisedb-cli -- --lang lang/test.lang.toml            # REPL; script: -f file
+
+# 3-node cluster (teen terminal, lowest id cluster initialize karta hai)
+cargo run --release -p wisedb-server -- --data d1 --lang lang/test.lang.toml --id 1 --peers 1=127.0.0.1:7901,2=127.0.0.1:7902,3=127.0.0.1:7903
+```
+
+Phir REPL mein, jaise: `kw_make kw_tbl users ( id t_int, name t_text ) kw_key ( id );`
+
+## Maloom limits
+
+- Cluster membership fixed (node jodna/hatana nahi); Raft RPC par TLS/auth nahi; cluster mode mein transaction ke andar read nahi.
+- Cluster mein ~43 sequential writes/s (3 nodes par fsync); single node ~340 autocommit writes/s, ~15k rows/s batch mein.
+- HNSW graph persist nahi hota: restart ke baad pehli query par dobara banta hai (10k x 32d par ~4 s, 100k par minutes).
+- Bina index wale filter par poori table scan hoti hai (hybrid mein 3x dheema).
+- `EveryN` WAL mode mein process crash par ~N-1 acknowledged writes kho sakte hain.
 
 ## Performance (laptop, Windows 11, release bench)
 
