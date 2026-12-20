@@ -9,9 +9,9 @@ bytes.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+wisedb-storage.workspace = true
 wisedb-txn.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
 tempfile.workspace = true
-wisedb-storage.workspace = true

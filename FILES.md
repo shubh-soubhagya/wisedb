@@ -91,8 +91,8 @@ Docs intent ke hisaab se folders mein baante gaye hain. Index: [docs/README.md](
 | [docs/concepts/merge-iterator.md](docs/concepts/merge-iterator.md) | Merge iterator ka concept. | Scan ka dil samajhne ke liye. |
 | [docs/concepts/bloom-filter.md](docs/concepts/bloom-filter.md) | Bloom filter kya hai, false positive, double hashing, stable hash. | "Nahi hai" ka jawab disk padhe bina. |
 | [docs/daily-log/day-04-sstable-writer.md](docs/daily-log/day-04-sstable-writer.md) | Day 4 ka kaam: writer, tests, plan se alag baatein, Day 5 ke notes. | Roz ka record. |
-| [crates/wisedb-model/](crates/wisedb-model/) | Day 15: data models crate (Cargo.toml, src/{lib,datum,encoding,keys,schema,catalog,store,vector,hnsw,error}.rs). | Code. |
-| [crates/wisedb-model/tests/](crates/wisedb-model/tests/) | `encoding_props.rs` (order checkpoint), `catalog.rs`, `store.rs`, `vector.rs`, `hnsw.rs`. | Tests. |
+| [crates/wisedb-model/](crates/wisedb-model/) | Day 15: data models crate (Cargo.toml, src/{lib,datum,encoding,keys,schema,catalog,store,vector,hnsw,ann,error}.rs). | Code. |
+| [crates/wisedb-model/tests/](crates/wisedb-model/tests/) | `encoding_props.rs` (order checkpoint), `catalog.rs`, `store.rs`, `vector.rs`, `hnsw.rs`, `ann.rs`. | Tests. |
 | [docs/concepts/key-encoding.md](docs/concepts/key-encoding.md) | Key encoding concept. | Docs. |
 | [docs/daily-log/day-15-key-encoding-catalog.md](docs/daily-log/day-15-key-encoding-catalog.md) | Day 15 record. | Roz ka record. |
 | [docs/decisions/0013-key-encoding-and-catalog.md](docs/decisions/0013-key-encoding-and-catalog.md) | Day 15 faisle. | Docs. |
@@ -105,6 +105,9 @@ Docs intent ke hisaab se folders mein baante gaye hain. Index: [docs/README.md](
 | [docs/concepts/hnsw.md](docs/concepts/hnsw.md) | HNSW concept. | Docs. |
 | [docs/daily-log/day-18-hnsw.md](docs/daily-log/day-18-hnsw.md) | Day 18 record. | Roz ka record. |
 | [docs/decisions/0016-hnsw-in-memory.md](docs/decisions/0016-hnsw-in-memory.md) | Day 18 faisle. | Docs. |
+| [docs/concepts/ann-integration.md](docs/concepts/ann-integration.md) | ANN integration concept. | Docs. |
+| [docs/daily-log/day-19-ann-integration.md](docs/daily-log/day-19-ann-integration.md) | Day 19 record. | Roz ka record. |
+| [docs/decisions/0017-ann-integration.md](docs/decisions/0017-ann-integration.md) | Day 19 faisle. | Docs. |
 | [docs/daily-log/day-14-week2-review.md](docs/daily-log/day-14-week2-review.md) | Day 14: Week 2 review, crash proptest, API freeze. | Roz ka record. |
 | [docs/daily-log/day-13-config-metrics.md](docs/daily-log/day-13-config-metrics.md) | Day 13: config, logs, counters. | Roz ka record. |
 | [docs/daily-log/day-12-performance.md](docs/daily-log/day-12-performance.md) | Day 12: benchmarks, group commit, block cache. | Roz ka record. |

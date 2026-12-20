@@ -11,7 +11,7 @@ Upsert purana vector hataata hai (naya `Null` ho to search se bahar), delete bhi
 | L2 | sqrt(sum (a-b)^2) |
 | Cosine | 1 - cos(a, b); zero vector ho to 1.0 |
 | Dot | -dot(a, b) (bada dot = zyada milta-julta) |
-Accumulation f64 mein: f32 mein bade dim par rounding error badhta hai. Cosine ka cos [-1, 1] mein clamp hota hai.
+Accumulation f32 mein, 8 lanes mein bantke (SIMD-friendly). Pehle f64 tha: HNSW build ke liye bahut dheema nikla (Day 19). Cosine ka cos [-1, 1] mein clamp hota hai.
 
 ## Top-k
 `vector_search` saare vectors scan karta hai aur size-k **max-heap** rakhta hai (sabse door wala upar): naya candidate tabhi aata hai jab usse behtar ho. Memory O(k), time O(n * dim). Barabari par primary key ka order (deterministic). Naive "sab sort karo" se proptest mein mel khaya.

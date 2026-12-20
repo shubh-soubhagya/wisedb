@@ -3,6 +3,7 @@
 //! Day 15: order-preserving **key encoding** ([`encoding`]), saare models ka **key scheme** ([`keys`]), **schema**
 //! types ([`schema`]) aur transaction ke andar **catalog** ([`catalog`]). Row/cell/document operations Day 16 mein.
 
+pub mod ann;
 pub mod catalog;
 pub mod datum;
 pub mod encoding;
@@ -13,6 +14,7 @@ pub mod schema;
 pub mod store;
 pub mod vector;
 
+pub use ann::{ModelDb, ModelTxn};
 pub use catalog::Catalog;
 pub use datum::Datum;
 pub use encoding::{
