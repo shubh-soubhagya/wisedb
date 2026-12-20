@@ -1,0 +1,261 @@
+//! Schema ke types: table/collection ka ढांचा. `TableSchema::validate` galat schema bante hi pakad leta hai.
+
+use std::collections::HashSet;
+
+use serde::{Deserialize, Serialize};
+
+use crate::datum::Datum;
+use crate::error::{ModelError, Result};
+
+/// Kis model ki table hai.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DataModel {
+    /// Rows, primary key se.
+    Relational,
+    /// Partition key + clustering key + cells.
+    WideColumn,
+    /// Schemaless JSON documents.
+    Document,
+}
+
+/// Column ka type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ColType {
+    /// i64.
+    Int,
+    /// f64.
+    Float,
+    /// UTF-8 text.
+    Text,
+    /// bool.
+    Bool,
+    /// Raw bytes.
+    Bytes,
+    /// JSON.
+    Json,
+    /// `dim` f32 ka vector.
+    Vector {
+        /// Dimensions.
+        dim: u16,
+    },
+}
+
+impl ColType {
+    /// Kya ye type key mein aa sakta hai (order-preserving encode ho sakta hai)?
+    pub fn is_keyable(&self) -> bool {
+        !matches!(self, ColType::Json | ColType::Vector { .. })
+    }
+
+    /// Kya `d` is type ka hai? (`Null` yahan nahi dekha jaata; nullable `check_row` mein.)
+    pub fn accepts(&self, d: &Datum) -> bool {
+        match (self, d) {
+            (ColType::Int, Datum::Int(_))
+            | (ColType::Float, Datum::Float(_))
+            | (ColType::Text, Datum::Text(_))
+            | (ColType::Bool, Datum::Bool(_))
+            | (ColType::Bytes, Datum::Bytes(_))
+            | (ColType::Json, Datum::Json(_)) => true,
+            (ColType::Vector { dim }, Datum::Vector(v)) => v.len() == usize::from(*dim),
+            _ => false,
+        }
+    }
+}
+
+/// Ek column.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ColumnDef {
+    /// Naam (table mein unique).
+    pub name: String,
+    /// Type.
+    pub ty: ColType,
+    /// `Null` allowed hai?
+    pub nullable: bool,
+}
+
+/// Vector similarity ka naap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Metric {
+    /// Cosine similarity.
+    Cosine,
+    /// Euclidean (L2) distance.
+    L2,
+    /// Dot product.
+    Dot,
+}
+
+/// Vector column ka index-setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VectorColDef {
+    /// `columns` mein is column ka index.
+    pub col: usize,
+    /// Dimensions (column ke `Vector { dim }` se mel khana chahiye).
+    pub dim: u16,
+    /// Distance metric.
+    pub metric: Metric,
+}
+
+/// Table / collection ka poora schema.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableSchema {
+    /// Catalog ne diya id (naya banate waqt 0 rakho).
+    pub id: u32,
+    /// Naam.
+    pub name: String,
+    /// Model.
+    pub model: DataModel,
+    /// Columns (Document mein khaali: schemaless).
+    pub columns: Vec<ColumnDef>,
+    /// Relational: primary key columns (`columns` ke indices).
+    pub primary_key: Vec<usize>,
+    /// Wide-column: partition key columns.
+    pub partition_key: Vec<usize>,
+    /// Wide-column: clustering key columns.
+    pub clustering_key: Vec<usize>,
+    /// Vector columns.
+    pub vector_cols: Vec<VectorColDef>,
+}
+
+fn invalid(msg: impl Into<String>) -> ModelError {
+    ModelError::InvalidSchema(msg.into())
+}
+
+impl TableSchema {
+    // Key columns ki list: in range, unique, keyable, non-nullable. `used` mein sab key columns ginte hain.
+    fn check_key_cols(&self, cols: &[usize], what: &str, used: &mut HashSet<usize>) -> Result<()> {
+        for &i in cols {
+            let col = self
+                .columns
+                .get(i)
+                .ok_or_else(|| invalid(format!("{what}: column index {i} range ke bahar")))?;
+            if !used.insert(i) {
+                return Err(invalid(format!(
+                    "{what}: column `{}` do baar key mein",
+                    col.name
+                )));
+            }
+            if !col.ty.is_keyable() {
+                return Err(invalid(format!(
+                    "{what}: `{}` ka type key nahi ban sakta",
+                    col.name
+                )));
+            }
+            if col.nullable {
+                return Err(invalid(format!(
+                    "{what}: key column `{}` nullable nahi ho sakta",
+                    col.name
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Schema ke niyam check karta hai (naam, columns, key columns, vector columns).
+    pub fn validate(&self) -> Result<()> {
+        if self.name.is_empty() || self.name.len() > 255 {
+            return Err(invalid("naam 1..=255 bytes ka hona chahiye"));
+        }
+        if self.columns.len() > 1024 {
+            return Err(invalid("1024 se zyada columns"));
+        }
+        let mut names = HashSet::new();
+        for c in &self.columns {
+            if c.name.is_empty() {
+                return Err(invalid("column ka naam khaali"));
+            }
+            if !names.insert(c.name.as_str()) {
+                return Err(invalid(format!("column `{}` do baar", c.name)));
+            }
+            if let ColType::Vector { dim: 0 } = c.ty {
+                return Err(invalid(format!("vector column `{}` ka dim 0", c.name)));
+            }
+        }
+        let mut used = HashSet::new();
+        match self.model {
+            DataModel::Relational => {
+                if self.columns.is_empty() || self.primary_key.is_empty() {
+                    return Err(invalid(
+                        "relational table ko columns aur primary key chahiye",
+                    ));
+                }
+                if !self.partition_key.is_empty() || !self.clustering_key.is_empty() {
+                    return Err(invalid(
+                        "relational table mein partition/clustering key nahi",
+                    ));
+                }
+                self.check_key_cols(&self.primary_key, "primary_key", &mut used)?;
+            }
+            DataModel::WideColumn => {
+                if self.columns.is_empty() || self.partition_key.is_empty() {
+                    return Err(invalid(
+                        "wide-column table ko columns aur partition key chahiye",
+                    ));
+                }
+                if !self.primary_key.is_empty() {
+                    return Err(invalid("wide-column table mein primary_key nahi"));
+                }
+                self.check_key_cols(&self.partition_key, "partition_key", &mut used)?;
+                self.check_key_cols(&self.clustering_key, "clustering_key", &mut used)?;
+            }
+            DataModel::Document => {
+                if !self.columns.is_empty()
+                    || !self.primary_key.is_empty()
+                    || !self.partition_key.is_empty()
+                    || !self.clustering_key.is_empty()
+                {
+                    return Err(invalid(
+                        "document collection schemaless hai: columns/keys nahi",
+                    ));
+                }
+            }
+        }
+        let mut seen = HashSet::new();
+        for v in &self.vector_cols {
+            let col = self
+                .columns
+                .get(v.col)
+                .ok_or_else(|| invalid(format!("vector column index {} range ke bahar", v.col)))?;
+            if col.ty != (ColType::Vector { dim: v.dim }) {
+                return Err(invalid(format!(
+                    "`{}` ka type VectorColDef ke dim se mel nahi khaata",
+                    col.name
+                )));
+            }
+            if !seen.insert(v.col) {
+                return Err(invalid(format!("`{}` do baar vector_cols mein", col.name)));
+            }
+        }
+        Ok(())
+    }
+
+    /// Row (`columns` ke order mein) schema se mel khati hai? Ginti, type, nullability.
+    pub fn check_row(&self, row: &[Datum]) -> Result<()> {
+        if row.len() != self.columns.len() {
+            return Err(ModelError::TypeMismatch(format!(
+                "{} columns chahiye, {} mile",
+                self.columns.len(),
+                row.len()
+            )));
+        }
+        for (col, d) in self.columns.iter().zip(row) {
+            match d {
+                Datum::Null if col.nullable => {}
+                Datum::Null => {
+                    return Err(ModelError::TypeMismatch(format!(
+                        "`{}` null nahi ho sakta",
+                        col.name
+                    )))
+                }
+                d if col.ty.accepts(d) => {}
+                d => {
+                    return Err(ModelError::TypeMismatch(format!(
+                        "`{}`: {:?} chahiye, {} mila",
+                        col.name,
+                        col.ty,
+                        d.type_name()
+                    )))
+                }
+            }
+        }
+        Ok(())
+    }
+}

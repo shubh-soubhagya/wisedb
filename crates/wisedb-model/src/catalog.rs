@@ -1,0 +1,79 @@
+//! Catalog: table schemas ko storage mein rakhna, **transaction ke andar**.
+//!
+//! Schema `01 "tbl" enc(name)` key par rakha jaata hai. Value: `format version (1B)` + JSON bytes. (Plan ne bincode kaha
+//! tha; bincode project band ho chuka hai, aur schema chhota hai, to debug karne layak JSON chuna. Version byte se
+//! baad mein format badla ja sakta hai.)
+//!
+//! Table id ek counter key se aate hain. Do transactions ek saath table banayein to dono counter likhte hain, to
+//! Snapshot Isolation ka write conflict ek ko rok deta hai (retry par naya id): koi id dohrata nahi.
+
+use bytes::Bytes;
+use wisedb_txn::Txn;
+
+use crate::error::{ModelError, Result};
+use crate::keys::{catalog_key, table_id_seq_key};
+use crate::schema::TableSchema;
+
+/// Stored schema ka format version.
+const SCHEMA_FORMAT: u8 = 1;
+
+/// Catalog operations (state nahi: sab kuch transaction ke zariye storage mein).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Catalog;
+
+impl Catalog {
+    /// Nayi table banata hai: schema validate, naam unique check, id baanto, schema likho. Id samet schema lautata hai.
+    ///
+    /// Transaction commit hone par hi table dikhti hai. Naam pehle se ho to `TableExists`.
+    pub fn create_table(txn: &mut Txn, mut schema: TableSchema) -> Result<TableSchema> {
+        schema.validate()?;
+        if txn.get(&catalog_key(&schema.name))?.is_some() {
+            return Err(ModelError::TableExists(schema.name));
+        }
+        // Counter padho aur badhao.
+        let seq_key = table_id_seq_key();
+        let current = match txn.get(&seq_key)? {
+            None => 0,
+            Some(bytes) => {
+                let raw: [u8; 4] = bytes[..]
+                    .try_into()
+                    .map_err(|_| ModelError::Decode("table id counter 4 bytes ka nahi".into()))?;
+                u32::from_be_bytes(raw)
+            }
+        };
+        let id = current
+            .checked_add(1)
+            .ok_or_else(|| ModelError::InvalidSchema("table ids khatam".into()))?;
+        txn.put(&seq_key, &id.to_be_bytes())?;
+        schema.id = id;
+        txn.put(&catalog_key(&schema.name), &encode_schema(&schema)?)?;
+        Ok(schema)
+    }
+
+    /// `name` ka schema (transaction ke snapshot + apni likhi hui se).
+    pub fn get_table(txn: &Txn, name: &str) -> Result<Option<TableSchema>> {
+        txn.get(&catalog_key(name))?
+            .map(|bytes| decode_schema(&bytes))
+            .transpose()
+    }
+}
+
+/// Schema ko stored bytes mein (version + JSON).
+pub fn encode_schema(schema: &TableSchema) -> Result<Vec<u8>> {
+    let mut out = vec![SCHEMA_FORMAT];
+    serde_json::to_writer(&mut out, schema)
+        .map_err(|e| ModelError::Decode(format!("schema encode: {e}")))?;
+    Ok(out)
+}
+
+/// Stored bytes se schema. Anjaana version ya kharab JSON par `Decode`.
+pub fn decode_schema(bytes: &Bytes) -> Result<TableSchema> {
+    match bytes.first() {
+        Some(&SCHEMA_FORMAT) => serde_json::from_slice(&bytes[1..])
+            .map_err(|e| ModelError::Decode(format!("schema decode: {e}"))),
+        Some(v) => Err(ModelError::Decode(format!(
+            "anjaana schema format version {v}"
+        ))),
+        None => Err(ModelError::Decode("schema bytes khaali".into())),
+    }
+}
