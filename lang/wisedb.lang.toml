@@ -1,0 +1,114 @@
+# WiseDB language file: TEMPLATE. Har {{...}} ki jagah APNA word likho (kisi bhi language / script mein).
+# Jab tak koi {{...}} bacha hai, `Language::from_toml` error deta hai aur baaki placeholders ki poori list dikhata hai.
+#
+# Pattern mein:
+#   <naam:kind>   slot, parser yahan value pakadta hai.
+#                 kinds: ident, ident_list, row_list, coldefs, expr, vector, int, literal,
+#                        projection (naam list ya {{STAR}}), assignments (naam OP_EQ value, ...), level
+#   [ ... ]       optional hissa (agar [ ke baad pehla piece keyword hai to wo mila to aage ka poora hona chahiye)
+#   baaki         literal word/symbol jo input mein aise hi aaye. Multi-word keyword ke liye pieces alag likho
+#                 (jaise "word1 word2"). ( ) , . [ ] fixed punctuation hain.
+# Text ke andar: 'string' ya "string"; vector [1, 2.5]; numbers 12, -3, 1.5.
+
+[meta]
+name = "{{LANG_NAME}}"
+case_sensitive = false
+statement_end = "{{STMT_END}}"      # jaise ";" ya "\n" (newline)
+# comment = "{{COMMENT_PREFIX}}"    # optional: line comment ka prefix
+# star = "{{STAR}}"                 # optional: "saare columns" ka symbol/word
+
+[operators]
+eq = "{{OP_EQ}}"
+lt = "{{OP_LT}}"
+gt = "{{OP_GT}}"
+and = "{{OP_AND}}"
+or = "{{OP_OR}}"
+not = "{{OP_NOT}}"
+
+[literals]
+true = "{{LIT_TRUE}}"
+false = "{{LIT_FALSE}}"
+null = "{{LIT_NULL}}"
+
+[types]
+int = "{{TYPE_INT}}"
+float = "{{TYPE_FLOAT}}"
+text = "{{TYPE_TEXT}}"
+bool = "{{TYPE_BOOL}}"
+bytes = "{{TYPE_BYTES}}"
+json = "{{TYPE_JSON}}"
+vector = "{{TYPE_VECTOR}}"          # use: <naam> {{TYPE_VECTOR}} ( 128 )
+nullable = "{{KW_NULLABLE}}"        # column ke baad likho to us column mein null chalega (warna nahi)
+
+[commands.create_table]
+op = "CreateTable"
+pattern = "{{KW_CREATE_TABLE}} <name:ident> ( <cols:coldefs> ) [ {{KW_KEY}} ( <keys:ident_list> ) ]"
+
+[commands.create_wide_table]
+op = "CreateTable"
+model = "wide_column"
+pattern = "{{KW_CREATE_WIDE_TABLE}} <name:ident> ( <cols:coldefs> ) {{KW_PARTITION}} ( <partition:ident_list> ) [ {{KW_CLUSTERING}} ( <clustering:ident_list> ) ]"
+
+[commands.create_collection]
+op = "CreateTable"
+model = "document"
+pattern = "{{KW_CREATE_COLLECTION}} <name:ident> ( <cols:coldefs> )"
+
+[commands.drop_table]
+op = "DropTable"
+pattern = "{{KW_DROP_TABLE}} <name:ident>"
+
+[commands.create_index]
+op = "CreateIndex"
+index = "secondary"
+pattern = "{{KW_CREATE_INDEX}} <table:ident> . <col:ident>"
+
+[commands.create_vector_index]
+op = "CreateIndex"
+index = "hnsw"
+pattern = "{{KW_CREATE_VECTOR_INDEX}} <table:ident> . <col:ident> [ {{KW_M}} <m:int> ] [ {{KW_EF}} <ef:int> ]"
+
+[commands.insert]
+op = "Insert"
+pattern = "{{KW_INSERT}} <table:ident> ( <cols:ident_list> ) {{KW_VALUES}} <rows:row_list>"
+
+[commands.fetch]
+op = "Fetch"
+pattern = "{{KW_FETCH}} <cols:projection> {{KW_FROM}} <table:ident> [ {{KW_FILTER}} <filter:expr> ] [ {{KW_LIMIT}} <limit:int> ]"
+
+[commands.remove]
+op = "Remove"
+pattern = "{{KW_REMOVE}} {{KW_FROM}} <table:ident> {{KW_FILTER}} <filter:expr>"
+
+[commands.modify]
+op = "Modify"
+pattern = "{{KW_MODIFY}} <table:ident> {{KW_SET}} <set:assignments> {{KW_FILTER}} <filter:expr>"
+
+[commands.nearest]
+op = "Nearest"
+pattern = "{{KW_NEAREST}} <k:int> {{KW_IN}} <table:ident> . <col:ident> {{KW_TO}} <query:vector> [ {{KW_FILTER}} <filter:expr> ]"
+
+[commands.put_kv]
+op = "PutKv"
+pattern = "{{KW_PUT_KV}} <key:literal> <value:literal>"
+
+[commands.get_kv]
+op = "GetKv"
+pattern = "{{KW_GET_KV}} <key:literal>"
+
+[commands.begin]
+op = "Begin"
+pattern = "{{KW_BEGIN}}"
+
+[commands.commit]
+op = "Commit"
+pattern = "{{KW_COMMIT}}"
+
+[commands.rollback]
+op = "Rollback"
+pattern = "{{KW_ROLLBACK}}"
+
+[commands.consistency]
+op = "SetConsistency"
+pattern = "{{KW_CONSISTENCY}} <level:level>"
+levels = { strong = "{{LVL_STRONG}}", eventual = "{{LVL_EVENTUAL}}" }

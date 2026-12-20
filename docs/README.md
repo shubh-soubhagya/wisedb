@@ -39,6 +39,7 @@ Repo ki har file ka kaam [../FILES.md](../FILES.md) mein hai. Har din ke test co
 - [hnsw.md](concepts/hnsw.md): HNSW graph, levels, beam search, heuristic, soft delete, dials, recall ke naap.
 - [ann-integration.md](concepts/ann-integration.md): graph + transactions + storage, commit-ke-baad apply, snapshot verify, rebuild.
 - [hybrid-query.md](concepts/hybrid-query.md): filter + vector, PreFilter vs FilteredAnn, crossover naap.
+- [command-layer.md](concepts/command-layer.md): `Op`, language TOML, generic parser, template validate.
 
 ### daily-log/
 - [day-02-memtable.md](daily-log/day-02-memtable.md)
@@ -60,6 +61,7 @@ Repo ki har file ka kaam [../FILES.md](../FILES.md) mein hai. Har din ke test co
 - [day-18-hnsw.md](daily-log/day-18-hnsw.md)
 - [day-19-ann-integration.md](daily-log/day-19-ann-integration.md)
 - [day-20-hybrid-query.md](daily-log/day-20-hybrid-query.md)
+- [day-21-command-layer.md](daily-log/day-21-command-layer.md)
 
 ### decisions/
 - [0001-crate-name-wisedb-storage.md](decisions/0001-crate-name-wisedb-storage.md)
@@ -80,6 +82,7 @@ Repo ki har file ka kaam [../FILES.md](../FILES.md) mein hai. Har din ke test co
 - [0016-hnsw-in-memory.md](decisions/0016-hnsw-in-memory.md): in-memory graph, storage-agnostic algorithm, soft delete.
 - [0017-ann-integration.md](decisions/0017-ann-integration.md): ModelTxn wrapper, commit ke baad apply, snapshot verify, checkpoint ka split.
 - [0018-hybrid-query.md](decisions/0018-hybrid-query.md): filter types, Auto threshold, ef doubling.
+- [0019-command-layer.md](decisions/0019-command-layer.md): language = data, ambiguity = error, template validate.
 
 ## Likhne ke niyam
 - Har naye kaam ke saath uska doc update karo (setup, daily-log, ya decision).

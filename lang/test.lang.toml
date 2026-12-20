@@ -1,0 +1,105 @@
+# TEST language: dummy words (kw_*), sirf tests ke liye. Asli language `lang/wisedb.lang.toml` mein tum bharoge;
+# tests isi file se chalte hain taaki tumhari language badalne par tests na tootein.
+
+[meta]
+name = "test-lang"
+case_sensitive = false
+statement_end = ";"
+comment = "#"
+star = "kw_all"
+
+[operators]
+eq = "=="
+lt = "<"
+gt = ">"
+and = "kw_and"
+or = "kw_or"
+not = "kw_not"
+
+[literals]
+true = "kw_yes"
+false = "kw_no"
+null = "kw_nil"
+
+[types]
+int = "t_int"
+float = "t_float"
+text = "t_text"
+bool = "t_bool"
+bytes = "t_bytes"
+json = "t_json"
+vector = "t_vec"
+nullable = "kw_maybe"
+
+[commands.create_table]
+op = "CreateTable"
+pattern = "kw_make kw_tbl <name:ident> ( <cols:coldefs> ) [ kw_key ( <keys:ident_list> ) ]"
+
+[commands.create_wide]
+op = "CreateTable"
+model = "wide_column"
+pattern = "kw_make kw_wide <name:ident> ( <cols:coldefs> ) kw_part ( <partition:ident_list> ) [ kw_clust ( <clustering:ident_list> ) ]"
+
+[commands.create_doc]
+op = "CreateTable"
+model = "document"
+pattern = "kw_make kw_doc <name:ident> ( <cols:coldefs> )"
+
+[commands.drop_table]
+op = "DropTable"
+pattern = "kw_drop kw_tbl <name:ident>"
+
+[commands.create_index]
+op = "CreateIndex"
+index = "secondary"
+pattern = "kw_make kw_idx <table:ident> . <col:ident>"
+
+[commands.create_hnsw]
+op = "CreateIndex"
+index = "hnsw"
+pattern = "kw_make kw_ann <table:ident> . <col:ident> [ kw_m <m:int> ] [ kw_ef <ef:int> ]"
+
+[commands.insert]
+op = "Insert"
+pattern = "kw_put <table:ident> ( <cols:ident_list> ) kw_rows <rows:row_list>"
+
+[commands.fetch]
+op = "Fetch"
+pattern = "kw_get <cols:projection> kw_from <table:ident> [ kw_when <filter:expr> ] [ kw_cap <limit:int> ]"
+
+[commands.remove]
+op = "Remove"
+pattern = "kw_del kw_from <table:ident> kw_when <filter:expr>"
+
+[commands.modify]
+op = "Modify"
+pattern = "kw_chg <table:ident> kw_set <set:assignments> kw_when <filter:expr>"
+
+[commands.nearest]
+op = "Nearest"
+pattern = "kw_near <k:int> kw_in <table:ident> . <col:ident> kw_to <query:vector> [ kw_when <filter:expr> ]"
+
+[commands.put_kv]
+op = "PutKv"
+pattern = "kw_kvput <key:literal> <value:literal>"
+
+[commands.get_kv]
+op = "GetKv"
+pattern = "kw_kvget <key:literal>"
+
+[commands.begin]
+op = "Begin"
+pattern = "kw_begin"
+
+[commands.commit]
+op = "Commit"
+pattern = "kw_commit"
+
+[commands.rollback]
+op = "Rollback"
+pattern = "kw_rollback"
+
+[commands.consistency]
+op = "SetConsistency"
+pattern = "kw_level <level:level>"
+levels = { strong = "lv_strong", eventual = "lv_eventual" }
