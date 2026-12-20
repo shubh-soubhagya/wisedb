@@ -30,24 +30,34 @@ impl Catalog {
         if txn.get(&catalog_key(&schema.name))?.is_some() {
             return Err(ModelError::TableExists(schema.name));
         }
-        // Counter padho aur badhao.
+        schema.id = Self::next_id(txn)?;
+        Self::put_schema(txn, &schema)?;
+        Ok(schema)
+    }
+
+    /// Agla id (table ya index ke liye): counter padho aur badhao. Conflict par SI ek ko rok deta hai.
+    pub(crate) fn next_id(txn: &mut Txn) -> Result<u32> {
         let seq_key = table_id_seq_key();
         let current = match txn.get(&seq_key)? {
             None => 0,
             Some(bytes) => {
                 let raw: [u8; 4] = bytes[..]
                     .try_into()
-                    .map_err(|_| ModelError::Decode("table id counter 4 bytes ka nahi".into()))?;
+                    .map_err(|_| ModelError::Decode("id counter 4 bytes ka nahi".into()))?;
                 u32::from_be_bytes(raw)
             }
         };
         let id = current
             .checked_add(1)
-            .ok_or_else(|| ModelError::InvalidSchema("table ids khatam".into()))?;
+            .ok_or_else(|| ModelError::InvalidSchema("ids khatam".into()))?;
         txn.put(&seq_key, &id.to_be_bytes())?;
-        schema.id = id;
-        txn.put(&catalog_key(&schema.name), &encode_schema(&schema)?)?;
-        Ok(schema)
+        Ok(id)
+    }
+
+    /// Schema (naya ya badla hua) likho.
+    pub(crate) fn put_schema(txn: &mut Txn, schema: &TableSchema) -> Result<()> {
+        txn.put(&catalog_key(&schema.name), &encode_schema(schema)?)?;
+        Ok(())
     }
 
     /// `name` ka schema (transaction ke snapshot + apni likhi hui se).

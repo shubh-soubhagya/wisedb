@@ -25,6 +25,15 @@ pub enum ModelError {
     /// Datum column ke type se mel nahi khaata.
     #[error("type mismatch: {0}")]
     TypeMismatch(String),
+    /// Is primary key ki row pehle se hai (`insert_row`; overwrite ke liye `upsert_row`).
+    #[error("row pehle se maujood hai")]
+    RowExists,
+    /// Is naam ka index / column nahi mila.
+    #[error("`{0}` nahi mila")]
+    NotFound(String),
+    /// Ye operation is table ke model ke liye nahi hai.
+    #[error("galat model: {0}")]
+    WrongModel(String),
 }
 
 /// Model layer ka `Result`.

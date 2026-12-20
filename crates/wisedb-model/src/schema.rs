@@ -94,6 +94,17 @@ pub struct VectorColDef {
     pub metric: Metric,
 }
 
+/// Relational table par secondary index (value -> primary key).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexDef {
+    /// Index ka naam (table mein unique).
+    pub name: String,
+    /// `columns` mein indexed column ka index.
+    pub col: usize,
+    /// Key space ka id (catalog counter se).
+    pub id: u32,
+}
+
 /// Table / collection ka poora schema.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TableSchema {
@@ -113,6 +124,12 @@ pub struct TableSchema {
     pub clustering_key: Vec<usize>,
     /// Vector columns.
     pub vector_cols: Vec<VectorColDef>,
+    /// Secondary indexes (sirf relational). Purane stored schemas mein nahi hote: default khaali.
+    #[serde(default)]
+    pub indexes: Vec<IndexDef>,
+    /// Wide-column: har clustering column descending hai? (khaali / chhota = baaki ascending)
+    #[serde(default)]
+    pub clustering_desc: Vec<bool>,
 }
 
 fn invalid(msg: impl Into<String>) -> ModelError {
@@ -207,6 +224,28 @@ impl TableSchema {
                     ));
                 }
             }
+        }
+        if !self.indexes.is_empty() && self.model != DataModel::Relational {
+            return Err(invalid("secondary index sirf relational table par"));
+        }
+        let mut index_names = HashSet::new();
+        for ix in &self.indexes {
+            let col = self
+                .columns
+                .get(ix.col)
+                .ok_or_else(|| invalid(format!("index `{}`: column range ke bahar", ix.name)))?;
+            if !col.ty.is_keyable() {
+                return Err(invalid(format!(
+                    "index `{}`: `{}` ka type key nahi ban sakta",
+                    ix.name, col.name
+                )));
+            }
+            if !index_names.insert(ix.name.as_str()) {
+                return Err(invalid(format!("index `{}` do baar", ix.name)));
+            }
+        }
+        if self.clustering_desc.len() > self.clustering_key.len() {
+            return Err(invalid("clustering_desc clustering_key se lamba"));
         }
         let mut seen = HashSet::new();
         for v in &self.vector_cols {

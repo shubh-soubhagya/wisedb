@@ -19,6 +19,8 @@
 //! Ek `MvccDb` par ek hi `TxnManager` banao (dusra manager ts aur conflicts ek doosre ke nahi dekhega).
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::iter::Peekable;
+use std::ops::Bound;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -251,6 +253,29 @@ impl Txn {
         Ok(self.manager.engine.get_at(key, self.read_ts)?)
     }
 
+    /// `[start, end)` ke live key-value jode, sorted: snapshot ka data **aur** is transaction ki apni likhi hui
+    /// (put dikhte hain, delete chhupte hain). Lazy hai. `start >= end` par khaali.
+    pub fn scan(&self, start: &[u8], end: &[u8]) -> TxnResult<SnapshotScan<'_>> {
+        if start >= end {
+            return Ok(Box::new(std::iter::empty()));
+        }
+        let base = self.manager.engine.scan_at(start, end, self.read_ts)?;
+        // Snapshot ki reserved keys chhupao, errors `TxnError` mein.
+        let base = base.filter_map(|item| match item {
+            Ok((key, _)) if key.starts_with(RESERVED_PREFIX) => None,
+            Ok(pair) => Some(Ok(pair)),
+            Err(e) => Some(Err(TxnError::Storage(e))),
+        });
+        // Local keys reserved nahi ho sakti (put/delete rok dete hain).
+        let local = self
+            .writes
+            .range::<[u8], _>((Bound::Included(start), Bound::Excluded(end)));
+        Ok(Box::new(MergeLocal {
+            base: base.peekable(),
+            local: local.peekable(),
+        }))
+    }
+
     /// `key` ko `value` par set karta hai (commit tak sirf local).
     pub fn put(&mut self, key: &[u8], value: &[u8]) -> TxnResult<()> {
         if key.starts_with(RESERVED_PREFIX) {
@@ -331,6 +356,50 @@ impl Txn {
 
     /// Transaction chhod do; kuch likha nahi jaata. (Drop se bhi wahi hota hai.)
     pub fn rollback(self) {}
+}
+
+/// Snapshot scan aur local writes ka lazy merge. Barabari par local jeet-ta hai (wo naya hai); local delete key ko hata deta hai.
+struct MergeLocal<'a, B: Iterator<Item = TxnResult<(Bytes, Bytes)>>> {
+    base: Peekable<B>,
+    local: Peekable<std::collections::btree_map::Range<'a, Bytes, Option<Bytes>>>,
+}
+
+impl<B: Iterator<Item = TxnResult<(Bytes, Bytes)>>> Iterator for MergeLocal<'_, B> {
+    type Item = TxnResult<(Bytes, Bytes)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            // Base mein error ho to turant bahar do (aage badhna bharose layak nahi).
+            if matches!(self.base.peek(), Some(Err(_))) {
+                return self.base.next();
+            }
+            let base_key = match self.base.peek() {
+                Some(Ok((k, _))) => Some(k.clone()),
+                _ => None,
+            };
+            let local_key = self.local.peek().map(|(k, _)| (*k).clone());
+            let take_local = match (&base_key, &local_key) {
+                (None, None) => return None,
+                (Some(_), None) => false,
+                (None, Some(_)) => true,
+                (Some(b), Some(l)) => {
+                    if b == l {
+                        // Dono mein ek hi key: base wali chhodo, local lagu.
+                        self.base.next();
+                    }
+                    l <= b
+                }
+            };
+            if take_local {
+                let (k, v) = self.local.next()?;
+                match v {
+                    Some(v) => return Some(Ok((k.clone(), v.clone()))),
+                    None => continue, // local delete
+                }
+            }
+            return self.base.next();
+        }
+    }
 }
 
 /// Read-only snapshot (`TxnManager::snapshot`). Drop hone par watermark aage badh sakta hai.
@@ -416,6 +485,71 @@ mod tests {
     }
 
     // Apni likhi hui value commit se pehle dikhe, aur commit ke baad naye transaction ko.
+    #[test]
+    fn txn_scan_merges_local_writes_with_snapshot() {
+        let dir = tempdir().unwrap();
+        let mgr = open(&dir);
+        let mut t = mgr.begin();
+        for k in ["a", "b", "c", "d"] {
+            t.put(k.as_bytes(), b"old").unwrap();
+        }
+        t.commit().unwrap();
+        let mut t = mgr.begin();
+        t.put(b"b", b"new").unwrap(); // overwrite
+        t.delete(b"c").unwrap(); // local delete
+        t.put(b"bb", b"ins").unwrap(); // naya key beech mein
+        t.put(b"z", b"out").unwrap(); // range ke bahar
+        let got: Vec<(Vec<u8>, Vec<u8>)> = t
+            .scan(b"a", b"e")
+            .unwrap()
+            .map(|r| {
+                let (k, v) = r.unwrap();
+                (k.to_vec(), v.to_vec())
+            })
+            .collect();
+        let want: Vec<(Vec<u8>, Vec<u8>)> =
+            [("a", "old"), ("b", "new"), ("bb", "ins"), ("d", "old")]
+                .iter()
+                .map(|(k, v)| (k.as_bytes().to_vec(), v.as_bytes().to_vec()))
+                .collect();
+        assert_eq!(got, want);
+        assert_eq!(t.scan(b"e", b"a").unwrap().count(), 0);
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        // Txn::scan = model (BTreeMap) jo committed data par local ops lagata hai.
+        #[test]
+        fn txn_scan_matches_model(
+            committed in proptest::collection::vec((0u8..12, any::<bool>()), 0..20),
+            local in proptest::collection::vec((0u8..12, proptest::option::of(any::<u8>())), 0..20),
+            lo in 0u8..12, hi in 0u8..13,
+        ) {
+            let dir = tempdir().unwrap();
+            let mgr = open(&dir);
+            let mut model: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+            let mut t = mgr.begin();
+            for (k, put) in &committed {
+                if *put { t.put(&[*k], b"c").unwrap(); model.insert(vec![*k], b"c".to_vec()); }
+                else { t.delete(&[*k]).unwrap(); model.remove(&vec![*k]); }
+            }
+            t.commit().unwrap();
+            let mut t = mgr.begin();
+            for (k, v) in &local {
+                match v {
+                    Some(v) => { t.put(&[*k], &[*v]).unwrap(); model.insert(vec![*k], vec![*v]); }
+                    None => { t.delete(&[*k]).unwrap(); model.remove(&vec![*k]); }
+                }
+            }
+            let got: Vec<(Vec<u8>, Vec<u8>)> = t.scan(&[lo], &[hi]).unwrap()
+                .map(|r| { let (k, v) = r.unwrap(); (k.to_vec(), v.to_vec()) }).collect();
+            let want: Vec<(Vec<u8>, Vec<u8>)> = if lo >= hi { vec![] } else {
+                model.range(vec![lo]..vec![hi]).map(|(k, v)| (k.clone(), v.clone())).collect() };
+            prop_assert_eq!(got, want);
+        }
+    }
+
     #[test]
     fn read_your_own_writes_and_commit_visibility() {
         let dir = tempdir().unwrap();
