@@ -34,10 +34,10 @@ use crate::store::{ModelStore, VectorHit, WideRow};
 use crate::vector::{decode_vector, distance};
 
 // Lock poisoning se na ghabrao: andar ka data har step par consistent chhoda jaata hai.
-fn rd<T>(l: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+pub(crate) fn rd<T>(l: &RwLock<T>) -> RwLockReadGuard<'_, T> {
     l.read().unwrap_or_else(|e| e.into_inner())
 }
-fn wr<T>(l: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+pub(crate) fn wr<T>(l: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
     l.write().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -51,9 +51,9 @@ struct Entry {
 /// Ek vector column ka graph + pk <-> node id ka naksha.
 #[derive(Debug)]
 pub struct AnnIndex {
-    hnsw: Hnsw,
-    pks: HashMap<Vec<u8>, Entry>, // encoded pk -> haal
-    rev: HashMap<u64, Vec<u8>>,   // node id -> encoded pk
+    pub(crate) hnsw: Hnsw,
+    pks: HashMap<Vec<u8>, Entry>,          // encoded pk -> haal
+    pub(crate) rev: HashMap<u64, Vec<u8>>, // node id -> encoded pk
     next_node: u64,
 }
 
@@ -107,10 +107,10 @@ impl AnnIndex {
 
 // Commit ke baad graph mein lagne wala ek badlav.
 #[derive(Clone, Debug)]
-struct PendingOp {
-    index_id: u32,
-    pk: Vec<u8>,
-    vector: Option<Vec<f32>>,
+pub(crate) struct PendingOp {
+    pub(crate) index_id: u32,
+    pub(crate) pk: Vec<u8>,
+    pub(crate) vector: Option<Vec<f32>>,
 }
 
 /// Shared database handle: transactions ka manager + ANN graphs ka registry.
@@ -152,7 +152,7 @@ impl ModelDb {
 
     // Graph lo; na ho to storage ke vectors se banao. Banate waqt registry ka write lock rehta hai, to commit ke
     // apply ruk jaate hain: jo commit snapshot mein hai wo snapshot se aata hai, jo baad ka hai wo baad mein lagta hai.
-    fn index(&self, vc: &VectorColDef) -> Result<Arc<RwLock<AnnIndex>>> {
+    pub(crate) fn index(&self, vc: &VectorColDef) -> Result<Arc<RwLock<AnnIndex>>> {
         if let Some(ix) = rd(&self.indexes).get(&vc.index_id) {
             return Ok(Arc::clone(ix));
         }
@@ -204,13 +204,48 @@ impl ModelDb {
     }
 }
 
+// Vector column dhoondo aur query (dim, finite) check karo.
+pub(crate) fn vector_col<'a>(
+    schema: &'a TableSchema,
+    column: &str,
+    query: &[f32],
+) -> Result<&'a VectorColDef> {
+    if schema.model != DataModel::Relational {
+        return Err(ModelError::WrongModel(format!(
+            "`{}` relational nahi hai",
+            schema.name
+        )));
+    }
+    let col = schema
+        .columns
+        .iter()
+        .position(|c| c.name == column)
+        .ok_or_else(|| ModelError::NotFound(format!("column `{column}`")))?;
+    let vc = schema
+        .vector_cols
+        .iter()
+        .find(|v| v.col == col)
+        .ok_or_else(|| ModelError::NotFound(format!("vector column `{column}`")))?;
+    if query.len() != usize::from(vc.dim) {
+        return Err(ModelError::TypeMismatch(format!(
+            "query dim {} hai, {} chahiye",
+            query.len(),
+            vc.dim
+        )));
+    }
+    if !crate::vector::is_finite(query) {
+        return Err(ModelError::TypeMismatch("query mein NaN/infinity".into()));
+    }
+    Ok(vc)
+}
+
 /// Ek transaction jo vectors ka graph bhi sambhalta hai. Vector wali table ke liye `ModelStore` seedha mat chalao;
 /// is wrapper se chalao, warna graph storage se alag ho jayega (`drop_ann_indexes` se theek hota hai).
 #[derive(Debug)]
 pub struct ModelTxn {
-    db: Arc<ModelDb>,
-    txn: Txn,
-    pending: Vec<PendingOp>,
+    pub(crate) db: Arc<ModelDb>,
+    pub(crate) txn: Txn,
+    pub(crate) pending: Vec<PendingOp>,
 }
 
 impl ModelTxn {
