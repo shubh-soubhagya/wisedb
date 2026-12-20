@@ -21,7 +21,7 @@ Har din ke baad ye sab chalaya gaya: `cargo fmt --all`, `cargo clippy --workspac
 | wisedb-lang `lang` | 13 |
 | wisedb-server `grpc` | 5 |
 | wisedb-server `cluster` | 2 |
-| wisedb-raft `cluster` | 6 |
+| wisedb-raft `cluster` | 8 |
 | wisedb-exec `exec` | 10 |
 
 ## Din ke hisaab se (naye tests)
@@ -40,6 +40,7 @@ Har din ke baad ye sab chalaya gaya: `cargo fmt --all`, `cargo clippy --workspac
 | 18 | hnsw 10 | backlink banana band -> 7/10 fail |
 | 19 | ann 5 + 1 unit | n/a (checkpoint neeche) |
 | 21 | lang 12 | `not` ka handling band -> 3 fail |
+| 26 | raft cluster +2 (strong barrier, partitioned old leader) | `read_barrier` hamesha `Ok` -> dono naye tests fail |
 | 24-25 | raft cluster 6, server cluster 2 | `install_snapshot` khaali -> 1 fail (snapshot test); apply mein ops hata diye -> 5 fail |
 | 23 | server grpc 5, lang +1 | session lookup hamesha naya session -> 1 fail |
 | 22 | exec 10 | `plan_filter` ko `Filter::None` kiya -> 1 fail (nearest test) |

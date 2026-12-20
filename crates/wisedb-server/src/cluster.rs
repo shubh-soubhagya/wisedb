@@ -4,8 +4,10 @@
 //!   `Command` (ek atomic transaction) ban kar leader ke through majority ko jaata hai.
 //! - **`Begin` .. `Commit`**: beech ke writes session mein jama hote hain, `Commit` par **ek** Command (atomic). Cluster
 //!   mode mein transaction ke andar read nahi (reads ko replicated state ke ek maane hue point par chalana hoga).
-//! - **Reads** (`Fetch`, `Nearest`, `GetKv`): is node ki local state par. Follower par sirf `EVENTUAL` level mein
-//!   (purana data ho sakta hai); warna leader ka pata de kar mana (client wahan dobara bheje).
+//! - **Reads** (`Fetch`, `Nearest`, `GetKv`), level ke hisaab se:
+//!   - `STRONG` (default): sirf leader par, aur pehle `read_barrier` (majority se leadership confirm + apply) =
+//!     linearizable. Follower par leader ka pata de kar mana (client wahan dobara bheje).
+//!   - `EVENTUAL`: kisi bhi node ki local state, bina barrier (sasta, par purana data ho sakta hai).
 //! - Follower ko write mila to `leader_addr` ke saath error (forwarding v2 mein).
 
 use std::collections::HashMap;
@@ -194,12 +196,33 @@ impl ClusterBackend {
                         "cluster mode mein transaction ke andar read nahi chalta (Commit ke baad padho)",
                     ));
                 }
-                if !self.node.is_leader() && s.consistency != Some(Consistency::Eventual) {
-                    return Err(Stop::Redirect {
-                        msg: "read ke liye leader chahiye (ya level EVENTUAL karo)".into(),
-                        leader: self.node.leader().map(|l| l.1),
-                    });
+                // Level na diya ho to STRONG (surakshit default).
+                if s.consistency.unwrap_or(Consistency::Strong) == Consistency::Strong {
+                    // STRONG: sirf leader, aur pehle majority se leadership confirm + apply barrier (linearizable).
+                    if !self.node.is_leader() {
+                        return Err(Stop::Redirect {
+                            msg: "STRONG read ke liye leader chahiye (ya level EVENTUAL karo)"
+                                .into(),
+                            leader: self.node.leader().map(|l| l.1),
+                        });
+                    }
+                    match self.node.read_barrier().await {
+                        Ok(()) => {}
+                        Err(ProposeError::NotLeader {
+                            leader_id,
+                            leader_addr,
+                        }) => {
+                            return Err(Stop::Redirect {
+                                msg: format!("ab ye node leader nahi raha (leader: {leader_id:?})"),
+                                leader: leader_addr,
+                            })
+                        }
+                        Err(e) => {
+                            return Err(Stop::Error(format!("STRONG read nahi ho saka: {e}")))
+                        }
+                    }
                 }
+                // EVENTUAL: kisi bhi node par local read, bina barrier ke (purana data ho sakta hai).
                 // Local, blocking executor: tokio worker ko rokne se bachane ke liye alag thread.
                 let exec = Arc::clone(&self.exec);
                 tokio::task::spawn_blocking(move || exec.execute(&mut Session::new(), op))

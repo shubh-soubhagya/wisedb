@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use openraft::async_runtime::watch::WatchReceiver;
-use openraft::errors::{ClientWriteError, RaftError};
+use openraft::errors::{ClientWriteError, LinearizableReadError, RaftError};
 use openraft::{BasicNode, Config, Raft, SnapshotPolicy};
 use wisedb_exec::Executor;
 use wisedb_lang::Op;
@@ -145,6 +145,28 @@ impl RaftNode {
                 leader_id: f.leader_id,
                 leader_addr: f.leader_node.map(|n| n.addr),
             }),
+            Err(e) => Err(ProposeError::Raft(e.to_string())),
+        }
+    }
+
+    /// **Linearizable read barrier** (STRONG reads ke liye). Leader majority se (ReadIndex) confirm karta hai ki wo
+    /// abhi bhi leader hai, aur apna state machine `read_log_id` tak apply hone tak rukta hai. Iske BAAD ki local
+    /// read woh har write dekhegi jo is call se pehle acknowledge ho chuka tha.
+    /// WHY: sirf `is_leader()` kaafi nahi, partition mein phasa purana leader khud ko leader maanta rahta hai.
+    /// Leader nahi / quorum nahi mila to `Err`.
+    pub async fn read_barrier(&self) -> Result<(), ProposeError> {
+        match self
+            .raft
+            .ensure_linearizable(openraft::ReadPolicy::ReadIndex)
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(RaftError::APIError(LinearizableReadError::ForwardToLeader(f))) => {
+                Err(ProposeError::NotLeader {
+                    leader_id: f.leader_id,
+                    leader_addr: f.leader_node.map(|n| n.addr),
+                })
+            }
             Err(e) => Err(ProposeError::Raft(e.to_string())),
         }
     }

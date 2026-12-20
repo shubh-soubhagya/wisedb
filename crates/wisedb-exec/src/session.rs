@@ -8,7 +8,7 @@ use wisedb_model::{Datum, ModelTxn};
 pub struct Session {
     /// `Some` = `Begin` ho chuka, `Commit`/`Rollback` baaki. `None` = har statement auto-commit.
     pub(crate) txn: Option<ModelTxn>,
-    /// Abhi ka consistency level (Day 26 tak sirf yaad rakha jaata hai; local mein sab strong hai).
+    /// Abhi ka consistency level (single-node mein sirf yaad rakha jaata hai, sab strong hai; cluster mein asli asar server ke `ClusterBackend` mein).
     pub consistency: Option<Consistency>,
 }
 

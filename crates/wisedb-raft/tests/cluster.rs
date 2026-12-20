@@ -1,6 +1,6 @@
 //! Cluster tests: 3 nodes ek process mein, `MemTransport` (channels) se. Asli gRPC wala checkpoint server crate mein.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -18,9 +18,12 @@ use wisedb_txn::TxnManager;
 #[derive(Default)]
 struct Net {
     nodes: Mutex<HashMap<String, Arc<RaftNode>>>,
+    // Partition: in addresses ka network kata hua hai (inke aane-jaane wale sab RPC fail).
+    isolated: Mutex<HashSet<String>>,
 }
 
-struct MemTransport(Arc<Net>);
+// (network, is transport ke owner node ka address)
+struct MemTransport(Arc<Net>, String);
 
 impl Transport for MemTransport {
     fn call(
@@ -29,9 +32,14 @@ impl Transport for MemTransport {
         kind: &'static str,
         payload: Vec<u8>,
     ) -> BoxFut<Result<Vec<u8>, String>> {
+        let cut = {
+            let iso = self.0.isolated.lock().unwrap();
+            iso.contains(&addr) || iso.contains(&self.1)
+        };
         let node = self.0.nodes.lock().unwrap().get(&addr).cloned();
         Box::pin(async move {
             match node {
+                _ if cut => Err(format!("{addr} tak network kata hua hai")),
                 None => Err(format!("{addr} band hai")),
                 Some(n) => n.handle_rpc(kind, &payload).await,
             }
@@ -73,7 +81,8 @@ async fn start_member(net: &Arc<Net>, id: u64, dir: &Path, opts: &NodeOptions) -
     let engine = MvccDb::open(dir.join("data")).unwrap();
     let mgr = TxnManager::open(Arc::new(engine)).unwrap();
     let exec = Arc::new(Executor::new(ModelDb::new(mgr)));
-    let transport: Arc<dyn Transport> = Arc::new(MemTransport(Arc::clone(net)));
+    let transport: Arc<dyn Transport> =
+        Arc::new(MemTransport(Arc::clone(net), format!("node{id}")));
     let node = RaftNode::start(id, dir, Arc::clone(&exec), transport, opts.clone())
         .await
         .unwrap();
@@ -365,4 +374,95 @@ async fn lagging_follower_gets_a_snapshot() {
         c.read(victim, "kw_get kw_all kw_from t;"),
         c.read(leader, "kw_get kw_all kw_from t;")
     );
+}
+
+// Padhne ka ek hi tareeka jo barrier ke baad chale: STRONG read = barrier + local read.
+async fn strong_read(c: &Cluster, id: u64, text: &str) -> Result<Vec<Vec<Datum>>, ProposeError> {
+    c.member(id).node.read_barrier().await?;
+    Ok(c.read(id, text))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn strong_read_barrier_leader_ok_follower_redirected() {
+    let c = Cluster::new(3, fast_opts()).await;
+    c.write(CREATE).await;
+    c.write(&insert(0, 10)).await;
+    let leader = c.wait_leader().await;
+    // leader par barrier ke baad padha hua data har acknowledged write ko dekhta hai
+    let rows = strong_read(&c, leader, "kw_get id kw_from t;")
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 10);
+    // follower par barrier mana, aur leader ka pata deta hai
+    c.wait_rows("kw_get id kw_from t;", 10).await;
+    let follower = c.members.iter().find(|m| m.id != leader).unwrap();
+    match follower.node.read_barrier().await.unwrap_err() {
+        ProposeError::NotLeader { leader_id, .. } => assert_eq!(leader_id, Some(leader)),
+        e => panic!("{e:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn partitioned_old_leader_is_stale_for_eventual_and_refused_for_strong() {
+    let c = Cluster::new(3, fast_opts()).await;
+    c.write(CREATE).await;
+    c.write(&insert(0, 10)).await;
+    c.wait_rows("kw_get id kw_from t;", 10).await;
+    let old = c.wait_leader().await;
+    // purane leader ko baaki se kaat do; baaki do naya leader chun kar 5 rows aur likhte hain
+    {
+        let mut iso = c.net.isolated.lock().unwrap();
+        iso.insert(c.member(old).addr.clone());
+    }
+    let end = Instant::now() + Duration::from_secs(20);
+    let new = loop {
+        if let Some(m) = c.members.iter().find(|m| m.id != old && m.node.is_leader()) {
+            break m.id;
+        }
+        assert!(Instant::now() < end, "naya leader nahi bana");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    // Election abhi settle ho rahi ho sakti hai: transient NotLeader par thoda ruk kar dobara (asli client bhi yahi karta).
+    let ops = c.ops(&insert(10, 15));
+    let end = Instant::now() + Duration::from_secs(20);
+    let mut new = new;
+    loop {
+        match c.member(new).node.propose(ops.clone()).await {
+            Ok(r) => {
+                assert!(r.error.is_none());
+                break;
+            }
+            Err(_) => {
+                assert!(Instant::now() < end, "naye leader par write nahi hua");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                if let Some(m) = c.members.iter().find(|m| m.id != old && m.node.is_leader()) {
+                    new = m.id;
+                }
+            }
+        }
+    }
+    // naya leader: STRONG read 15 rows dekhta hai (barrier bhi transient error par dobara)
+    let fresh = loop {
+        match strong_read(&c, new, "kw_get id kw_from t;").await {
+            Ok(rows) => break rows,
+            Err(e) => {
+                assert!(
+                    Instant::now() < end,
+                    "naye leader par STRONG read nahi hua: {e:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                if let Some(m) = c.members.iter().find(|m| m.id != old && m.node.is_leader()) {
+                    new = m.id;
+                }
+            }
+        }
+    };
+    assert_eq!(fresh.len(), 15);
+    // purana node: EVENTUAL (local) read abhi 10 hi dikhata hai = stale
+    assert_eq!(c.read(old, "kw_get id kw_from t;").len(), 10);
+    // ... aur STRONG read mana: majority nahi mili, stale data kabhi "strong" ban kar nahi jaata
+    let t = tokio::time::timeout(Duration::from_secs(30), c.member(old).node.read_barrier())
+        .await
+        .expect("barrier atak gaya");
+    assert!(t.is_err(), "kata hua purana leader STRONG read de gaya");
 }
