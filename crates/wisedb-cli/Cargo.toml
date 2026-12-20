@@ -1,0 +1,12 @@
+[package]
+name = "wisedb-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rustyline.workspace = true
+tokio.workspace = true
+tonic.workspace = true
+wisedb-lang.workspace = true
+wisedb-server.workspace = true

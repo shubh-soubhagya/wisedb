@@ -625,3 +625,17 @@ proptest! {
         let _ = l.parse_script(&toks.join(" "));
     }
 }
+
+#[test]
+fn is_complete_tells_repl_when_to_send() {
+    let l = test_lang();
+    assert!(!l.is_complete(""));
+    assert!(!l.is_complete("kw_get kw_all kw_from t"));
+    assert!(l.is_complete("kw_get kw_all kw_from t;"));
+    // `;` ke baad sirf comment: statement poora hai
+    assert!(l.is_complete("kw_get kw_all kw_from t ;\n  # comment\n"));
+    // khuli quote = abhi poora nahi (lex error), `;` quote ke andar ant nahi
+    assert!(!l.is_complete("kw_kvput 'a;"));
+    assert!(!l.is_complete("kw_kvput 'a;b' 'c"));
+    assert!(l.is_complete("kw_kvput 'a;b' 'c';"));
+}
