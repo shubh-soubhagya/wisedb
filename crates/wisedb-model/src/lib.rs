@@ -1,0 +1,19 @@
+//! WiseDB data models: ek hi engine ke upar relational, wide-column aur document data.
+//!
+//! Day 15: order-preserving **key encoding** ([`encoding`]), saare models ka **key scheme** ([`keys`]), **schema**
+//! types ([`schema`]) aur transaction ke andar **catalog** ([`catalog`]). Row/cell/document operations Day 16 mein.
+
+pub mod catalog;
+pub mod datum;
+pub mod encoding;
+pub mod error;
+pub mod keys;
+pub mod schema;
+
+pub use catalog::Catalog;
+pub use datum::Datum;
+pub use encoding::{
+    decode_datum, decode_key, encode_datum, encode_key, encode_key_datum, SortOrder,
+};
+pub use error::{ModelError, Result};
+pub use schema::{ColType, ColumnDef, DataModel, Metric, TableSchema, VectorColDef};

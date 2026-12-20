@@ -1,0 +1,104 @@
+//! `Datum`: ek column ki value, aur uska **total order** (jo encoded bytes ke order se bilkul mel khaata hai).
+
+use std::cmp::Ordering;
+
+/// Ek value. `Ord` manual hai (neeche) kyunki f64 aur Json par derive nahi ho sakta.
+#[derive(Clone, Debug)]
+pub enum Datum {
+    /// Khaali (sabse chhota).
+    Null,
+    /// true/false (false < true).
+    Bool(bool),
+    /// 64-bit signed integer.
+    Int(i64),
+    /// 64-bit float, total order mein (`-inf < ... < -0.0 < 0.0 < ... < inf < NaN`; saari NaN ek hi NaN maani jaati hain).
+    Float(f64),
+    /// UTF-8 text (byte order = code point order).
+    Text(String),
+    /// Raw bytes.
+    Bytes(Vec<u8>),
+    /// JSON value. Key mein nahi aa sakta.
+    Json(serde_json::Value),
+    /// f32 vector. Key mein nahi aa sakta.
+    Vector(Vec<f32>),
+}
+
+impl Datum {
+    // Type ka rank: alag types ke beech ka order (encoding ke tag se wahi).
+    pub(crate) fn rank(&self) -> u8 {
+        match self {
+            Datum::Null => 0,
+            Datum::Bool(_) => 1,
+            Datum::Int(_) => 2,
+            Datum::Float(_) => 3,
+            Datum::Text(_) => 4,
+            Datum::Bytes(_) => 5,
+            Datum::Json(_) => 6,
+            Datum::Vector(_) => 7,
+        }
+    }
+
+    /// Type ka naam (error messages ke liye).
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            Datum::Null => "Null",
+            Datum::Bool(_) => "Bool",
+            Datum::Int(_) => "Int",
+            Datum::Float(_) => "Float",
+            Datum::Text(_) => "Text",
+            Datum::Bytes(_) => "Bytes",
+            Datum::Json(_) => "Json",
+            Datum::Vector(_) => "Vector",
+        }
+    }
+}
+
+// Saari NaN (kisi bhi sign/payload ki) ek hi canonical NaN: encoding aur ordering dono mein.
+pub(crate) fn canonical_f64(x: f64) -> f64 {
+    if x.is_nan() {
+        f64::NAN
+    } else {
+        x
+    }
+}
+
+impl Ord for Datum {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // Pehle type ka rank, phir value.
+        self.rank()
+            .cmp(&other.rank())
+            .then_with(|| match (self, other) {
+                (Datum::Null, Datum::Null) => Ordering::Equal,
+                (Datum::Bool(a), Datum::Bool(b)) => a.cmp(b),
+                (Datum::Int(a), Datum::Int(b)) => a.cmp(b),
+                (Datum::Float(a), Datum::Float(b)) => {
+                    canonical_f64(*a).total_cmp(&canonical_f64(*b))
+                }
+                (Datum::Text(a), Datum::Text(b)) => a.as_bytes().cmp(b.as_bytes()),
+                (Datum::Bytes(a), Datum::Bytes(b)) => a.cmp(b),
+                // Json: serialize kiye hue text ka order (object keys sorted hain, to deterministic).
+                (Datum::Json(a), Datum::Json(b)) => a.to_string().cmp(&b.to_string()),
+                (Datum::Vector(a), Datum::Vector(b)) => {
+                    let key = |v: &Vec<f32>| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                    key(a).cmp(&key(b))
+                }
+                // Rank barabar hai to variant bhi wahi.
+                _ => Ordering::Equal,
+            })
+    }
+}
+
+impl PartialOrd for Datum {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+// Eq order se: `a == b` matlab `cmp == Equal` (NaN == NaN, -0.0 != 0.0).
+impl PartialEq for Datum {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for Datum {}

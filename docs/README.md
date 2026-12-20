@@ -33,6 +33,7 @@ Repo ki har file ka kaam [../FILES.md](../FILES.md) mein hai.
 - [mvcc-gc.md](concepts/mvcc-gc.md): watermark, purane versions ka GC, `expand_range`, `compact_all`.
 - [performance.md](concepts/performance.md): group commit, block cache, EveryN buffering, benchmark ke numbers.
 - [config-and-observability.md](concepts/config-and-observability.md): TOML config, validation, `tracing` logs, counters.
+- [key-encoding.md](concepts/key-encoding.md): order-preserving encoding, composite/desc keys, key kinds.
 
 ### daily-log/
 - [day-02-memtable.md](daily-log/day-02-memtable.md)
@@ -48,6 +49,7 @@ Repo ki har file ka kaam [../FILES.md](../FILES.md) mein hai.
 - [day-12-performance.md](daily-log/day-12-performance.md)
 - [day-13-config-metrics.md](daily-log/day-13-config-metrics.md)
 - [day-14-week2-review.md](daily-log/day-14-week2-review.md)
+- [day-15-key-encoding-catalog.md](daily-log/day-15-key-encoding-catalog.md)
 
 ### decisions/
 - [0001-crate-name-wisedb-storage.md](decisions/0001-crate-name-wisedb-storage.md)
@@ -62,6 +64,7 @@ Repo ki har file ka kaam [../FILES.md](../FILES.md) mein hai.
 - [0010-performance-choices.md](decisions/0010-performance-choices.md)
 - [0011-config-and-metrics.md](decisions/0011-config-and-metrics.md)
 - [0012-api-freeze.md](decisions/0012-api-freeze.md): stable vs internal API, freeze ke niyam.
+- [0013-key-encoding-and-catalog.md](decisions/0013-key-encoding-and-catalog.md): serde_json schema, non-keyable types, id counter.
 
 ## Likhne ke niyam
 - Har naye kaam ke saath uska doc update karo (setup, daily-log, ya decision).
