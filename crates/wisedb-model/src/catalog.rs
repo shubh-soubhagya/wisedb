@@ -31,6 +31,9 @@ impl Catalog {
             return Err(ModelError::TableExists(schema.name));
         }
         schema.id = Self::next_id(txn)?;
+        for vc in &mut schema.vector_cols {
+            vc.index_id = Self::next_id(txn)?;
+        }
         Self::put_schema(txn, &schema)?;
         Ok(schema)
     }
