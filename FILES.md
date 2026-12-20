@@ -137,6 +137,7 @@ Docs intent ke hisaab se folders mein baante gaye hain. Index: [docs/README.md](
 | [crates/wisedb-bench/](crates/wisedb-bench/) | Day 28: `bench` + `demo` binaries, smoke test. | Code. |
 | [docs/benchmark.md](docs/benchmark.md) | Benchmark numbers. | Docs. |
 | [docs/daily-log/day-28-bench-demo.md](docs/daily-log/day-28-bench-demo.md) | Day 28 record. | Roz ka record. |
+| [docs/daily-log/day-29-30-wrap.md](docs/daily-log/day-29-30-wrap.md) | Day 29-30: wrap-up, baaki kaam. | Roz ka record. |
 | [docs/concepts/hybrid-query.md](docs/concepts/hybrid-query.md) | Hybrid query concept. | Docs. |
 | [docs/daily-log/day-20-hybrid-query.md](docs/daily-log/day-20-hybrid-query.md) | Day 20 record. | Roz ka record. |
 | [docs/decisions/0018-hybrid-query.md](docs/decisions/0018-hybrid-query.md) | Day 20 faisle. | Docs. |
