@@ -2048,6 +2048,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "wisedb-bench"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+ "wisedb-exec",
+ "wisedb-lang",
+ "wisedb-model",
+ "wisedb-storage",
+ "wisedb-txn",
+]
+
+[[package]]
 name = "wisedb-cli"
 version = "0.1.0"
 dependencies = [

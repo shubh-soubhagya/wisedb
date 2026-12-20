@@ -1,0 +1,14 @@
+[package]
+name = "wisedb-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Day 28: benchmark (bench) aur demo app (demo), dono poore text -> parse -> execute raste se."
+
+[dependencies]
+tempfile.workspace = true
+wisedb-exec.workspace = true
+wisedb-lang.workspace = true
+wisedb-model.workspace = true
+wisedb-storage.workspace = true
+wisedb-txn.workspace = true
