@@ -10,7 +10,7 @@ Docs intent ke hisaab se alag folders mein hain. Kuch dhoondhna ho to pehle apna
 | "Ye faisla kyun liya?" | [decisions/](decisions/) | Chhote decision records: kya chuna, kya chhoda, kyun. |
 | "Poora plan kya hai?" | [WiseDB_1_Month_Build_Plan.pdf](WiseDB_1_Month_Build_Plan.pdf) | 1 mahine ka roadmap. |
 
-Repo ki har file ka kaam [../FILES.md](../FILES.md) mein hai.
+Repo ki har file ka kaam [../FILES.md](../FILES.md) mein hai. Har din ke test counts, mutation checks aur naap: [test-log.md](test-log.md).
 
 ## Index
 
@@ -38,6 +38,7 @@ Repo ki har file ka kaam [../FILES.md](../FILES.md) mein hai.
 - [vector-search.md](concepts/vector-search.md): vector storage, distance metrics, top-k heap, brute-force ki raftaar.
 - [hnsw.md](concepts/hnsw.md): HNSW graph, levels, beam search, heuristic, soft delete, dials, recall ke naap.
 - [ann-integration.md](concepts/ann-integration.md): graph + transactions + storage, commit-ke-baad apply, snapshot verify, rebuild.
+- [hybrid-query.md](concepts/hybrid-query.md): filter + vector, PreFilter vs FilteredAnn, crossover naap.
 
 ### daily-log/
 - [day-02-memtable.md](daily-log/day-02-memtable.md)
@@ -58,6 +59,7 @@ Repo ki har file ka kaam [../FILES.md](../FILES.md) mein hai.
 - [day-17-vectors.md](daily-log/day-17-vectors.md)
 - [day-18-hnsw.md](daily-log/day-18-hnsw.md)
 - [day-19-ann-integration.md](daily-log/day-19-ann-integration.md)
+- [day-20-hybrid-query.md](daily-log/day-20-hybrid-query.md)
 
 ### decisions/
 - [0001-crate-name-wisedb-storage.md](decisions/0001-crate-name-wisedb-storage.md)
@@ -77,6 +79,7 @@ Repo ki har file ka kaam [../FILES.md](../FILES.md) mein hai.
 - [0015-vector-brute-force.md](decisions/0015-vector-brute-force.md): vector key space, distance convention, brute-force pehle.
 - [0016-hnsw-in-memory.md](decisions/0016-hnsw-in-memory.md): in-memory graph, storage-agnostic algorithm, soft delete.
 - [0017-ann-integration.md](decisions/0017-ann-integration.md): ModelTxn wrapper, commit ke baad apply, snapshot verify, checkpoint ka split.
+- [0018-hybrid-query.md](decisions/0018-hybrid-query.md): filter types, Auto threshold, ef doubling.
 
 ## Likhne ke niyam
 - Har naye kaam ke saath uska doc update karo (setup, daily-log, ya decision).

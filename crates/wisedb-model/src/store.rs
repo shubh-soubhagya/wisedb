@@ -275,8 +275,8 @@ impl ModelStore {
         Ok(schema)
     }
 
-    /// Index se: `column == value` wali saari rows (primary-key order mein).
-    pub fn find_by_index(
+    /// Index se: `column == value` wali saari rows ke **primary keys** (pk order mein). Rows nahi padhta.
+    pub fn index_lookup_pks(
         txn: &Txn,
         schema: &TableSchema,
         index_name: &str,
@@ -294,15 +294,27 @@ impl ModelStore {
             )));
         }
         let prefix = index_value_prefix(ix.id, value)?;
-        let mut rows = Vec::new();
-        for (key, _) in scan_prefix(txn, &prefix, None)? {
+        scan_prefix(txn, &prefix, None)?
+            .into_iter()
             // key = prefix + enc(pk...)
-            let pk = decode_key(&key[prefix.len()..])?;
-            let row = Self::get_row(txn, schema, &pk)?
-                .ok_or_else(|| ModelError::Decode("index entry ki row nahi mili".into()))?;
-            rows.push(row);
-        }
-        Ok(rows)
+            .map(|(key, _)| decode_key(&key[prefix.len()..]))
+            .collect()
+    }
+
+    /// Index se: `column == value` wali saari rows (primary-key order mein).
+    pub fn find_by_index(
+        txn: &Txn,
+        schema: &TableSchema,
+        index_name: &str,
+        value: &Datum,
+    ) -> Result<Vec<Vec<Datum>>> {
+        Self::index_lookup_pks(txn, schema, index_name, value)?
+            .into_iter()
+            .map(|pk| {
+                Self::get_row(txn, schema, &pk)?
+                    .ok_or_else(|| ModelError::Decode("index entry ki row nahi mili".into()))
+            })
+            .collect()
     }
 
     /// Index ka poora key space (sirf testing/inspection ke liye): entries ki ginti.
