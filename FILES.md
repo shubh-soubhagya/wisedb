@@ -134,6 +134,9 @@ Docs intent ke hisaab se folders mein baante gaye hain. Index: [docs/README.md](
 | [docs/daily-log/day-26-consistency.md](docs/daily-log/day-26-consistency.md) | Day 26 record. | Roz ka record. |
 | [docs/decisions/0023-consistency.md](docs/decisions/0023-consistency.md) | Day 26 faisle. | Docs. |
 | [docs/daily-log/day-27-chaos.md](docs/daily-log/day-27-chaos.md) | Day 27 record (chaos test). | Roz ka record. |
+| [crates/wisedb-bench/](crates/wisedb-bench/) | Day 28: `bench` + `demo` binaries, smoke test. | Code. |
+| [docs/benchmark.md](docs/benchmark.md) | Benchmark numbers. | Docs. |
+| [docs/daily-log/day-28-bench-demo.md](docs/daily-log/day-28-bench-demo.md) | Day 28 record. | Roz ka record. |
 | [docs/concepts/hybrid-query.md](docs/concepts/hybrid-query.md) | Hybrid query concept. | Docs. |
 | [docs/daily-log/day-20-hybrid-query.md](docs/daily-log/day-20-hybrid-query.md) | Day 20 record. | Roz ka record. |
 | [docs/decisions/0018-hybrid-query.md](docs/decisions/0018-hybrid-query.md) | Day 20 faisle. | Docs. |
