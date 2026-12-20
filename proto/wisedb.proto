@@ -1,0 +1,61 @@
+// WiseDB ka gRPC contract. Text language server par parse hota hai: client sirf text bhejta hai.
+syntax = "proto3";
+package wisedb;
+
+service WiseDb {
+  // Text ke saare statements chalao (session ke andar).
+  rpc Execute (ExecuteRequest) returns (ExecuteResponse);
+}
+
+enum Consistency {
+  DEFAULT = 0;
+  STRONG = 1;
+  EVENTUAL = 2;
+}
+
+message ExecuteRequest {
+  // Khaali = ek-baar ka session (sirf auto-commit). Warna wahi id = wahi session (Begin/Commit chal sakte hain).
+  string session_id = 1;
+  string text = 2;
+  // DEFAULT = session ka jo level ho, wahi.
+  Consistency consistency = 3;
+}
+
+message ExecuteResponse {
+  // Jitne statements poore hue, har ek ka nateeja.
+  repeated ResultSet results = 1;
+  // Khaali = sab theek. Warna pehla fail hua statement (results mein uske pehle wale hain).
+  string error = 2;
+}
+
+message Value {
+  oneof kind {
+    bool null = 1;
+    bool boolean = 2;
+    sint64 int = 3;
+    double float = 4;
+    string text = 5;
+    bytes data = 6;
+    string json = 7;
+    Vector vector = 8;
+  }
+}
+
+message Vector { repeated float values = 1; }
+
+message Row {
+  repeated Value values = 1;
+  // Sirf nearest-neighbour mein: query se distance.
+  optional float distance = 2;
+}
+
+message ResultSet {
+  enum Kind { OK = 0; AFFECTED = 1; ROWS = 2; SCORED = 3; VALUE = 4; }
+  Kind kind = 1;
+  uint64 affected = 2;
+  repeated string columns = 3;
+  repeated Row rows = 4;
+  // VALUE ke liye: `has_value` false = key nahi mili.
+  bool has_value = 5;
+  bytes value = 6;
+}

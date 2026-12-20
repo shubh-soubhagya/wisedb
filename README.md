@@ -2,7 +2,7 @@
 
 Rust mein bana ek hybrid multi-model database (learning project). Abhi storage engine (LSM tree) ban raha hai.
 
-## Status (Day 22)
+## Status (Day 23)
 
 | Hissa | Kya hai |
 |---|---|
@@ -19,6 +19,7 @@ Rust mein bana ek hybrid multi-model database (learning project). Abhi storage e
 | Data model (`wisedb-model`) | Key encoding, schemas, catalog; `ModelStore`: relational (+ secondary index), wide-column, document, sab transaction mein; vectors + exact top-k search; HNSW graph (`Hnsw`, `FlatIndex`), `ModelDb`/`ModelTxn` se transactional ANN search, hybrid (filter + vector) query |
 | Command layer (`wisedb-lang`) | `Op` enum, language TOML (command words tum bharte ho), generic parser |
 | Executor (`wisedb-exec`) | `Executor::execute(session, op)`: auto-commit ya `Begin`/`Commit`, planner, exact/ANN/hybrid `Nearest` |
+| Server + CLI (`wisedb-server`, `wisedb-cli`) | gRPC `Execute(text)`, sessions, REPL: `wisedb-server --data d1 --lang <file>`, `wisedb-cli --lang <file>` |
 | Compaction | L0 -> L1 (sorted, non-overlapping), tombstones drop, atomic manifest edit |
 
 Query layer aage ke hisse hain.

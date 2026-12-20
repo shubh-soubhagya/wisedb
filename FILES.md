@@ -119,6 +119,12 @@ Docs intent ke hisaab se folders mein baante gaye hain. Index: [docs/README.md](
 | [docs/concepts/executor.md](docs/concepts/executor.md) | Executor concept. | Docs. |
 | [docs/daily-log/day-22-executor.md](docs/daily-log/day-22-executor.md) | Day 22 record. | Roz ka record. |
 | [docs/decisions/0020-executor.md](docs/decisions/0020-executor.md) | Day 22 faisle. | Docs. |
+| [proto/wisedb.proto](proto/wisedb.proto) | Day 23: gRPC contract. | Config. |
+| [crates/wisedb-server/](crates/wisedb-server/) | Day 23: gRPC server (src/{lib,service,convert,main}.rs, build.rs, tests/grpc.rs). | Code. |
+| [crates/wisedb-cli/](crates/wisedb-cli/) | Day 23: rustyline REPL (src/main.rs). | Code. |
+| [docs/concepts/server-cli.md](docs/concepts/server-cli.md) | Server/CLI concept. | Docs. |
+| [docs/daily-log/day-23-server-cli.md](docs/daily-log/day-23-server-cli.md) | Day 23 record. | Roz ka record. |
+| [docs/decisions/0021-server-cli.md](docs/decisions/0021-server-cli.md) | Day 23 faisle. | Docs. |
 | [docs/concepts/hybrid-query.md](docs/concepts/hybrid-query.md) | Hybrid query concept. | Docs. |
 | [docs/daily-log/day-20-hybrid-query.md](docs/daily-log/day-20-hybrid-query.md) | Day 20 record. | Roz ka record. |
 | [docs/decisions/0018-hybrid-query.md](docs/decisions/0018-hybrid-query.md) | Day 20 faisle. | Docs. |

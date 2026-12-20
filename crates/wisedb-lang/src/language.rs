@@ -606,4 +606,14 @@ impl Language {
             _ => a == b,
         }
     }
+
+    /// REPL ke liye: kya `text` ka aakhri token statement ka ant hai (statement poora likha gaya)?
+    /// Lex error (jaise khuli quote) ya khaali text = abhi poora nahi: aur lines chahiye.
+    pub fn is_complete(&self, text: &str) -> bool {
+        self.lexer
+            .lex(text)
+            .ok()
+            .and_then(|t| t.last().map(|l| l.tok == self.statement_end))
+            .unwrap_or(false)
+    }
 }
