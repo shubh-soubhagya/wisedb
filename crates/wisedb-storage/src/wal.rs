@@ -66,7 +66,8 @@ pub enum WalRecord {
 /// sach mein disk par pahunchao", jo bahut dheema hai (milliseconds). Jitni
 /// kam baar sync karoge, utna tez, par power cut par utne zyada akhri writes
 /// kho sakte hain.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SyncMode {
     /// Har append ke baad sync. Sabse surakshit, sabse dheema: ack hua matlab disk par hai.
     EveryWrite,

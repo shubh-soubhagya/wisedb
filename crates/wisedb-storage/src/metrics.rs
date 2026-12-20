@@ -1,0 +1,115 @@
+//! Simple counters: engine ke andar kya ho raha hai, bina kisi metrics library ke.
+//!
+//! Counters `AtomicU64` hain (`Relaxed`: sirf ginti, kisi aur data ka order inpar nirbhar nahi). `Db::metrics()` ek
+//! `MetricsSnapshot` deta hai jo plain numbers hai; do snapshots ka farq "is dauran kya hua" batata hai.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Live counters (andar ke).
+#[derive(Debug, Default)]
+pub(crate) struct Metrics {
+    pub puts: AtomicU64,
+    pub deletes: AtomicU64,
+    pub batches: AtomicU64,
+    pub batch_ops: AtomicU64,
+    pub gets: AtomicU64,
+    pub get_hits: AtomicU64,
+    pub scans: AtomicU64,
+    pub flushes: AtomicU64,
+    pub compactions: AtomicU64,
+    pub bloom_checks: AtomicU64,
+    pub bloom_skips: AtomicU64,
+}
+
+impl Metrics {
+    // Ek counter badhao.
+    pub(crate) fn inc(counter: &AtomicU64) {
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn add(counter: &AtomicU64, n: u64) {
+        counter.fetch_add(n, Ordering::Relaxed);
+    }
+
+    fn load(counter: &AtomicU64) -> u64 {
+        counter.load(Ordering::Relaxed)
+    }
+
+    // Snapshot; cache aur group commit ke numbers `Db` bharta hai.
+    pub(crate) fn snapshot(&self) -> MetricsSnapshot {
+        MetricsSnapshot {
+            puts: Self::load(&self.puts),
+            deletes: Self::load(&self.deletes),
+            batches: Self::load(&self.batches),
+            batch_ops: Self::load(&self.batch_ops),
+            gets: Self::load(&self.gets),
+            get_hits: Self::load(&self.get_hits),
+            scans: Self::load(&self.scans),
+            flushes: Self::load(&self.flushes),
+            compactions: Self::load(&self.compactions),
+            bloom_checks: Self::load(&self.bloom_checks),
+            bloom_skips: Self::load(&self.bloom_skips),
+            block_cache_hits: 0,
+            block_cache_misses: 0,
+            group_syncs: 0,
+        }
+    }
+}
+
+/// Ek waqt par counters ki tasveer.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MetricsSnapshot {
+    /// `put` calls.
+    pub puts: u64,
+    /// `delete` calls.
+    pub deletes: u64,
+    /// `write_batch` calls (khaali batch nahi gine jaate).
+    pub batches: u64,
+    /// Batches ke andar kul operations.
+    pub batch_ops: u64,
+    /// `get` calls.
+    pub gets: u64,
+    /// `get` jinhe value mili.
+    pub get_hits: u64,
+    /// `scan` calls.
+    pub scans: u64,
+    /// MemTable se SSTable flush kitne hue.
+    pub flushes: u64,
+    /// Compactions kitne hue.
+    pub compactions: u64,
+    /// SSTable `get` mein Bloom filter kitni baar dekha gaya.
+    pub bloom_checks: u64,
+    /// Un mein se kitni baar filter ne "is table mein nahi hai" kaha (disk read bacha).
+    pub bloom_skips: u64,
+    /// Block cache hits.
+    pub block_cache_hits: u64,
+    /// Block cache misses (disk se padhna pada).
+    pub block_cache_misses: u64,
+    /// Group commit ke `sync_all` kitne chale.
+    pub group_syncs: u64,
+}
+
+impl std::fmt::Display for MetricsSnapshot {
+    // Ek line mein: logs/CLI ke liye.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "puts={} deletes={} batches={} batch_ops={} gets={} get_hits={} scans={} flushes={} compactions={} \
+             bloom_checks={} bloom_skips={} cache_hits={} cache_misses={} group_syncs={}",
+            self.puts,
+            self.deletes,
+            self.batches,
+            self.batch_ops,
+            self.gets,
+            self.get_hits,
+            self.scans,
+            self.flushes,
+            self.compactions,
+            self.bloom_checks,
+            self.bloom_skips,
+            self.block_cache_hits,
+            self.block_cache_misses,
+            self.group_syncs,
+        )
+    }
+}

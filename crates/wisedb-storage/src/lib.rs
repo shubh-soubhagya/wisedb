@@ -5,6 +5,7 @@ mod batch;
 mod bloom;
 mod cache;
 mod codec;
+mod config;
 mod db;
 mod engine;
 mod error;
@@ -13,6 +14,7 @@ mod fsutil;
 mod manifest;
 mod memtable;
 mod merge;
+mod metrics;
 mod mvcc;
 mod sstable;
 mod sstable_reader;
@@ -31,6 +33,7 @@ pub use error::{Result, StorageError};
 pub use filter::{CompactionFilter, CompactionSession};
 pub use memtable::{Entry, MemTable, MemTableCursor};
 pub use merge::{EntryResult, MergeIterator};
+pub use metrics::MetricsSnapshot;
 pub use mvcc::{decode_key, encode_key, MvccDb, MvccEngine, Ts};
 pub use sstable::{
     write_memtable, write_memtable_with, BlockMeta, SsTableBuilder, SsTableInfo, SsTableOptions,

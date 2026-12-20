@@ -1,0 +1,28 @@
+# WiseDB storage config (example). Saari keys optional: na likho to default.
+# Load: `DbOptions::from_toml_file("wisedb.toml")?` phir `Db::open_with_options(dir, options)`.
+# Anjaani key (typo) error hai, chupchaap ignore nahi hoti.
+
+# MemTable itne bytes (key+value) ka ho jaaye to freeze + flush. Default 4 MiB.
+memtable_size_limit = 4194304
+
+# Flush ka intezaar karte kitne frozen MemTables; isse zyada par naye writes ruk jaate hain. Kam se kam 1.
+max_immutables = 2
+
+# Decoded data blocks ka shared cache (bytes). 0 = band. Default 32 MiB.
+block_cache_bytes = 33554432
+
+# L0 mein itne se zyada tables ho jaayein to L0 -> L1 compaction. Kam se kam 1.
+l0_compaction_trigger = 4
+
+# Compaction ki output files ka lakshya size (bytes). Default 8 MiB.
+target_file_size = 8388608
+
+# WAL sync: "every_write" (sabse surakshit, group commit ke saath), { every_n = 1000 } (tez; process crash par
+# bhi aakhri N-1 writes ja sakte hain), ya "os_decides" (sabse tez, kabhi fsync nahi).
+sync_mode = "every_write"
+
+[sstable]
+# Data block ka size (bytes), 64 se 16 MiB. Default 4096.
+block_size = 4096
+# Bloom filter bits per key. 0 = band. Default 10 (~1% false positive).
+bloom_bits_per_key = 10

@@ -19,6 +19,7 @@
 //! Ek `MvccDb` par ek hi `TxnManager` banao (dusra manager ts aur conflicts ek doosre ke nahi dekhega).
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use bytes::Bytes;
@@ -101,11 +102,43 @@ impl State {
     }
 }
 
+/// Transactions ke counters ki tasveer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TxnStats {
+    /// Shuru hue transactions (snapshots samet).
+    pub begun: u64,
+    /// Safal commits jinhone kuch likha.
+    pub commits: u64,
+    /// Read-only commits (kuch nahi likha).
+    pub read_only_commits: u64,
+    /// Write conflict se fail hue commits.
+    pub conflicts: u64,
+    /// Rollback ya bina commit ke drop hue.
+    pub rollbacks: u64,
+}
+
+// Live counters (Relaxed: sirf ginti).
+#[derive(Debug, Default)]
+struct Counters {
+    begun: AtomicU64,
+    commits: AtomicU64,
+    read_only_commits: AtomicU64,
+    conflicts: AtomicU64,
+    rollbacks: AtomicU64,
+}
+
+impl Counters {
+    fn inc(counter: &AtomicU64) {
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// Transactions ka manager: ts baantta hai aur conflicts pakadta hai.
 #[derive(Debug)]
 pub struct TxnManager {
     engine: Arc<MvccDb>,
     state: Mutex<State>,
+    counters: Counters,
 }
 
 impl TxnManager {
@@ -122,6 +155,7 @@ impl TxnManager {
         };
         Ok(Arc::new(Self {
             engine,
+            counters: Counters::default(),
             state: Mutex::new(State {
                 last_committed: last,
                 recent: HashMap::new(),
@@ -139,6 +173,7 @@ impl TxnManager {
     /// Naya transaction shuru karta hai. Snapshot = ab tak ke saare committed writes.
     pub fn begin(self: &Arc<Self>) -> Txn {
         let mut state = self.lock();
+        Counters::inc(&self.counters.begun);
         let read_ts = state.last_committed;
         *state.active.entry(read_ts).or_insert(0) += 1;
         // Naya read_ts hamesha >= purana watermark (last_committed peeche nahi jaata), isliye watermark monotonic rehta hai.
@@ -160,6 +195,18 @@ impl TxnManager {
     /// Lambi padhai ke dauran compaction chale to bhi snapshot ko apne purane versions milte rehte hain.
     pub fn snapshot(self: &Arc<Self>) -> Snapshot {
         Snapshot { txn: self.begin() }
+    }
+
+    /// Counters ki tasveer (commits, conflicts, rollbacks).
+    pub fn stats(&self) -> TxnStats {
+        let c = &self.counters;
+        TxnStats {
+            begun: c.begun.load(Ordering::Relaxed),
+            commits: c.commits.load(Ordering::Relaxed),
+            read_only_commits: c.read_only_commits.load(Ordering::Relaxed),
+            conflicts: c.conflicts.load(Ordering::Relaxed),
+            rollbacks: c.rollbacks.load(Ordering::Relaxed),
+        }
     }
 
     /// Aakhri committed ts.
@@ -234,12 +281,18 @@ impl Txn {
         self.finished = true;
 
         let result = if self.writes.is_empty() {
+            Counters::inc(&manager.counters.read_only_commits);
             Ok(self.read_ts)
         } else if self
             .writes
             .keys()
             .any(|key| state.recent.get(key).is_some_and(|&ts| ts > read_ts))
         {
+            Counters::inc(&manager.counters.conflicts);
+            tracing::debug!(
+                read_ts,
+                "commit conflict: kisi aur ne likhi key commit kar di"
+            );
             Err(TxnError::Conflict)
         } else {
             let commit_ts = state.last_committed + 1;
@@ -263,6 +316,7 @@ impl Txn {
                     }
                     state.log.push_back((commit_ts, keys));
                     state.last_committed = commit_ts;
+                    Counters::inc(&manager.counters.commits);
                     Ok(Ts(commit_ts))
                 }
                 Err(e) => Err(TxnError::Storage(e)),
@@ -314,6 +368,7 @@ impl Drop for Txn {
     // Commit/rollback na hua ho to bhi chalte transactions ki list se hatao, warna conflict history kabhi saaf nahi hoti.
     fn drop(&mut self) {
         if !self.finished {
+            Counters::inc(&self.manager.counters.rollbacks);
             let mut state = self.manager.lock();
             state.finish(self.read_ts.0);
             self.manager.engine.set_gc_watermark(Ts(state.watermark()));
@@ -789,6 +844,33 @@ mod tests {
         assert_eq!(mgr.begin().get(b"a").unwrap(), Some(b("old")));
         // "k" ke dono version (Put aur tombstone) gaye, baaki do bache.
         assert_eq!(raw_versions(&mgr), 2);
+    }
+
+    // Counters: commits, conflicts, rollbacks, read-only.
+    #[test]
+    fn stats_count_commits_conflicts_and_rollbacks() {
+        let dir = tempdir().unwrap();
+        let mgr = open(&dir);
+        set(&mgr, "k", "1");
+        let mut a = mgr.begin();
+        let mut c = mgr.begin();
+        a.put(b"k", b"a").unwrap();
+        c.put(b"k", b"c").unwrap();
+        a.commit().unwrap();
+        assert!(matches!(c.commit(), Err(TxnError::Conflict)));
+        mgr.begin().rollback();
+        mgr.begin().commit().unwrap();
+        drop(mgr.begin());
+        assert_eq!(
+            mgr.stats(),
+            TxnStats {
+                begun: 6,
+                commits: 2,
+                read_only_commits: 1,
+                conflicts: 1,
+                rollbacks: 2,
+            }
+        );
     }
 
     // Model: 3 slots, random begin/put/delete/get/commit/rollback ek thread se interleave. Model SI ke niyam

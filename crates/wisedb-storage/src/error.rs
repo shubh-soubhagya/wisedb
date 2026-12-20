@@ -20,6 +20,10 @@ pub enum StorageError {
     /// WAL record ka checksum galat). Ye "crash ka adhoora aakhri record" nahi hai.
     #[error("data corruption: {0}")]
     Corruption(String),
+
+    /// Config galat hai (TOML parse nahi hua, anjaani key, ya value ki seema se bahar).
+    #[error("invalid config: {0}")]
+    InvalidConfig(String),
 }
 
 /// Storage layer ka standard `Result`: har function `Result<T>` likh sakta hai, error type baar-baar nahi.
