@@ -10,8 +10,10 @@ pub mod pb {
 pub mod cluster;
 pub mod convert;
 mod service;
+pub mod sessions;
 pub mod transport;
 
 pub use cluster::ClusterBackend;
 pub use service::{WiseDbServer, WiseDbService};
+pub use sessions::SessionLimits;
 pub use transport::GrpcTransport;

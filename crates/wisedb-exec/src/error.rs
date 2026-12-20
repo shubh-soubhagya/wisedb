@@ -40,5 +40,23 @@ pub enum ExecError {
     TransactionOpen,
 }
 
+impl ExecError {
+    /// Kya ye error **is node ke apne mahaul** ka hai (disk/IO/corruption, ya node-local conflict) na ki command ka
+    /// deterministic galat hona? Replicated apply mein ye fark jaan-leva hai: command ki galti (row exists, type
+    /// mismatch) har node par wahi hogi, isliye entry "apply" maani ja sakti hai; par disk error sirf ek node par
+    /// hota hai, use "command fail" maan lene se wo node write chhod deta aur replicas hamesha ke liye alag ho jaate.
+    /// Aise error par node ko ruk jaana chahiye (fail-stop).
+    pub fn is_node_local(&self) -> bool {
+        use wisedb_model::ModelError;
+        use wisedb_txn::TxnError;
+        match self {
+            // Storage (IO/corruption) ya conflict: dono node-local.
+            Self::Txn(TxnError::Storage(_) | TxnError::Conflict)
+            | Self::Model(ModelError::Txn(TxnError::Storage(_) | TxnError::Conflict)) => true,
+            _ => false,
+        }
+    }
+}
+
 /// Executor ka `Result`.
 pub type Result<T> = std::result::Result<T, ExecError>;

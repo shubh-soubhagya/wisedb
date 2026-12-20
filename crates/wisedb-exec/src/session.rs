@@ -10,12 +10,29 @@ pub struct Session {
     pub(crate) txn: Option<ModelTxn>,
     /// Abhi ka consistency level (single-node mein sirf yaad rakha jaata hai, sab strong hai; cluster mein asli asar server ke `ClusterBackend` mein).
     pub consistency: Option<Consistency>,
+    // `Begin` kab hua (txn khuli ho tabhi maayne rakhta hai).
+    pub(crate) txn_started: Option<std::time::Instant>,
 }
 
 impl Session {
     /// Naya khaali session (auto-commit).
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Khuli transaction kitni purani hai (`None` = koi transaction nahi). Server isse bhaage hue clients ki
+    /// transactions pakadta hai: khuli txn GC watermark rokti hai, purane versions nahi hatte.
+    pub fn txn_age(&self) -> Option<std::time::Duration> {
+        self.txn.as_ref()?;
+        self.txn_started.map(|t| t.elapsed())
+    }
+
+    /// Khuli transaction (agar hai) rollback karo, user ke bina. Server ka timeout isse chalata hai.
+    pub fn abort_transaction(&mut self) {
+        if let Some(txn) = self.txn.take() {
+            txn.rollback();
+        }
+        self.txn_started = None;
     }
 
     /// Kya transaction khuli hai?

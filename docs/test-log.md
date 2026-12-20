@@ -18,11 +18,12 @@ Har din ke baad ye sab chalaya gaya: `cargo fmt --all`, `cargo clippy --workspac
 | wisedb-model `hybrid` | 7 (1 ignored: latency) |
 | wisedb-model `store` | 7 |
 | wisedb-model `vector` | 6 (1 ignored: brute-force speed) |
-| wisedb-lang `lang` | 13 |
-| wisedb-server `grpc` | 5 |
+| wisedb-lang `lang` | 18 |
+| wisedb-server `grpc` | 8 |
 | wisedb-server `cluster` | 2 |
 | wisedb-raft `cluster` | 9 |
 | wisedb-bench `smoke` | 1 |
+| wisedb-raft `failstop` | 2 |
 | wisedb-exec `exec` | 10 |
 
 ## Din ke hisaab se (naye tests)
@@ -41,6 +42,7 @@ Har din ke baad ye sab chalaya gaya: `cargo fmt --all`, `cargo clippy --workspac
 | 18 | hnsw 10 | backlink banana band -> 7/10 fail |
 | 19 | ann 5 + 1 unit | n/a (checkpoint neeche) |
 | 21 | lang 12 | `not` ka handling band -> 3 fail |
+| 31 | raft failstop 2, lang +5 (depth/size), server grpc +3 (session expiry) | apply mein `is_node_local` check band -> failstop fail (pehle test hollow tha, theek kiya); reaper sweep band -> 2 expiry tests fail; depth: fix se pehle STATUS_STACK_OVERFLOW |
 | 28 | bench smoke 1 | n/a (bench/demo naapte hain, mutation lagu nahi) |
 | 27 | raft cluster +1 (chaos: kill + partition, 3 seeds) | `read_barrier` hamesha `Ok` -> chaos fail (stale node ne acked writes miss ki) |
 | 26 | raft cluster +2 (strong barrier, partitioned old leader) | `read_barrier` hamesha `Ok` -> dono naye tests fail |

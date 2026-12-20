@@ -33,7 +33,7 @@ Aapki language file `lang/wisedb.lang.toml` ek khaali template hai (42 `{{...}}`
 cargo run --release -p wisedb-bench --bin demo
 cargo run --release -p wisedb-bench --bin bench
 
-# server + CLI (do terminal)
+# server + CLI (do terminal); optional: --session-idle-secs 300 --txn-max-secs 300
 cargo run --release -p wisedb-server -- --data data1 --lang lang/test.lang.toml
 cargo run --release -p wisedb-cli -- --lang lang/test.lang.toml            # REPL; script: -f file
 
@@ -45,6 +45,7 @@ Phir REPL mein, jaise: `kw_make kw_tbl users ( id t_int, name t_text ) kw_key ( 
 
 ## Maloom limits
 
+- Production se pehle ka kaam: [docs/production-gaps.md](docs/production-gaps.md) (P0 ho chuka: apply fail-stop, parser depth limit, session expiry).
 - Cluster membership fixed (node jodna/hatana nahi); Raft RPC par TLS/auth nahi; cluster mode mein transaction ke andar read nahi.
 - Cluster mein ~43 sequential writes/s (3 nodes par fsync); single node ~340 autocommit writes/s, ~15k rows/s batch mein.
 - HNSW graph persist nahi hota: restart ke baad pehli query par dobara banta hai (10k x 32d par ~4 s, 100k par minutes).

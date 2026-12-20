@@ -62,6 +62,7 @@ impl Executor {
                     return Err(ExecError::TransactionOpen);
                 }
                 session.txn = Some(self.db.begin());
+                session.txn_started = Some(std::time::Instant::now());
                 Ok(QueryResult::Ok)
             }
             Op::Commit => {

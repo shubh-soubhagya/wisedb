@@ -11,11 +11,11 @@ use wisedb_exec::Executor;
 use wisedb_lang::Language;
 use wisedb_model::ModelDb;
 use wisedb_raft::{NodeOptions, RaftNode, Transport};
-use wisedb_server::{GrpcTransport, WiseDbServer, WiseDbService};
+use wisedb_server::{GrpcTransport, SessionLimits, WiseDbServer, WiseDbService};
 use wisedb_storage::MvccDb;
 use wisedb_txn::TxnManager;
 
-const USAGE: &str = "use: wisedb-server --data <dir> [--addr 127.0.0.1:7878] [--lang <file.lang.toml>] [--id N --peers 1=host:port,2=host:port,...]";
+const USAGE: &str = "use: wisedb-server --data <dir> [--addr 127.0.0.1:7878] [--lang <file.lang.toml>] [--id N --peers 1=host:port,2=host:port,...] [--session-idle-secs 300] [--txn-max-secs 300]";
 
 // Chhota flag parser (bahari crate ki zaroorat nahi): `--naam value` jodiyan.
 fn arg(args: &[String], name: &str) -> Option<String> {
@@ -76,12 +76,27 @@ fn run() -> Result<(), String> {
     let mgr = TxnManager::open(Arc::new(engine)).map_err(|e| e.to_string())?;
     let exec = Arc::new(Executor::new(ModelDb::new(mgr)));
     let addr = addr.parse().map_err(|e| format!("addr: {e}"))?;
+    // Session seemayein: gayab client ki khuli transaction GC rokti hai, isliye idle TTL aur txn ki adhiktam umar.
+    let secs = |name: &str, default: u64| -> Result<std::time::Duration, String> {
+        match arg(&args, name) {
+            None => Ok(std::time::Duration::from_secs(default)),
+            Some(v) => match v.parse::<u64>() {
+                Ok(n) if n > 0 => Ok(std::time::Duration::from_secs(n)),
+                _ => Err(format!("{name}: 1 ya zyada seconds chahiye")),
+            },
+        }
+    };
+    let limits = SessionLimits {
+        idle_ttl: secs("--session-idle-secs", 300)?,
+        max_txn_age: secs("--txn-max-secs", 300)?,
+    };
     let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
     rt.block_on(async move {
         let svc = match cluster {
-            None => WiseDbService::new(
+            None => WiseDbService::with_limits(
                 Arc::try_unwrap(lang).map_err(|_| "lang shared".to_string())?,
                 Arc::try_unwrap(exec).map_err(|_| "exec shared".to_string())?,
+                limits,
             ),
             Some((id, peers)) => {
                 let transport: Arc<dyn Transport> = Arc::new(GrpcTransport::new());
@@ -106,7 +121,7 @@ fn run() -> Result<(), String> {
                         }
                     });
                 }
-                WiseDbService::clustered(lang, exec, node)
+                WiseDbService::clustered_with_limits(lang, exec, node, limits)
             }
         };
         println!(
