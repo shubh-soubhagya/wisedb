@@ -31,6 +31,8 @@ fn users() -> TableSchema {
         partition_key: vec![],
         clustering_key: vec![],
         vector_cols: vec![],
+        indexes: vec![],
+        clustering_desc: vec![],
     }
 }
 

@@ -17,6 +17,7 @@ fn txn_signatures_are_frozen() {
 
     let _: fn(&Txn) -> Ts = Txn::read_ts;
     let _: fn(&Txn, &[u8]) -> TxnResult<Option<Bytes>> = Txn::get;
+    let _: for<'a> fn(&'a Txn, &[u8], &[u8]) -> TxnResult<SnapshotScan<'a>> = Txn::scan;
     let _: fn(&mut Txn, &[u8], &[u8]) -> TxnResult<()> = Txn::put;
     let _: fn(&mut Txn, &[u8]) -> TxnResult<()> = Txn::delete;
     let _: fn(Txn) -> TxnResult<Ts> = Txn::commit;

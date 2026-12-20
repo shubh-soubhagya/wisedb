@@ -2,7 +2,7 @@
 
 Rust mein bana ek hybrid multi-model database (learning project). Abhi storage engine (LSM tree) ban raha hai.
 
-## Status (Day 15)
+## Status (Day 16)
 
 | Hissa | Kya hai |
 |---|---|
@@ -16,7 +16,7 @@ Rust mein bana ek hybrid multi-model database (learning project). Abhi storage e
 | Snapshots + GC | `TxnManager::snapshot()`, watermark se purane versions compaction mein hatte hain |
 | Performance | Group commit, block cache, EveryN buffering, criterion benchmarks |
 | Config + metrics | `DbOptions` TOML se (`wisedb.example.toml`), `tracing` logs, `Db::metrics()` counters |
-| Data model (`wisedb-model`) | Order-preserving key encoding, key scheme, schemas, transactional catalog |
+| Data model (`wisedb-model`) | Key encoding, schemas, catalog; `ModelStore`: relational (+ secondary index), wide-column, document, sab transaction mein |
 | Compaction | L0 -> L1 (sorted, non-overlapping), tombstones drop, atomic manifest edit |
 
 Query layer aage ke hisse hain.

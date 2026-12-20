@@ -9,6 +9,7 @@ pub mod encoding;
 pub mod error;
 pub mod keys;
 pub mod schema;
+pub mod store;
 
 pub use catalog::Catalog;
 pub use datum::Datum;
@@ -16,4 +17,5 @@ pub use encoding::{
     decode_datum, decode_key, encode_datum, encode_key, encode_key_datum, SortOrder,
 };
 pub use error::{ModelError, Result};
-pub use schema::{ColType, ColumnDef, DataModel, Metric, TableSchema, VectorColDef};
+pub use schema::{ColType, ColumnDef, DataModel, IndexDef, Metric, TableSchema, VectorColDef};
+pub use store::{ModelStore, WideRow};
