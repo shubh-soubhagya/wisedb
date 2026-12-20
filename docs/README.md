@@ -70,6 +70,7 @@ Repo ki har file ka kaam [../FILES.md](../FILES.md) mein hai. Har din ke test co
 - [day-23-server-cli.md](daily-log/day-23-server-cli.md)
 - [day-24-25-raft.md](daily-log/day-24-25-raft.md)
 - [day-26-consistency.md](daily-log/day-26-consistency.md)
+- [day-27-chaos.md](daily-log/day-27-chaos.md)
 
 ### decisions/
 - [0001-crate-name-wisedb-storage.md](decisions/0001-crate-name-wisedb-storage.md)

@@ -466,3 +466,152 @@ async fn partitioned_old_leader_is_stale_for_eventual_and_refused_for_strong() {
         .expect("barrier atak gaya");
     assert!(t.is_err(), "kata hua purana leader STRONG read de gaya");
 }
+
+// ---- Day 27: chaos
+// Chhota deterministic random (seed se): failure dobara chalane ke liye seed print hota hai.
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+}
+
+// Is member ki local table ke saare id (table abhi apply na hui ho to khaali).
+fn local_ids(c: &Cluster, id: u64) -> std::collections::BTreeSet<i64> {
+    let op = c.lang.parse("kw_get id kw_from t;").unwrap();
+    match c.member(id).exec.execute(&mut Session::new(), op) {
+        Ok(QueryResult::Rows { rows, .. }) => rows
+            .into_iter()
+            .filter_map(|r| match r.first() {
+                Some(Datum::Int(i)) => Some(*i),
+                _ => None,
+            })
+            .collect(),
+        _ => Default::default(),
+    }
+}
+
+async fn chaos_once(seed: u64) {
+    let mut rng = Rng(seed);
+    let mut c = Cluster::new(3, fast_opts()).await;
+    c.write(CREATE).await;
+    let mut acked: std::collections::BTreeSet<i64> = Default::default(); // jin ka Ok mila
+    let mut maybe: std::collections::BTreeSet<i64> = Default::default(); // timeout/error: laga ya nahi, pata nahi
+    let mut next_id = 0i64;
+    // Ek waqt mein sirf ek node kharab (isolated ya band) = majority hamesha zinda.
+    let mut fault: Option<(u64, bool)> = None; // (node, was_killed)
+    for round in 0..10 {
+        // fault badlo: kharab ho to theek karo, warna ek node kharab karo
+        match fault.take() {
+            Some((id, true)) => c.restart(id).await,
+            Some((id, false)) => {
+                let a = c.member(id).addr.clone();
+                c.net.isolated.lock().unwrap().remove(&a);
+            }
+            None => {
+                let id = 1 + rng.next() % 3;
+                if rng.next().is_multiple_of(2) {
+                    c.kill(id).await;
+                    fault = Some((id, true));
+                } else {
+                    let a = c.member(id).addr.clone();
+                    c.net.isolated.lock().unwrap().insert(a);
+                    fault = Some((id, false));
+                }
+            }
+        }
+        // is round ke writes: koi bhi zinda member ko (leader na ho to NotLeader, kata leader to timeout)
+        for _ in 0..6 {
+            let up: Vec<u64> = c
+                .members
+                .iter()
+                .filter(|m| c.is_up(m))
+                .map(|m| m.id)
+                .collect();
+            // Zyada-tar jo node khud ko leader maanta ho (kata hua purana leader bhi, jo timeout dega); warna random.
+            let leaders: Vec<u64> = up
+                .iter()
+                .copied()
+                .filter(|i| c.member(*i).node.is_leader())
+                .collect();
+            let pool = if leaders.is_empty() { &up } else { &leaders };
+            let target = pool[(rng.next() % pool.len() as u64) as usize];
+            let id = next_id;
+            next_id += 1;
+            let ops = c.ops(&format!("kw_put t ( id, v ) kw_rows ({id}, 'v{id}');"));
+            let node = Arc::clone(&c.member(target).node);
+            match tokio::time::timeout(Duration::from_secs(4), node.propose(ops)).await {
+                Ok(Ok(r)) if r.error.is_none() => {
+                    acked.insert(id);
+                }
+                Ok(Err(ProposeError::NotLeader { .. })) => {} // saaf inkaar: pakka nahi laga
+                _ => {
+                    maybe.insert(id);
+                }
+            }
+        }
+        // Linearizability: jis node ka STRONG barrier paas ho, wo har acked id dekhe.
+        for m in c.members.iter().filter(|m| c.is_up(m)) {
+            let b = tokio::time::timeout(Duration::from_secs(5), m.node.read_barrier()).await;
+            if let Ok(Ok(())) = b {
+                let have = local_ids(&c, m.id);
+                let missing: Vec<_> = acked.difference(&have).collect();
+                assert!(
+                    missing.is_empty(),
+                    "seed {seed} round {round}: node {} ka STRONG read acked writes {missing:?} nahi dekh paya",
+                    m.id
+                );
+            }
+        }
+    }
+    // sab theek karo
+    match fault.take() {
+        Some((id, true)) => c.restart(id).await,
+        Some((id, false)) => {
+            let a = c.member(id).addr.clone();
+            c.net.isolated.lock().unwrap().remove(&a);
+        }
+        None => {}
+    }
+    c.wait_leader().await;
+    c.write("kw_put t ( id, v ) kw_rows (1000000, 'end');")
+        .await;
+    acked.insert(1_000_000);
+    // teeno converge karein
+    let end = Instant::now() + Duration::from_secs(60);
+    loop {
+        let sets: Vec<_> = (1..=3).map(|i| local_ids(&c, i)).collect();
+        if sets[0] == sets[1] && sets[1] == sets[2] && acked.is_subset(&sets[0]) {
+            // koi anjaani row nahi: har row ya acked ya maybe
+            let extra: Vec<_> = sets[0]
+                .iter()
+                .filter(|i| !acked.contains(i) && !maybe.contains(i))
+                .collect();
+            assert!(extra.is_empty(), "seed {seed}: anjaani rows {extra:?}");
+            eprintln!(
+                "chaos seed {seed}: acked={} maybe={} final_rows={}",
+                acked.len(),
+                maybe.len(),
+                sets[0].len()
+            );
+            return;
+        }
+        assert!(
+            Instant::now() < end,
+            "seed {seed}: converge nahi hua; acked={} sets={:?}",
+            acked.len(),
+            sets.iter().map(|s| s.len()).collect::<Vec<_>>()
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn chaos_kill_and_partition_never_lose_acked_writes() {
+    for seed in [0x9E3779B97F4A7C15u64, 12345, 777] {
+        chaos_once(seed).await;
+    }
+}

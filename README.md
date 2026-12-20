@@ -2,7 +2,7 @@
 
 Rust mein bana ek hybrid multi-model database (learning project). Abhi storage engine (LSM tree) ban raha hai.
 
-## Status (Day 26)
+## Status (Day 27)
 
 | Hissa | Kya hai |
 |---|---|
