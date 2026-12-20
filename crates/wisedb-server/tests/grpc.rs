@@ -1,6 +1,7 @@
 //! gRPC end-to-end: asli TCP socket (127.0.0.1, free port) par server, generated client se baat.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use tempfile::TempDir;
 use tokio::net::TcpListener;
@@ -12,7 +13,7 @@ use wisedb_model::{Datum, ModelDb};
 use wisedb_server::convert::datum_from_pb;
 use wisedb_server::pb::wise_db_client::WiseDbClient;
 use wisedb_server::pb::{result_set::Kind, Consistency, ExecuteRequest, ExecuteResponse};
-use wisedb_server::{WiseDbServer, WiseDbService};
+use wisedb_server::{SessionLimits, WiseDbServer, WiseDbService};
 use wisedb_storage::MvccDb;
 use wisedb_txn::TxnManager;
 
@@ -22,10 +23,14 @@ struct Srv {
 }
 
 async fn start() -> Srv {
+    start_with(SessionLimits::default()).await
+}
+
+async fn start_with(limits: SessionLimits) -> Srv {
     let dir = TempDir::new().unwrap();
     let mgr = TxnManager::open(Arc::new(MvccDb::open(dir.path()).unwrap())).unwrap();
     let lang = Language::from_toml(include_str!("../../../lang/test.lang.toml")).unwrap();
-    let svc = WiseDbService::new(lang, Executor::new(ModelDb::new(mgr)));
+    let svc = WiseDbService::with_limits(lang, Executor::new(ModelDb::new(mgr)), limits);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(
@@ -220,4 +225,95 @@ async fn many_concurrent_clients() {
     }
     let r = exec(&mut c0, "", "kw_get id kw_from t;").await;
     assert_eq!(int_col(&r, 0).len(), 200);
+}
+
+// ---- Session expiry: gayab client ki khuli transaction ko server khud rollback karta hai.
+
+#[tokio::test]
+async fn idle_session_with_open_txn_is_expired_and_rolled_back() {
+    let mut s = start_with(SessionLimits {
+        idle_ttl: Duration::from_millis(200),
+        max_txn_age: Duration::from_secs(60),
+    })
+    .await;
+    exec(
+        &mut s.client,
+        "",
+        "kw_make kw_tbl t ( id t_int ) kw_key ( id );",
+    )
+    .await;
+    let r = exec(
+        &mut s.client,
+        "gayab",
+        "kw_begin; kw_put t ( id ) kw_rows (1);",
+    )
+    .await;
+    assert!(r.error.is_empty(), "{}", r.error);
+    // client gayab: koi request nahi; reaper ko session hatane ka waqt do
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    // session ab naya/khaali: purani txn nahi, to Commit error deta hai
+    let r = exec(&mut s.client, "gayab", "kw_commit;").await;
+    assert!(
+        !r.error.is_empty(),
+        "expire hue session ka commit chal gaya"
+    );
+    // aur uska adha likha hissa kahin nahi pahuncha
+    let r = exec(&mut s.client, "", "kw_get id kw_from t;").await;
+    assert!(r.error.is_empty());
+    assert!(r.results[0].rows.is_empty(), "rollback nahi hua");
+}
+
+#[tokio::test]
+async fn active_client_cannot_hold_a_transaction_open_forever() {
+    let mut s = start_with(SessionLimits {
+        idle_ttl: Duration::from_secs(60),
+        max_txn_age: Duration::from_millis(300),
+    })
+    .await;
+    exec(
+        &mut s.client,
+        "",
+        "kw_make kw_tbl t ( id t_int ) kw_key ( id );",
+    )
+    .await;
+    let r = exec(
+        &mut s.client,
+        "busy",
+        "kw_begin; kw_put t ( id ) kw_rows (1);",
+    )
+    .await;
+    assert!(r.error.is_empty(), "{}", r.error);
+    // session active rehta hai (idle nahi), par txn ki umar seema paar kar leti hai
+    for _ in 0..16 {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        exec(&mut s.client, "busy", "kw_kvget 'x';").await;
+    }
+    let r = exec(&mut s.client, "busy", "kw_commit;").await;
+    assert!(!r.error.is_empty(), "purani txn commit ho gayi");
+    let r = exec(&mut s.client, "", "kw_get id kw_from t;").await;
+    assert!(r.results[0].rows.is_empty(), "rollback nahi hua");
+}
+
+#[tokio::test]
+async fn quick_transaction_within_limits_still_commits() {
+    let mut s = start_with(SessionLimits {
+        idle_ttl: Duration::from_millis(500),
+        max_txn_age: Duration::from_secs(60),
+    })
+    .await;
+    exec(
+        &mut s.client,
+        "",
+        "kw_make kw_tbl t ( id t_int ) kw_key ( id );",
+    )
+    .await;
+    let r = exec(
+        &mut s.client,
+        "ok",
+        "kw_begin; kw_put t ( id ) kw_rows (1); kw_commit;",
+    )
+    .await;
+    assert!(r.error.is_empty(), "{}", r.error);
+    let r = exec(&mut s.client, "", "kw_get id kw_from t;").await;
+    assert_eq!(r.results[0].rows.len(), 1);
 }

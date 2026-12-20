@@ -10,7 +10,6 @@
 //!   - `EVENTUAL`: kisi bhi node ki local state, bina barrier (sasta, par purana data ho sakta hai).
 //! - Follower ko write mila to `leader_addr` ke saath error (forwarding v2 mein).
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use wisedb_exec::{Executor, QueryResult, Session};
@@ -19,12 +18,27 @@ use wisedb_raft::{ProposeError, RaftNode};
 
 use crate::convert::result_to_pb;
 use crate::pb::ExecuteResponse;
+use crate::sessions::{Reapable, SessionLimits, SessionTable};
 
 #[derive(Default)]
 struct ClusterSession {
     /// `Some` = `Begin` ho chuka, ops jama ho rahe hain.
     buffer: Option<Vec<Op>>,
+    /// `Begin` kab hua (buffer ki umar).
+    buffer_started: Option<std::time::Instant>,
     consistency: Option<Consistency>,
+}
+
+// Cluster mode mein buffer engine ki txn nahi pakadta (GC nahi rokta), par memory mein jama rehta hai: wahi seemayein.
+impl Reapable for tokio::sync::Mutex<ClusterSession> {
+    fn enforce_txn_age(&self, max: std::time::Duration) {
+        if let Ok(mut s) = self.try_lock() {
+            if s.buffer.is_some() && s.buffer_started.is_some_and(|t| t.elapsed() > max) {
+                s.buffer = None;
+                s.buffer_started = None;
+            }
+        }
+    }
 }
 
 /// Cluster mode ka backend.
@@ -32,7 +46,7 @@ pub struct ClusterBackend {
     lang: Arc<Language>,
     exec: Arc<Executor>,
     node: Arc<RaftNode>,
-    sessions: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<ClusterSession>>>>,
+    sessions: SessionTable<tokio::sync::Mutex<ClusterSession>>,
 }
 
 fn is_write(op: &Op) -> bool {
@@ -56,13 +70,23 @@ enum Stop {
 
 impl ClusterBackend {
     /// `node` ke upar.
-    pub fn new(lang: Arc<Language>, exec: Arc<Executor>, node: Arc<RaftNode>) -> Self {
+    pub fn new(
+        lang: Arc<Language>,
+        exec: Arc<Executor>,
+        node: Arc<RaftNode>,
+        limits: SessionLimits,
+    ) -> Self {
         Self {
             lang,
             exec,
             node,
-            sessions: Default::default(),
+            sessions: SessionTable::new(limits),
         }
+    }
+
+    /// Abhi kitne named sessions hain.
+    pub fn session_count(&self) -> usize {
+        self.sessions.len()
     }
 
     /// Raft node (RPC handler ke liye).
@@ -74,8 +98,7 @@ impl ClusterBackend {
         if id.is_empty() {
             return Default::default();
         }
-        let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        Arc::clone(map.entry(id.to_string()).or_default())
+        self.sessions.get_or_create(id, Default::default)
     }
 
     /// `text` ke statements chalao (service ke `run_text` jaisa contract: pehle poora parse, phir ek-ek).
@@ -157,6 +180,7 @@ impl ClusterBackend {
                     return Err(err("transaction pehle se khuli hai"));
                 }
                 s.buffer = Some(Vec::new());
+                s.buffer_started = Some(std::time::Instant::now());
                 Ok(vec![QueryResult::Ok])
             }
             Op::Rollback => {

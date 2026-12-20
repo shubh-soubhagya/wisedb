@@ -41,6 +41,10 @@ type M<T> = std::result::Result<T, Fail>;
 struct Cur<'a> {
     toks: &'a [Spanned],
     pos: usize,
+    // Parser ki apni recursion (NOT / bracket) abhi kitni gehri hai: stack overflow se bachne ke liye.
+    nest: usize,
+    // Abhi-abhi bane expression ke tree ki gehrai (har and/or/not +1, bracket +0).
+    depth: usize,
 }
 
 impl<'a> Cur<'a> {
@@ -207,31 +211,73 @@ impl Language {
     // ---- expression: not > and > or
     fn expr(&self, cur: &mut Cur<'_>) -> M<Expr> {
         let mut left = self.and_expr(cur)?;
+        let mut depth = cur.depth;
         while self.eat_seq(cur, &self.operators.or) {
-            left = Expr::Or(Box::new(left), Box::new(self.and_expr(cur)?));
+            let right = self.and_expr(cur)?;
+            depth = depth.max(cur.depth) + 1;
+            Self::check_depth(cur, depth)?;
+            left = Expr::Or(Box::new(left), Box::new(right));
         }
+        cur.depth = depth;
         Ok(left)
     }
     fn and_expr(&self, cur: &mut Cur<'_>) -> M<Expr> {
         let mut left = self.not_expr(cur)?;
+        let mut depth = cur.depth;
         while self.eat_seq(cur, &self.operators.and) {
-            left = Expr::And(Box::new(left), Box::new(self.not_expr(cur)?));
+            let right = self.not_expr(cur)?;
+            depth = depth.max(cur.depth) + 1;
+            Self::check_depth(cur, depth)?;
+            left = Expr::And(Box::new(left), Box::new(right));
         }
+        cur.depth = depth;
         Ok(left)
     }
     fn not_expr(&self, cur: &mut Cur<'_>) -> M<Expr> {
         if self.eat_seq(cur, &self.operators.not) {
-            return Ok(Expr::Not(Box::new(self.not_expr(cur)?)));
+            // Parser recursion bhi gini jaati hai (tree banne se PEHLE hi 100k `not` stack khaa jaate).
+            Self::enter(cur)?;
+            let inner = self.not_expr(cur);
+            cur.nest -= 1;
+            let inner = inner?;
+            cur.depth += 1;
+            Self::check_depth(cur, cur.depth)?;
+            return Ok(Expr::Not(Box::new(inner)));
         }
         self.primary(cur)
     }
+    // Recursion mein ek level andar: seema paar ho to error.
+    fn enter(cur: &mut Cur<'_>) -> M<()> {
+        cur.nest += 1;
+        if cur.nest > crate::MAX_EXPR_DEPTH {
+            return cur.fail(format!(
+                "expression bahut gehra (adhiktam {} level)",
+                crate::MAX_EXPR_DEPTH
+            ));
+        }
+        Ok(())
+    }
+    // Tree ki gehrai seema ke andar?
+    fn check_depth(cur: &Cur<'_>, depth: usize) -> M<()> {
+        if depth > crate::MAX_EXPR_DEPTH {
+            return cur.fail(format!(
+                "expression bahut gehra (adhiktam {} level)",
+                crate::MAX_EXPR_DEPTH
+            ));
+        }
+        Ok(())
+    }
     fn primary(&self, cur: &mut Cur<'_>) -> M<Expr> {
         if self.eat_seq(cur, &[Tok::Sym("(".into())]) {
-            let e = self.expr(cur)?;
+            Self::enter(cur)?;
+            let e = self.expr(cur);
+            cur.nest -= 1;
+            let e = e?;
             self.expect_seq(cur, &[Tok::Sym(")".into())])?;
             return Ok(e);
         }
         let col = self.ident(cur)?;
+        cur.depth = 1;
         let op = if self.eat_seq(cur, &self.operators.eq) {
             CmpOp::Eq
         } else if self.eat_seq(cur, &self.operators.lt) {
@@ -337,7 +383,12 @@ impl Language {
         let mut winners: Vec<(&Command, HashMap<String, Value>)> = Vec::new();
         let mut furthest: Option<Fail> = None;
         for cmd in &self.commands {
-            let mut cur = Cur { toks, pos: 0 };
+            let mut cur = Cur {
+                toks,
+                pos: 0,
+                nest: 0,
+                depth: 0,
+            };
             let mut caps = HashMap::new();
             let r = self
                 .match_nodes(cmd, &cmd.nodes, &mut cur, &mut caps)
@@ -570,6 +621,18 @@ impl Language {
 
     /// Text ke saare statements (statement_end se alag), khaali wale chhod kar.
     pub fn parse_script(&self, text: &str) -> Result<Vec<Op>> {
+        // Bahut bada text lex hone se pehle hi mana (memory/time).
+        if text.len() > crate::MAX_SCRIPT_BYTES {
+            return Err(LangError::Parse {
+                line: 1,
+                col: 1,
+                msg: format!(
+                    "text bahut bada hai ({} bytes, adhiktam {})",
+                    text.len(),
+                    crate::MAX_SCRIPT_BYTES
+                ),
+            });
+        }
         let toks = self.lexer.lex(text)?;
         let end_pos = toks.last().map_or((1, 1), |t| (t.line, t.col));
         let mut ops = Vec::new();

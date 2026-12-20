@@ -639,3 +639,84 @@ fn is_complete_tells_repl_when_to_send() {
     assert!(!l.is_complete("kw_kvput 'a;b' 'c"));
     assert!(l.is_complete("kw_kvput 'a;b' 'c';"));
 }
+
+// ---- Depth / size limits: hazaaron NOT / `(` / lambi and-chain se parser ya baad ka eval/drop/serde ka stack overflow nahi.
+
+// Chhote stack wale thread par chalao: overflow hota to poora test process abort hota (yahi bug tha).
+fn on_small_stack<F: FnOnce() + Send + 'static>(f: F) {
+    std::thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn(f)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn deeply_nested_not_is_rejected_not_crashed() {
+    on_small_stack(|| {
+        let l = test_lang();
+        let q = format!(
+            "kw_get id kw_from t kw_when {} id == 1;",
+            "kw_not ".repeat(100_000)
+        );
+        assert!(matches!(l.parse(&q), Err(LangError::Parse { .. })));
+    });
+}
+
+#[test]
+fn deeply_nested_parentheses_are_rejected_not_crashed() {
+    on_small_stack(|| {
+        let l = test_lang();
+        let q = format!(
+            "kw_get id kw_from t kw_when {}id == 1{};",
+            "( ".repeat(100_000),
+            " )".repeat(100_000)
+        );
+        assert!(matches!(l.parse(&q), Err(LangError::Parse { .. })));
+    });
+}
+
+#[test]
+fn very_long_and_chain_is_rejected_not_crashed() {
+    on_small_stack(|| {
+        let l = test_lang();
+        // `a and a and ...` left-deep tree banata hai: iska drop/eval/serde bhi gehra hota.
+        let q = format!(
+            "kw_get id kw_from t kw_when id == 1{};",
+            " kw_and id == 1".repeat(100_000)
+        );
+        assert!(matches!(l.parse(&q), Err(LangError::Parse { .. })));
+    });
+}
+
+#[test]
+fn reasonable_nesting_still_parses_and_survives_json_roundtrip() {
+    // Seema ke andar (limit 64) wala expression theek parse hota hai, aur Raft ke serde_json (recursion limit 128) se
+    // bhi guzarta hai, warna follower log entry deserialize na kar paata.
+    let l = test_lang();
+    let q = format!(
+        "kw_get id kw_from t kw_when {} id == 1;",
+        "kw_not ".repeat(wisedb_lang::MAX_EXPR_DEPTH - 1)
+    );
+    let op = l.parse(&q).unwrap();
+    let json = serde_json::to_vec(&vec![op.clone()]).unwrap();
+    let back: Vec<Op> = serde_json::from_slice(&json).unwrap();
+    assert_eq!(back, vec![op]);
+    // seema se zyada: mana
+    let q = format!(
+        "kw_get id kw_from t kw_when {} id == 1;",
+        "kw_not ".repeat(wisedb_lang::MAX_EXPR_DEPTH + 1)
+    );
+    assert!(l.parse(&q).is_err());
+}
+
+#[test]
+fn oversized_script_is_rejected_up_front() {
+    let l = test_lang();
+    let q = format!(
+        "kw_kvput 'k' '{}';",
+        "x".repeat(wisedb_lang::MAX_SCRIPT_BYTES)
+    );
+    assert!(matches!(l.parse_script(&q), Err(LangError::Parse { .. })));
+}

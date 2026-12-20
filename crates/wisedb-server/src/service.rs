@@ -1,6 +1,5 @@
 //! gRPC service: session table + text -> parse -> execute.
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use tonic::{Request, Response, Status};
@@ -12,6 +11,19 @@ use crate::cluster::ClusterBackend;
 use crate::convert::result_to_pb;
 use crate::pb::wise_db_server::WiseDb;
 use crate::pb::{self, ExecuteRequest, ExecuteResponse};
+use crate::sessions::{Reapable, SessionLimits, SessionTable};
+
+// Local mode ka session: std Mutex ke andar exec `Session`.
+impl Reapable for Mutex<Session> {
+    fn enforce_txn_age(&self, max: std::time::Duration) {
+        // Session abhi request ke paas ho (lock hua) to chhod do.
+        if let Ok(mut s) = self.try_lock() {
+            if s.txn_age().is_some_and(|a| a > max) {
+                s.abort_transaction();
+            }
+        }
+    }
+}
 
 /// tonic ka generated server wrapper (`WiseDbService` ko `tonic::transport::Server` mein lagane ke liye).
 pub type WiseDbServer = pb::wise_db_server::WiseDbServer<WiseDbService>;
@@ -25,7 +37,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 pub struct WiseDbService {
     lang: Arc<Language>,
     exec: Arc<Executor>,
-    sessions: Mutex<HashMap<String, Arc<Mutex<Session>>>>,
+    sessions: SessionTable<Mutex<Session>>,
     /// `Some` = cluster mode: writes Raft se, reads local (dekho `cluster`).
     cluster: Option<Arc<ClusterBackend>>,
 }
@@ -33,32 +45,51 @@ pub struct WiseDbService {
 impl WiseDbService {
     /// `lang` se text parse hoga, `exec` se chalega.
     pub fn new(lang: Language, exec: Executor) -> Self {
+        Self::with_limits(lang, exec, SessionLimits::default())
+    }
+
+    /// `new`, par apni session seemaon ke saath (idle TTL, txn ki adhiktam umar).
+    pub fn with_limits(lang: Language, exec: Executor, limits: SessionLimits) -> Self {
         Self {
             lang: Arc::new(lang),
             exec: Arc::new(exec),
-            sessions: Mutex::new(HashMap::new()),
+            sessions: SessionTable::new(limits),
             cluster: None,
         }
     }
 
     /// Cluster mode: `lang` aur `exec` wahi jo `node` ke state machine ke hain.
     pub fn clustered(lang: Arc<Language>, exec: Arc<Executor>, node: Arc<RaftNode>) -> Self {
+        Self::clustered_with_limits(lang, exec, node, SessionLimits::default())
+    }
+
+    /// `clustered`, par apni session seemaon ke saath.
+    pub fn clustered_with_limits(
+        lang: Arc<Language>,
+        exec: Arc<Executor>,
+        node: Arc<RaftNode>,
+        limits: SessionLimits,
+    ) -> Self {
         let backend = Arc::new(ClusterBackend::new(
             Arc::clone(&lang),
             Arc::clone(&exec),
             node,
+            limits,
         ));
         Self {
             lang,
             exec,
-            sessions: Mutex::new(HashMap::new()),
+            sessions: SessionTable::new(limits),
             cluster: Some(backend),
         }
     }
 
     /// Is waqt kitne named sessions khule hain (monitoring/tests).
     pub fn session_count(&self) -> usize {
-        lock(&self.sessions).len()
+        match &self.cluster {
+            Some(c) => c.session_count(),
+            None => self.sessions.len(),
+        }
     }
 
     // `session_id` khaali = ek-baar ka session.
@@ -66,11 +97,8 @@ impl WiseDbService {
         if id.is_empty() {
             return Arc::new(Mutex::new(Session::new()));
         }
-        Arc::clone(
-            lock(&self.sessions)
-                .entry(id.to_string())
-                .or_insert_with(|| Arc::new(Mutex::new(Session::new()))),
-        )
+        self.sessions
+            .get_or_create(id, || Mutex::new(Session::new()))
     }
 }
 

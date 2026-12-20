@@ -162,6 +162,12 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
                         // Op fail hua: kuch nahi likha, par entry "apply" maani jaati hai (sab nodes par wahi galti).
                         // Marker alag likho. Ye bhi fail ho to asli IO error: Raft ko batao.
                         Err(e) => {
+                            // Disk/IO/node-local error command ki galti nahi: "fail" maan kar aage badhne se ye node
+                            // write chhod deta aur replicas alag ho jaate. Raft ko Err do: node ruk jaaye (fail-stop),
+                            // restart par wahi entry dobara apply hogi (marker aage nahi badha).
+                            if e.is_node_local() {
+                                return Err(io_err(e));
+                            }
                             exec.write_meta(&meta).map_err(io_err)?;
                             Ok(CommandResult {
                                 results: vec![],

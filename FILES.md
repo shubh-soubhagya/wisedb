@@ -138,6 +138,11 @@ Docs intent ke hisaab se folders mein baante gaye hain. Index: [docs/README.md](
 | [docs/benchmark.md](docs/benchmark.md) | Benchmark numbers. | Docs. |
 | [docs/daily-log/day-28-bench-demo.md](docs/daily-log/day-28-bench-demo.md) | Day 28 record. | Roz ka record. |
 | [docs/daily-log/day-29-30-wrap.md](docs/daily-log/day-29-30-wrap.md) | Day 29-30: wrap-up, baaki kaam. | Roz ka record. |
+| [docs/production-gaps.md](docs/production-gaps.md) | Production gaps list + status. | Docs. |
+| [docs/daily-log/day-31-p0.md](docs/daily-log/day-31-p0.md) | P0 hardening record. | Roz ka record. |
+| [docs/decisions/0024-p0-hardening.md](docs/decisions/0024-p0-hardening.md) | P0 faisle. | Docs. |
+| [crates/wisedb-server/src/sessions.rs](crates/wisedb-server/src/sessions.rs) | Session table + expiry reaper. | Code. |
+| [crates/wisedb-raft/tests/failstop.rs](crates/wisedb-raft/tests/failstop.rs) | Apply fail-stop test. | Test. |
 | [docs/concepts/hybrid-query.md](docs/concepts/hybrid-query.md) | Hybrid query concept. | Docs. |
 | [docs/daily-log/day-20-hybrid-query.md](docs/daily-log/day-20-hybrid-query.md) | Day 20 record. | Roz ka record. |
 | [docs/decisions/0018-hybrid-query.md](docs/decisions/0018-hybrid-query.md) | Day 20 faisle. | Docs. |
