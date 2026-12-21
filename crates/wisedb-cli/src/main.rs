@@ -106,6 +106,24 @@ fn print_response(resp: &ExecuteResponse) {
 struct Conn {
     client: WiseDbClient<tonic::transport::Channel>,
     session_id: String,
+    // Server ka token (`--token-file`), har request par jaata hai.
+    token: Option<std::sync::Arc<str>>,
+    // `--ca-file` ho to `https://` connections is CA se verify hote hain.
+    tls: Option<tonic::transport::ClientTlsConfig>,
+}
+
+// Server se judo (TLS config ho to uske saath).
+async fn connect(
+    addr: &str,
+    tls: &Option<tonic::transport::ClientTlsConfig>,
+) -> Result<WiseDbClient<tonic::transport::Channel>, String> {
+    let mut ep =
+        tonic::transport::Endpoint::from_shared(addr.to_string()).map_err(|e| e.to_string())?;
+    if let Some(t) = tls {
+        ep = ep.tls_config(t.clone()).map_err(|e| e.to_string())?;
+    }
+    let ch = ep.connect().await.map_err(|e| e.to_string())?;
+    Ok(WiseDbClient::new(ch))
 }
 
 impl Conn {
@@ -117,16 +135,18 @@ impl Conn {
                 text: text.clone(),
                 consistency: 0,
             };
+            let mut request = tonic::Request::new(req);
+            wisedb_server::auth::attach(&mut request, self.token.as_deref())?;
             let resp = self
                 .client
-                .execute(req)
+                .execute(request)
                 .await
                 .map_err(|e| e.message().to_string())?
                 .into_inner();
             if !resp.leader_addr.is_empty() && resp.results.is_empty() && redirects < 3 {
                 redirects += 1;
                 eprintln!("(leader {} par dobara bhej raha hoon)", resp.leader_addr);
-                self.client = WiseDbClient::connect(resp.leader_addr.clone())
+                self.client = connect(&resp.leader_addr, &self.tls)
                     .await
                     .map_err(|e| format!("leader {} se connect nahi hua: {e}", resp.leader_addr))?;
                 continue;
@@ -142,7 +162,11 @@ async fn run() -> Result<(), String> {
     let lang_path = arg(&args, "--lang").unwrap_or_else(|| "lang/wisedb.lang.toml".into());
     let text = std::fs::read_to_string(&lang_path).map_err(|e| format!("{lang_path}: {e}"))?;
     let lang = Language::from_toml(&text).map_err(|e| format!("{lang_path}: {e}"))?;
-    let client = WiseDbClient::connect(addr.clone())
+    let tls = match arg(&args, "--ca-file") {
+        Some(p) => Some(wisedb_server::tls::client_config(std::path::Path::new(&p))?),
+        None => None,
+    };
+    let client = connect(&addr, &tls)
         .await
         .map_err(|e| format!("{addr} se connect nahi hua: {e}"))?;
     // Har CLI ka apna session: Begin/Commit isi connection ke statements par chalte hain.
@@ -151,7 +175,18 @@ async fn run() -> Result<(), String> {
         std::process::id(),
         std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_nanos())
     );
-    let mut conn = Conn { client, session_id };
+    let token = match arg(&args, "--token-file") {
+        Some(p) => Some(wisedb_server::auth::read_token_file(std::path::Path::new(
+            &p,
+        ))?),
+        None => None,
+    };
+    let mut conn = Conn {
+        client,
+        session_id,
+        token,
+        tls,
+    };
 
     // Script mode: -f file, ya stdin pipe.
     let script = match arg(&args, "-f") {

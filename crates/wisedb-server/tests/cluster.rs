@@ -1,5 +1,7 @@
 //! Cluster mode gRPC par: 3 servers (asli sockets), writes Raft se, redirect, atomic transaction, EVENTUAL reads.
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -12,18 +14,33 @@ use wisedb_exec::Executor;
 use wisedb_lang::Language;
 use wisedb_model::ModelDb;
 use wisedb_raft::{NodeOptions, RaftNode, Transport};
+use wisedb_server::auth::attach;
 use wisedb_server::pb::wise_db_client::WiseDbClient;
 use wisedb_server::pb::{ExecuteRequest, ExecuteResponse};
-use wisedb_server::{GrpcTransport, WiseDbServer, WiseDbService};
+use wisedb_server::{secured, GrpcTransport, WiseDbService};
 use wisedb_storage::MvccDb;
 use wisedb_txn::TxnManager;
 
 struct Cluster {
     _root: TempDir,
     addrs: Vec<String>,
+    // Cluster ka shared token (None = auth band).
+    token: Option<Arc<str>>,
+    // TLS ho to client ke liye CA.
+    ca_pem: Option<String>,
 }
 
 async fn start(n: u64) -> Cluster {
+    start_with(n, None).await
+}
+
+async fn start_with(n: u64, token: Option<&str>) -> Cluster {
+    start_full(n, token, None).await
+}
+
+async fn start_full(n: u64, token: Option<&str>, certs: Option<&common::Certs>) -> Cluster {
+    let token: Option<Arc<str>> = token.map(Into::into);
+    let scheme = if certs.is_some() { "https" } else { "http" };
     let root = TempDir::new().unwrap();
     let lang = Arc::new(Language::from_toml(include_str!("../../../lang/test.lang.toml")).unwrap());
     // Pehle saare ports le lo (peers map ke liye), phir nodes banao.
@@ -33,7 +50,7 @@ async fn start(n: u64) -> Cluster {
     }
     let addrs: Vec<String> = listeners
         .iter()
-        .map(|l| format!("http://{}", l.local_addr().unwrap()))
+        .map(|l| format!("{scheme}://{}", l.local_addr().unwrap()))
         .collect();
     let members: BTreeMap<u64, String> = addrs
         .iter()
@@ -46,7 +63,13 @@ async fn start(n: u64) -> Cluster {
         std::fs::create_dir_all(dir.join("db")).unwrap();
         let mgr = TxnManager::open(Arc::new(MvccDb::open(dir.join("db")).unwrap())).unwrap();
         let exec = Arc::new(Executor::new(ModelDb::new(mgr)));
-        let transport: Arc<dyn Transport> = Arc::new(GrpcTransport::new());
+        let transport: Arc<dyn Transport> = Arc::new(GrpcTransport::with_security(
+            token.clone(),
+            certs.map(|c| {
+                tonic::transport::ClientTlsConfig::new()
+                    .ca_certificate(tonic::transport::Certificate::from_pem(&c.ca_pem))
+            }),
+        ));
         let opts = NodeOptions {
             election_min_ms: 300,
             election_max_ms: 600,
@@ -60,17 +83,39 @@ async fn start(n: u64) -> Cluster {
             node.initialize(members.clone()).await.unwrap();
         }
         let svc = WiseDbService::clustered(Arc::clone(&lang), exec, node);
+        let mut builder = tonic::transport::Server::builder();
+        if let Some(c) = certs {
+            builder = builder
+                .tls_config(tonic::transport::ServerTlsConfig::new().identity(
+                    tonic::transport::Identity::from_pem(&c.cert_pem, &c.key_pem),
+                ))
+                .unwrap();
+        }
         tokio::spawn(
-            tonic::transport::Server::builder()
-                .add_service(WiseDbServer::new(svc))
+            builder
+                .add_service(secured(svc, token.clone()))
                 .serve_with_incoming(TcpListenerStream::new(listener)),
         );
     }
-    Cluster { _root: root, addrs }
+    Cluster {
+        _root: root,
+        addrs,
+        token,
+        ca_pem: certs.map(|c| c.ca_pem.clone()),
+    }
 }
 
-async fn connect(addr: &str) -> WiseDbClient<Channel> {
-    WiseDbClient::connect(addr.to_string()).await.unwrap()
+async fn connect(addr: &str, ca_pem: Option<&str>) -> WiseDbClient<Channel> {
+    let mut ep = tonic::transport::Endpoint::from_shared(addr.to_string()).unwrap();
+    if let Some(ca) = ca_pem {
+        ep = ep
+            .tls_config(
+                tonic::transport::ClientTlsConfig::new()
+                    .ca_certificate(tonic::transport::Certificate::from_pem(ca)),
+            )
+            .unwrap();
+    }
+    WiseDbClient::new(ep.connect().await.unwrap())
 }
 
 // Text bhejo; `leader_addr` aaye (aur kuch chala nahi) to wahan dobara; election chal rahi ho to thoda ruk kar.
@@ -78,13 +123,15 @@ async fn exec(c: &Cluster, via: usize, session: &str, text: &str) -> ExecuteResp
     let mut addr = c.addrs[via].clone();
     let end = Instant::now() + Duration::from_secs(30);
     loop {
-        let resp = connect(&addr)
+        let mut req = tonic::Request::new(ExecuteRequest {
+            session_id: session.into(),
+            text: text.into(),
+            consistency: 0,
+        });
+        attach(&mut req, c.token.as_deref()).unwrap();
+        let resp = connect(&addr, c.ca_pem.as_deref())
             .await
-            .execute(ExecuteRequest {
-                session_id: session.into(),
-                text: text.into(),
-                consistency: 0,
-            })
+            .execute(req)
             .await
             .unwrap()
             .into_inner();
@@ -134,7 +181,7 @@ async fn writes_go_through_raft_and_reads_follow_the_rules() {
     let end = Instant::now() + Duration::from_secs(20);
     for (i, addr) in c.addrs.iter().enumerate() {
         loop {
-            let r = connect(addr)
+            let r = connect(addr, None)
                 .await
                 .execute(ExecuteRequest {
                     session_id: "".into(),
@@ -159,7 +206,7 @@ async fn writes_go_through_raft_and_reads_follow_the_rules() {
     // Follower par default level ka read: mana, leader ka pata ke saath.
     let mut redirected = 0;
     for addr in &c.addrs {
-        let r = connect(addr)
+        let r = connect(addr, None)
             .await
             .execute(ExecuteRequest {
                 session_id: "".into(),
@@ -190,7 +237,7 @@ async fn transaction_is_one_atomic_replicated_command() {
     let leader = {
         let mut found = None;
         for a in &c.addrs {
-            let r = connect(a)
+            let r = connect(a, None)
                 .await
                 .execute(ExecuteRequest {
                     session_id: "tx".into(),
@@ -208,7 +255,7 @@ async fn transaction_is_one_atomic_replicated_command() {
         found.expect("kisi node par session nahi mila")
     };
     // duplicate pk (1 pehle se hai): Commit poora rad, (2) bhi nahi likha jaana chahiye
-    let mut cl = connect(&leader).await;
+    let mut cl = connect(&leader, None).await;
     let send = |text: &str| ExecuteRequest {
         session_id: "tx".into(),
         text: text.into(),
@@ -242,4 +289,48 @@ async fn transaction_is_one_atomic_replicated_command() {
         .unwrap()
         .into_inner();
     assert!(r.error.contains("transaction ke andar read"), "{}", r.error);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cluster_with_auth_forms_and_serves_only_authenticated_clients() {
+    // Peers ke beech Raft RPC bhi token ke saath jaate hain: warna leader hi nahi chuna jaata.
+    let c = start_with(3, Some("cluster-shared-secret-123")).await;
+    let r = exec(
+        &c,
+        1,
+        "",
+        "kw_make kw_tbl t ( id t_int ) kw_key ( id ); kw_put t ( id ) kw_rows (1), (2);",
+    )
+    .await;
+    assert_eq!(r.error, "");
+    assert_eq!(rows(&exec(&c, 0, "", "kw_get id kw_from t;").await), 2);
+    // bina token wala client har node par mana
+    for addr in &c.addrs {
+        let e = connect(addr, None)
+            .await
+            .execute(ExecuteRequest {
+                session_id: String::new(),
+                text: "kw_get id kw_from t;".into(),
+                consistency: 0,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), tonic::Code::Unauthenticated);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cluster_over_tls_with_token_replicates() {
+    // Peers `https://` par aur CA se verify karte hain; clients bhi.
+    let certs = common::gen_certs();
+    let c = start_full(3, Some("cluster-shared-secret-123"), Some(&certs)).await;
+    let r = exec(
+        &c,
+        2,
+        "",
+        "kw_make kw_tbl t ( id t_int ) kw_key ( id ); kw_put t ( id ) kw_rows (1), (2), (3);",
+    )
+    .await;
+    assert_eq!(r.error, "");
+    assert_eq!(rows(&exec(&c, 0, "", "kw_get id kw_from t;").await), 3);
 }

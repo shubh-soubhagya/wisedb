@@ -25,3 +25,4 @@ tonic-prost-build.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 tokio-stream.workspace = true
+rcgen.workspace = true

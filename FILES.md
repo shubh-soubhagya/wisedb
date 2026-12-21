@@ -141,6 +141,11 @@ Docs intent ke hisaab se folders mein baante gaye hain. Index: [docs/README.md](
 | [docs/production-gaps.md](docs/production-gaps.md) | Production gaps list + status. | Docs. |
 | [docs/daily-log/day-31-p0.md](docs/daily-log/day-31-p0.md) | P0 hardening record. | Roz ka record. |
 | [docs/decisions/0024-p0-hardening.md](docs/decisions/0024-p0-hardening.md) | P0 faisle. | Docs. |
+| [docs/concepts/security.md](docs/concepts/security.md) | Token auth + TLS. | Docs. |
+| [docs/daily-log/day-32-security.md](docs/daily-log/day-32-security.md) | Day 32 record. | Roz ka record. |
+| [docs/decisions/0025-auth-tls.md](docs/decisions/0025-auth-tls.md) | Auth/TLS faisle. | Docs. |
+| [crates/wisedb-server/src/auth.rs](crates/wisedb-server/src/auth.rs) | Token interceptor + client header. | Code. |
+| [crates/wisedb-server/src/tls.rs](crates/wisedb-server/src/tls.rs) | TLS config (server/client). | Code. |
 | [crates/wisedb-server/src/sessions.rs](crates/wisedb-server/src/sessions.rs) | Session table + expiry reaper. | Code. |
 | [crates/wisedb-raft/tests/failstop.rs](crates/wisedb-raft/tests/failstop.rs) | Apply fail-stop test. | Test. |
 | [docs/concepts/hybrid-query.md](docs/concepts/hybrid-query.md) | Hybrid query concept. | Docs. |
