@@ -43,8 +43,10 @@ cargo run --release -p wisedb-cli -- --lang lang/test.lang.toml            # REP
 #   cli:    --addr https://127.0.0.1:7878 --ca-file ca.pem --token-file token.txt
 # bina token ke server sirf 127.0.0.1 par chalta hai (non-loopback par --insecure chahiye)
 
-# 3-node cluster (teen terminal, lowest id cluster initialize karta hai)
-cargo run --release -p wisedb-server -- --data d1 --lang lang/test.lang.toml --id 1 --peers 1=127.0.0.1:7901,2=127.0.0.1:7902,3=127.0.0.1:7903
+# 3-node cluster (teen terminal, lowest id cluster initialize karta hai); node address = peer#client
+cargo run --release -p wisedb-server -- --data d1 --lang lang/test.lang.toml --id 1 --addr 127.0.0.1:7801 --peer-addr 127.0.0.1:7901 --peers 1=127.0.0.1:7901#127.0.0.1:7801,2=127.0.0.1:7902#127.0.0.1:7802,3=127.0.0.1:7903#127.0.0.1:7803
+# naya node: khaali --data ke saath --id 4 --addr .. --peer-addr .. --join <kisi node ka peer addr>
+# optional: --apply-sync batch|every (default batch), peer mTLS: --peer-tls-cert/--peer-tls-key/--peer-tls-ca
 ```
 
 Phir REPL mein, jaise: `kw_make kw_tbl users ( id t_int, name t_text ) kw_key ( id );`

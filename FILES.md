@@ -152,6 +152,16 @@ Docs intent ke hisaab se folders mein baante gaye hain. Index: [docs/README.md](
 | [crates/wisedb-server/tests/hardening.rs](crates/wisedb-server/tests/hardening.rs) | Session ids, limits, error codes, shutdown, fail-stop tests. | Test. |
 | [docs/daily-log/day-33-hardening.md](docs/daily-log/day-33-hardening.md) | Day 33 record. | Roz ka record. |
 | [docs/decisions/0026-session-ids-limits.md](docs/decisions/0026-session-ids-limits.md) | Session id/limits faisle. | Docs. |
+| [docs/daily-log/day-34-peer-port-membership.md](docs/daily-log/day-34-peer-port-membership.md) | Day 34 record. | Roz ka record. |
+| [docs/daily-log/day-35-group-commit.md](docs/daily-log/day-35-group-commit.md) | Day 35 record. | Roz ka record. |
+| [docs/decisions/0027-peer-port-membership.md](docs/decisions/0027-peer-port-membership.md) | Peer port/mTLS/membership faisle. | Docs. |
+| [docs/decisions/0028-group-commit.md](docs/decisions/0028-group-commit.md) | Group commit + apply batching faisle. | Docs. |
+| [crates/wisedb-server/src/peer.rs](crates/wisedb-server/src/peer.rs) | `WiseDbPeer` service (Raft + admin RPC). | Peer port ka handler. |
+| [crates/wisedb-server/src/join.rs](crates/wisedb-server/src/join.rs) | `--join` flow (learner phir voter). | Naya node jodna. |
+| [crates/wisedb-raft/src/addr.rs](crates/wisedb-raft/src/addr.rs) | `peer#client` address helpers. | Dono address ek string mein. |
+| [crates/wisedb-txn/tests/group_commit.rs](crates/wisedb-txn/tests/group_commit.rs) | Group commit tests. | Hole/poison/order. |
+| [crates/wisedb-raft/tests/batch_apply.rs](crates/wisedb-raft/tests/batch_apply.rs) | Apply batching tests. | Batch + mid-batch failure. |
+| [crates/wisedb-bench/src/bin/bench_commit.rs](crates/wisedb-bench/src/bin/bench_commit.rs) | Commit-path benchmark. | Txn/s aur Raft writes/s. |
 | [crates/wisedb-raft/tests/failstop.rs](crates/wisedb-raft/tests/failstop.rs) | Apply fail-stop test. | Test. |
 | [docs/concepts/hybrid-query.md](docs/concepts/hybrid-query.md) | Hybrid query concept. | Docs. |
 | [docs/daily-log/day-20-hybrid-query.md](docs/daily-log/day-20-hybrid-query.md) | Day 20 record. | Roz ka record. |

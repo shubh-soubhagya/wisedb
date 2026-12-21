@@ -1711,3 +1711,1727 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 ```
 
 </details>
+
+
+## Day 34 + 35 update
+
+**Workspace `cargo test --workspace` 3 run: 296 pass, 0 fail, 7 ignored (teeno run).** Naye tests: server `cluster` 8 (4 naye), `auth` +1, txn `group_commit` 5, raft `batch_apply` 2 + `cluster` +1, lang +1, raft `addr` unit. clippy `-D warnings` aur `cargo doc` (warnings = error) clean. Mutation checks: `docs/daily-log/day-34-*.md`, `day-35-*.md`. Teeno runs ka poora output neeche.
+
+<details><summary>Run 1</summary>
+
+```text
+   Compiling wisedb-storage v0.1.0 (C:\Users\hp\Desktop\wisedb\crates\wisedb-storage)
+   Compiling wisedb-server v0.1.0 (C:\Users\hp\Desktop\wisedb\crates\wisedb-server)
+   Compiling wisedb-txn v0.1.0 (C:\Users\hp\Desktop\wisedb\crates\wisedb-txn)
+   Compiling wisedb-model v0.1.0 (C:\Users\hp\Desktop\wisedb\crates\wisedb-model)
+   Compiling wisedb-lang v0.1.0 (C:\Users\hp\Desktop\wisedb\crates\wisedb-lang)
+   Compiling wisedb-exec v0.1.0 (C:\Users\hp\Desktop\wisedb\crates\wisedb-exec)
+   Compiling wisedb-raft v0.1.0 (C:\Users\hp\Desktop\wisedb\crates\wisedb-raft)
+   Compiling wisedb-bench v0.1.0 (C:\Users\hp\Desktop\wisedb\crates\wisedb-bench)
+   Compiling wisedb-cli v0.1.0 (C:\Users\hp\Desktop\wisedb\crates\wisedb-cli)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2m 39s
+     Running unittests src\lib.rs (target\debug\build\wisedb-bench/a525689950938bd8\out\wisedb_bench-a525689950938bd8.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\bin\bench.rs (target\debug\build\wisedb-bench/1c2a0ae51811292f\out\bench-1c2a0ae51811292f.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\bin\bench_commit.rs (target\debug\build\wisedb-bench/4695272a9ffac635\out\bench_commit-4695272a9ffac635.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\bin\demo.rs (target\debug\build\wisedb-bench/36bea5f00f5a25dc\out\demo-36bea5f00f5a25dc.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\smoke.rs (target\debug\build\wisedb-bench/042b0905024c7427\out\smoke-042b0905024c7427.exe)
+
+running 1 test
+test text_to_result_roundtrip_and_vector ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running unittests src\main.rs (target\debug\build\wisedb-cli/f36eab60e3517f53\out\wisedb_cli-f36eab60e3517f53.exe)
+
+running 1 test
+test tests::hints_follow_error_code ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\lib.rs (target\debug\build\wisedb-exec/a682f5e1281bbae8\out\wisedb_exec-a682f5e1281bbae8.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\exec.rs (target\debug\build\wisedb-exec/9340427e5ebdd2eb\out\exec-9340427e5ebdd2eb.exe)
+
+running 13 tests
+test script_runs_end_to_end ... ok
+test error_kinds ... ok
+test too_many_rows_is_an_error_not_a_silent_cut ... ok
+test transactions_commit_rollback_and_auto_commit ... ok
+test conflicting_sessions_first_committer_wins ... ok
+test documents ... ok
+test kv_drop_and_consistency ... ok
+test relational_crud_filter_limit_projection ... ok
+test secondary_index_is_used_and_maintained ... ok
+test errors_are_reported ... ok
+test nearest_exact_ann_and_hybrid_agree ... ok
+test wide_column_partition_reads ... ok
+test passed_deadline_stops_a_scan_midway ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
+
+     Running unittests src\lib.rs (target\debug\build\wisedb-lang/87ff195d312eb08e\out\wisedb_lang-87ff195d312eb08e.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\lang.rs (target\debug\build\wisedb-lang/24ed1362ceea26bc\out\lang-24ed1362ceea26bc.exe)
+
+running 19 tests
+test a_very_different_language_works_without_code_changes ... ok
+test is_complete_tells_repl_when_to_send ... ok
+test errors_carry_line_and_column_and_say_what_was_expected ... ok
+test ambiguous_patterns_are_reported ... ok
+test admin_ops_parse ... ok
+test expression_precedence_parens_and_not ... ok
+test unfilled_template_fails_and_lists_every_placeholder ... ok
+test every_op_type_parses ... ok
+test semantic_checks_at_parse_time ... ok
+test scripts_comments_and_multiple_statements ... ok
+test reasonable_nesting_still_parses_and_survives_json_roundtrip ... ok
+test oversized_script_is_rejected_up_front ... ok
+test invalid_language_files_are_rejected_with_reasons ... ok
+test deeply_nested_not_is_rejected_not_crashed ... ok
+test arbitrary_text_never_panics ... ok
+test deeply_nested_parentheses_are_rejected_not_crashed ... ok
+test expr_roundtrips_through_the_parser ... ok
+test random_token_soup_never_panics ... ok
+test very_long_and_chain_is_rejected_not_crashed ... ok
+
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.74s
+
+     Running unittests src\lib.rs (target\debug\build\wisedb-model/b3df2409591d4a69\out\wisedb_model-b3df2409591d4a69.exe)
+
+running 1 test
+test ann::tests::older_op_cannot_overwrite_newer ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\ann.rs (target\debug\build\wisedb-model/ec0f62bb1d362f1a\out\ann-ec0f62bb1d362f1a.exe)
+
+running 7 tests
+test checkpoint_100k_clustered ... ignored
+test checkpoint_100k_uniform_worst_case ... ignored
+test bad_arguments ... ok
+test update_moves_vector_and_null_removes_it ... ok
+test rollback_snapshot_and_own_writes ... ok
+test concurrent_writers_and_searchers_keep_graph_consistent ... ok
+test ann_matches_exact_and_rebuilds_after_restart ... ok
+
+test result: ok. 5 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 3.24s
+
+     Running tests\catalog.rs (target\debug\build\wisedb-model/36e303341dd72bd0\out\catalog-36e303341dd72bd0.exe)
+
+running 6 tests
+test check_row_types ... ok
+test invalid_schemas_are_rejected ... ok
+test uncommitted_and_rolled_back_tables_are_invisible ... ok
+test concurrent_creates_never_share_an_id ... ok
+test duplicate_name_and_ids_increase ... ok
+test create_get_and_persist_across_restart ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+     Running tests\encoding_props.rs (target\debug\build\wisedb-model/84dcc73b45596f09\out\encoding_props-84dcc73b45596f09.exe)
+
+running 12 tests
+test bogus_vector_length_does_not_allocate ... ok
+test json_and_vector_are_not_keyable ... ok
+test nan_is_canonical_and_zero_signs_differ_consistently ... ok
+test prefix_end_bounds_all_extensions ... ok
+test hostile_input_never_panics ... ok
+test value_roundtrip ... ok
+test desc_roundtrip ... ok
+test desc_reverses_order ... ok
+test key_roundtrip ... ok
+test order_is_preserved ... ok
+test truncated_is_error_or_prefix_safe ... ok
+test composite_matches_vec_order ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.21s
+
+     Running tests\hnsw.rs (target\debug\build\wisedb-model/7334894d55dd61df\out\hnsw-7334894d55dd61df.exe)
+
+running 11 tests
+test tuning_recall_vs_ef_m_and_data ... ignored
+test empty_single_and_k_edges ... ok
+test delete_everything_then_reuse ... ok
+test tiny_graphs_are_exact ... ok
+test duplicate_vectors_are_fine ... ok
+test delete_update_and_reinsert ... ok
+test same_seed_same_graph_different_seed_may_differ ... ok
+test filter_restricts_results ... ok
+test larger_ef_does_not_reduce_recall ... ok
+test results_are_well_formed ... ok
+test recall_at_10_is_high_for_all_metrics ... ok
+
+test result: ok. 10 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 9.32s
+
+     Running tests\hybrid.rs (target\debug\build\wisedb-model/8cdd36fb173f9fc7\out\hybrid-8cdd36fb173f9fc7.exe)
+
+running 8 tests
+test latency_by_selectivity ... ignored
+test edge_cases_and_errors ... ok
+test prefilter_is_exact_and_needs_no_graph ... ok
+test no_filter_and_pk_filter ... ok
+test same_snapshot_own_writes_updates_rollback ... ok
+test auto_picks_strategy_by_matching_count ... ok
+test ef_doubles_until_k_results_are_found ... ok
+test filtered_ann_respects_filter_and_has_high_recall_across_selectivity ... ok
+
+test result: ok. 7 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 14.30s
+
+     Running tests\store.rs (target\debug\build\wisedb-model/cc274d12ce06425c\out\store-cc274d12ce06425c.exe)
+
+running 7 tests
+test documents_roundtrip_order_and_validation ... ok
+test models_do_not_bleed_into_each_other ... ok
+test relational_crud_and_scan_order ... ok
+test wide_column_partitions_clustering_desc_and_delete ... ok
+test secondary_index_backfill_maintenance_and_atomicity ... ok
+test rows_survive_restart_and_rollback_hides_writes ... ok
+test relational_with_index_matches_model ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.99s
+
+     Running tests\vector.rs (target\debug\build\wisedb-model/68499f8fca07ba11\out\vector-68499f8fca07ba11.exe)
+
+running 7 tests
+test brute_force_speed ... ignored
+test distance_basics ... ok
+test vector_bytes_roundtrip_and_reject_bad_length ... ok
+test bad_vectors_are_rejected_on_write ... ok
+test search_order_ties_k_edges_and_nulls ... ok
+test update_delete_rollback_and_restart ... ok
+test search_matches_naive_sort ... ok
+
+test result: ok. 6 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.62s
+
+     Running unittests src\lib.rs (target\debug\build\wisedb-raft/c83ab0654b69ee4b\out\wisedb_raft-c83ab0654b69ee4b.exe)
+
+running 1 test
+test addr::tests::split_and_fallback ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\batch_apply.rs (target\debug\build\wisedb-raft/e63d49aed114b7d1\out\batch_apply-e63d49aed114b7d1.exe)
+
+running 2 tests
+test concurrent_proposals_are_applied_in_batches_each_with_its_own_result_and_survive_wal_tail_loss ... ok
+test failure_in_the_middle_of_a_batch_stops_the_node_and_restart_applies_the_rest_exactly_once ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.44s
+
+     Running tests\cluster.rs (target\debug\build\wisedb-raft/e078bdba571fc9d5\out\cluster-e078bdba571fc9d5.exe)
+
+running 10 tests
+test follower_refuses_writes_and_names_the_leader ... ok
+test strong_read_barrier_leader_ok_follower_redirected ... ok
+test failed_command_changes_nothing_anywhere ... ok
+test three_nodes_replicate_the_same_data ... ok
+test concurrent_writes_with_batch_apply_leave_three_nodes_identical ... ok
+test whole_cluster_restart_keeps_data_and_does_not_double_apply ... ok
+test partitioned_old_leader_is_stale_for_eventual_and_refused_for_strong ... ok
+test leader_failure_new_leader_and_old_node_catches_up ... ok
+test lagging_follower_gets_a_snapshot ... ok
+test chaos_kill_and_partition_never_lose_acked_writes ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 26.28s
+
+     Running tests\failstop.rs (target\debug\build\wisedb-raft/f833ab0ab50f959b\out\failstop-f833ab0ab50f959b.exe)
+
+running 2 tests
+test only_storage_and_conflict_errors_are_node_local ... ok
+test disk_error_in_apply_stops_the_node_instead_of_skipping_the_write ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.14s
+
+     Running unittests src\lib.rs (target\debug\build\wisedb-server/91fafdc978585fb6\out\wisedb_server-91fafdc978585fb6.exe)
+
+running 2 tests
+test auth::tests::ct_eq_basics ... ok
+test auth::tests::short_token_is_refused ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running unittests src\main.rs (target\debug\build\wisedb-server/077e4108eb7b1773\out\wisedb_server-077e4108eb7b1773.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\auth.rs (target\debug\build\wisedb-server/49d0dfc90bcbc722\out\auth-49d0dfc90bcbc722.exe)
+
+running 3 tests
+test client_port_has_no_raft_or_admin_rpc ... ok
+test no_token_configured_means_open ... ok
+test execute_needs_the_right_token ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+     Running tests\cluster.rs (target\debug\build\wisedb-server/712fe4814070b920\out\cluster-712fe4814070b920.exe)
+
+running 8 tests
+test cluster_with_auth_forms_and_serves_only_authenticated_clients ... ok
+test cluster_over_tls_with_token_replicates ... ok
+test writes_go_through_raft_and_reads_follow_the_rules ... ok
+test peer_port_demands_a_client_certificate ... ok
+test transaction_is_one_atomic_replicated_command ... ok
+test two_simultaneous_membership_changes_are_serialized_and_both_succeed ... ok
+test admin_commands_over_execute_add_remove_and_need_the_admin_token ... ok
+test fourth_node_joins_as_learner_then_voter_and_data_is_identical ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.37s
+
+     Running tests\grpc.rs (target\debug\build\wisedb-server/a5e1f03d93f3299e\out\grpc-a5e1f03d93f3299e.exe)
+
+running 8 tests
+test consistency_field_is_accepted_and_hidden ... ok
+test errors_are_reported_with_partial_results ... ok
+test quick_transaction_within_limits_still_commits ... ok
+test script_over_the_wire ... ok
+test sessions_keep_transactions_across_calls_and_are_isolated ... ok
+test idle_session_with_open_txn_is_expired_and_rolled_back ... ok
+test many_concurrent_clients ... ok
+test active_client_cannot_hold_a_transaction_open_forever ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.50s
+
+     Running tests\hardening.rs (target\debug\build\wisedb-server/7cca0c3ae529e124\out\hardening-7cca0c3ae529e124.exe)
+
+running 10 tests
+test every_error_kind_maps_to_its_wire_code ... ok
+test request_past_its_deadline_gets_timeout_code ... ok
+test session_ids_are_server_made_random_and_unknown_ids_are_refused ... ok
+test write_write_conflict_reports_conflict_code_end_to_end ... ok
+test too_many_concurrent_requests_are_turned_away_immediately ... ok
+test shutdown_lets_inflight_finish_and_turns_new_requests_away ... ok
+test fail_stopped_node_refuses_even_eventual_reads_at_the_service ... ok
+test result_over_max_rows_is_resource_exhausted_not_truncated ... ok
+test serve_exits_with_failstop_when_the_raft_node_stops ... ok
+test big_request_under_the_cap_works_and_over_it_is_refused ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.03s
+
+     Running tests\tls.rs (target\debug\build\wisedb-server/764bf281b72c5693\out\tls-764bf281b72c5693.exe)
+
+running 3 tests
+test plaintext_client_cannot_use_a_tls_server ... ok
+test client_trusting_a_different_ca_is_refused ... ok
+test client_with_the_right_ca_talks_over_tls ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+     Running unittests src\lib.rs (target\debug\build\wisedb-storage/3d24126ce8cacc87\out\wisedb_storage-3d24126ce8cacc87.exe)
+
+running 127 tests
+test batch::tests::clone_is_equal ... ok
+test batch::tests::ops_keep_insertion_order ... ok
+test batch::tests::new_batch_is_empty ... ok
+test bloom::tests::decode_rejects_garbage ... ok
+test bloom::tests::disabled_filter_always_says_maybe ... ok
+test bloom::tests::huge_bits_per_key_is_capped ... ok
+test bloom::tests::key_hash_is_stable ... ok
+test bloom::tests::encode_decode_roundtrip ... ok
+test bloom::tests::tiny_filters_work ... ok
+test cache::tests::oversized_blocks_and_zero_capacity_are_not_cached ... ok
+test cache::tests::reinserting_does_not_leak_bytes ... ok
+test cache::tests::hit_and_miss_are_counted ... ok
+test cache::tests::evicts_least_recently_used ... ok
+test config::tests::empty_toml_gives_defaults ... ok
+test config::tests::every_key_can_be_set ... ok
+test config::tests::partial_config_keeps_other_defaults ... ok
+test config::tests::bad_input_is_rejected ... ok
+test config::tests::out_of_range_values_are_rejected ... ok
+test db_tests::basic_operations ... ok
+test config::tests::loads_from_file ... ok
+test db_tests::complete_batch_survives_reopen ... ok
+test db_tests::corrupt_sstable_surfaces_an_error_not_a_missing_key ... ok
+test db_tests::db_works_as_dyn_engine ... ok
+test db_tests::db_opens_from_toml_options ... ok
+test db_tests::five_million_overwrites_keep_disk_bounded ... ignored, dheema: 5 million overwrites
+test bloom::tests::more_bits_means_fewer_false_positives ... ok
+test bloom::tests::no_false_negatives ... ok
+test db_tests::flush_moves_data_to_an_sstable ... ok
+test db_tests::compact_moves_l0_into_sorted_l1 ... ok
+test bloom::tests::false_positive_rate_under_two_percent ... ok
+test db_tests::flush_counter_is_visible_as_soon_as_flush_returns ... ok
+test db_tests::half_written_batch_is_dropped_entirely ... ok
+test db_tests::compaction_drops_tombstones_and_survives_reopen ... ok
+test db_tests::db_works_with_block_cache_disabled ... ok
+test db_tests::default_open_with_fsync_per_write_survives_reopen ... ok
+test db_tests::one_million_puts_survive_restart ... ignored, dheema: 1 million puts
+test db_tests::metrics_include_block_cache ... ok
+test db_tests::open_rejects_invalid_options ... ok
+test db_tests::open_fails_on_mid_file_corruption ... ok
+test db_tests::missing_sstable_fails_open ... ok
+test db_tests::metrics_count_operations ... ok
+test db_tests::orphan_compaction_output_is_cleaned ... ok
+test db_tests::orphan_sstable_and_tmp_files_are_cleaned_up ... ok
+test db_tests::open_scan_survives_compaction ... ok
+test db_tests::second_open_of_same_directory_is_rejected ... ok
+test db_tests::stale_wal_below_min_log_is_ignored ... ok
+test db_tests::crash_recovery_restores_all_keys ... ok
+test manifest::tests::decode_rejects_hostile_payloads ... ok
+test manifest::tests::edit_roundtrip ... ok
+test manifest::tests::mid_file_corruption_is_an_error ... ok
+test manifest::tests::state_survives_reopen ... ok
+test db_tests::torn_write_loses_only_the_last_record ... ok
+test memtable::tests::approx_size_grows_and_new_is_empty ... ok
+test db_tests::tombstone_shadows_older_layers ... ok
+test memtable::tests::cursor_walks_sorted_and_stays_finished ... ok
+test memtable::tests::delete_leaves_tombstone ... ok
+test memtable::tests::iter_returns_everything_sorted ... ok
+test memtable::tests::concurrent_puts_from_many_threads ... ok
+test memtable::tests::missing_key_is_none ... ok
+test memtable::tests::overwrite_returns_last_value ... ok
+test memtable::tests::put_then_get ... ok
+test memtable::tests::range_is_sorted_and_end_exclusive ... ok
+test merge::tests::disjoint_sources_interleave_in_order ... ok
+test merge::tests::empty_inputs ... ok
+test merge::tests::error_is_surfaced_and_stops_iteration ... ok
+test merge::tests::error_on_first_entry ... ok
+test db_tests::group_commit_shares_fsyncs_between_concurrent_writers ... ok
+test merge::tests::merge_equals_btreemap_model ... ok
+test merge::tests::newest_source_wins_on_duplicate_keys ... ok
+test merge::tests::single_source_passes_through ... ok
+test merge::tests::tombstone_shadows_older_value_and_is_emitted ... ok
+test mvcc::tests::batch_is_visible_all_at_once ... ok
+test mvcc::tests::decode_rejects_malformed_input ... ok
+test mvcc::tests::delete_is_a_version ... ok
+test mvcc::tests::get_at_sees_the_version_as_of_read_ts ... ok
+test mvcc::tests::internal_order_is_user_key_then_newest_first ... ok
+test mvcc::tests::key_roundtrip ... ok
+test db_tests::repeated_reopens_accumulate_data ... ok
+test memtable::tests::matches_btreemap_model ... ok
+test mvcc::tests::scan_at_shows_one_visible_version_per_key ... ok
+test mvcc::tests::neighbouring_keys_do_not_leak_into_each_other ... ok
+test merge::tests::merge_is_lazy_over_sstables ... ok
+test sstable_reader::tests::cached_table_reads_each_block_from_disk_once ... ok
+test mvcc::tests::versions_survive_flush_compaction_and_reopen ... ok
+test db_tests::many_flushes_match_a_model_before_and_after_reopen ... ok
+test sstable_reader::tests::corrupt_data_block_is_detected_only_where_it_is ... ok
+test sstable_reader::tests::empty_table ... ok
+test sstable_reader::tests::corrupt_index_bloom_or_footer_fails_open ... ok
+test sstable_reader::tests::concurrent_reads ... ok
+test manifest::tests::torn_tail_is_dropped_at_every_cut ... ok
+test sstable_reader::tests::absent_keys_mostly_skip_disk_reads ... ok
+test sstable_reader::tests::hostile_index_is_rejected_without_huge_allocation ... ok
+test sstable_reader::tests::huge_values_roundtrip ... ok
+test sstable_reader::tests::iter_and_range_semantics ... ok
+test db_tests::group_commit_survives_rotation_and_reopen ... ok
+test sstable_reader::tests::keys_outside_range_and_at_block_boundaries ... ok
+test sstable_reader::tests::memtable_flush_roundtrip ... ok
+test sstable_reader::tests::non_sstable_files_are_rejected ... ok
+test sstable_reader::tests::file_size_is_sensible ... ok
+test sstable_reader::tests::single_entry_and_empty_key_and_value ... ok
+test sstable_reader::tests::tombstone_is_distinct_from_missing ... ok
+test sstable_reader::tests::works_without_bloom ... ok
+test sstable_reader::tests::writer_rejects_unsorted_and_cleans_up ... ok
+test wal::tests::append_then_replay_returns_records_in_order ... ok
+test wal::tests::corrupt_last_record_is_treated_as_torn_tail ... ok
+test wal::tests::decode_reports_incomplete_and_bad_checksum ... ok
+test wal::tests::encode_decode_roundtrip_for_every_type ... ok
+test wal::tests::every_n_batches_file_writes_until_the_nth_append ... ok
+test wal::tests::every_n_syncs_every_n_appends ... ok
+test wal::tests::every_write_and_os_decides_sync_counts ... ok
+test wal::tests::mid_file_corruption_is_an_error ... ok
+test wal::tests::put_record_has_the_documented_layout ... ok
+test wal::tests::reopen_appends_after_existing_records ... ok
+test wal::tests::replay_of_missing_file_is_empty ... ok
+test wal::tests::torn_tail_at_every_cut_point_keeps_earlier_records ... ok
+test wal::tests::unknown_type_with_valid_crc_is_corruption ... ok
+test sstable_reader::tests::open_never_panics_on_garbage ... ok
+test sstable_reader::tests::matches_btreemap_model ... ok
+test sstable_reader::tests::hundred_thousand_keys_random_gets ... ok
+test db_tests::readers_never_see_data_vanish_during_flushes ... ok
+test db_tests::matches_model_across_flushes_and_reopens ... ok
+test mvcc::tests::matches_versioned_model ... ok
+test db_tests::background_compaction_keeps_tables_bounded ... ok
+test sstable_reader::tests::every_single_byte_flip_is_detected ... ok
+test sstable_reader::tests::every_truncation_fails_cleanly ... ok
+test db_tests::compaction_is_not_starved_by_continuous_writes ... ok
+test db_tests::concurrent_writers_with_tight_backpressure ... ok
+
+test result: ok. 125 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 24.19s
+
+     Running tests\api_surface.rs (target\debug\build\wisedb-storage/9c0aaa79f21c9887\out\api_surface-9c0aaa79f21c9887.exe)
+
+running 7 tests
+test compaction_traits_are_object_safe ... ok
+test db_signatures_are_frozen ... ok
+test batch_and_entry_shapes_are_frozen ... ok
+test error_variants_are_matchable ... ok
+test mvcc_signatures_are_frozen ... ok
+test engine_trait_signatures_are_frozen ... ok
+test option_and_stats_shapes_are_frozen ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests\logging.rs (target\debug\build\wisedb-storage/8baee3486b8af36d\out\logging-8baee3486b8af36d.exe)
+
+running 1 test
+test flush_compaction_and_open_are_logged ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+     Running unittests src\lib.rs (target\debug\build\wisedb-txn/1ee11ed0f27f4f07\out\wisedb_txn-1ee11ed0f27f4f07.exe)
+
+running 19 tests
+test tests::reserved_keys_are_rejected ... ok
+test tests::read_your_own_writes_and_commit_visibility ... ok
+test tests::disjoint_writes_commit_and_delete_conflicts ... ok
+test tests::read_only_and_rollback_write_nothing ... ok
+test tests::snapshot_ignores_later_commits ... ok
+test tests::stats_count_commits_conflicts_and_rollbacks ... ok
+test tests::second_writer_of_same_key_conflicts ... ok
+test tests::txn_scan_merges_local_writes_with_snapshot ... ok
+test tests::conflict_history_is_pruned ... ok
+test tests::multi_key_transaction_is_all_or_nothing_after_restart ... ok
+test tests::timestamps_and_data_survive_restart ... ok
+test tests::torn_commit_record_loses_the_whole_transaction ... ok
+test tests::concurrent_counter_has_no_lost_updates ... ok
+test tests::gc_expands_range_so_versions_of_a_key_are_never_split ... ok
+test tests::gc_drops_tombstones_without_resurrecting_old_versions ... ok
+test tests::txn_scan_matches_model ... ok
+test tests::long_snapshot_keeps_its_versions_across_compaction ... ok
+test tests::gc_reclaims_old_versions_once_snapshot_is_dropped ... ok
+test tests::matches_snapshot_isolation_model ... ok
+
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.36s
+
+     Running tests\api_surface.rs (target\debug\build\wisedb-txn/4387a51fe787e612\out\api_surface-4387a51fe787e612.exe)
+
+running 2 tests
+test stats_and_error_shapes_are_frozen ... ok
+test txn_signatures_are_frozen ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\group_commit.rs (target\debug\build\wisedb-txn/e92d6cde44645dde\out\group_commit-e92d6cde44645dde.exe)
+
+running 5 tests
+test a_pending_commit_still_conflicts_with_a_later_writer_of_the_same_key ... ok
+test later_ts_that_is_durable_first_stays_invisible_until_the_earlier_one_lands ... ok
+test failed_write_poisons_the_manager_and_nobody_after_it_is_acked ... ok
+test restart_after_concurrent_commits_continues_from_durable_ts ... ok
+test concurrent_commits_never_expose_a_hole_and_ts_order_is_kept ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.29s
+
+   Doc-tests wisedb_bench
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests wisedb_exec
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests wisedb_lang
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests wisedb_model
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests wisedb_raft
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests wisedb_server
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests wisedb_storage
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests wisedb_txn
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+```
+
+</details>
+
+<details><summary>Run 2</summary>
+
+```text
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.36s
+     Running unittests src\lib.rs (target\debug\build\wisedb-bench/a525689950938bd8\out\wisedb_bench-a525689950938bd8.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\bin\bench.rs (target\debug\build\wisedb-bench/1c2a0ae51811292f\out\bench-1c2a0ae51811292f.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\bin\bench_commit.rs (target\debug\build\wisedb-bench/4695272a9ffac635\out\bench_commit-4695272a9ffac635.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\bin\demo.rs (target\debug\build\wisedb-bench/36bea5f00f5a25dc\out\demo-36bea5f00f5a25dc.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\smoke.rs (target\debug\build\wisedb-bench/042b0905024c7427\out\smoke-042b0905024c7427.exe)
+
+running 1 test
+test text_to_result_roundtrip_and_vector ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running unittests src\main.rs (target\debug\build\wisedb-cli/f36eab60e3517f53\out\wisedb_cli-f36eab60e3517f53.exe)
+
+running 1 test
+test tests::hints_follow_error_code ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\lib.rs (target\debug\build\wisedb-exec/a682f5e1281bbae8\out\wisedb_exec-a682f5e1281bbae8.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\exec.rs (target\debug\build\wisedb-exec/9340427e5ebdd2eb\out\exec-9340427e5ebdd2eb.exe)
+
+running 13 tests
+test conflicting_sessions_first_committer_wins ... ok
+test script_runs_end_to_end ... ok
+test too_many_rows_is_an_error_not_a_silent_cut ... ok
+test error_kinds ... ok
+test kv_drop_and_consistency ... ok
+test documents ... ok
+test transactions_commit_rollback_and_auto_commit ... ok
+test secondary_index_is_used_and_maintained ... ok
+test errors_are_reported ... ok
+test relational_crud_filter_limit_projection ... ok
+test nearest_exact_ann_and_hybrid_agree ... ok
+test wide_column_partition_reads ... ok
+test passed_deadline_stops_a_scan_midway ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.21s
+
+     Running unittests src\lib.rs (target\debug\build\wisedb-lang/87ff195d312eb08e\out\wisedb_lang-87ff195d312eb08e.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\lang.rs (target\debug\build\wisedb-lang/24ed1362ceea26bc\out\lang-24ed1362ceea26bc.exe)
+
+running 19 tests
+test a_very_different_language_works_without_code_changes ... ok
+test ambiguous_patterns_are_reported ... ok
+test admin_ops_parse ... ok
+test expression_precedence_parens_and_not ... ok
+test is_complete_tells_repl_when_to_send ... ok
+test errors_carry_line_and_column_and_say_what_was_expected ... ok
+test every_op_type_parses ... ok
+test reasonable_nesting_still_parses_and_survives_json_roundtrip ... ok
+test scripts_comments_and_multiple_statements ... ok
+test unfilled_template_fails_and_lists_every_placeholder ... ok
+test semantic_checks_at_parse_time ... ok
+test oversized_script_is_rejected_up_front ... ok
+test invalid_language_files_are_rejected_with_reasons ... ok
+test deeply_nested_not_is_rejected_not_crashed ... ok
+test arbitrary_text_never_panics ... ok
+test deeply_nested_parentheses_are_rejected_not_crashed ... ok
+test expr_roundtrips_through_the_parser ... ok
+test random_token_soup_never_panics ... ok
+test very_long_and_chain_is_rejected_not_crashed ... ok
+
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.80s
+
+     Running unittests src\lib.rs (target\debug\build\wisedb-model/b3df2409591d4a69\out\wisedb_model-b3df2409591d4a69.exe)
+
+running 1 test
+test ann::tests::older_op_cannot_overwrite_newer ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\ann.rs (target\debug\build\wisedb-model/ec0f62bb1d362f1a\out\ann-ec0f62bb1d362f1a.exe)
+
+running 7 tests
+test checkpoint_100k_clustered ... ignored
+test checkpoint_100k_uniform_worst_case ... ignored
+test bad_arguments ... ok
+test update_moves_vector_and_null_removes_it ... ok
+test rollback_snapshot_and_own_writes ... ok
+test concurrent_writers_and_searchers_keep_graph_consistent ... ok
+test ann_matches_exact_and_rebuilds_after_restart ... ok
+
+test result: ok. 5 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 3.29s
+
+     Running tests\catalog.rs (target\debug\build\wisedb-model/36e303341dd72bd0\out\catalog-36e303341dd72bd0.exe)
+
+running 6 tests
+test check_row_types ... ok
+test invalid_schemas_are_rejected ... ok
+test uncommitted_and_rolled_back_tables_are_invisible ... ok
+test concurrent_creates_never_share_an_id ... ok
+test duplicate_name_and_ids_increase ... ok
+test create_get_and_persist_across_restart ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+
+     Running tests\encoding_props.rs (target\debug\build\wisedb-model/84dcc73b45596f09\out\encoding_props-84dcc73b45596f09.exe)
+
+running 12 tests
+test bogus_vector_length_does_not_allocate ... ok
+test json_and_vector_are_not_keyable ... ok
+test nan_is_canonical_and_zero_signs_differ_consistently ... ok
+test prefix_end_bounds_all_extensions ... ok
+test hostile_input_never_panics ... ok
+test value_roundtrip ... ok
+test desc_roundtrip ... ok
+test desc_reverses_order ... ok
+test key_roundtrip ... ok
+test truncated_is_error_or_prefix_safe ... ok
+test order_is_preserved ... ok
+test composite_matches_vec_order ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.25s
+
+     Running tests\hnsw.rs (target\debug\build\wisedb-model/7334894d55dd61df\out\hnsw-7334894d55dd61df.exe)
+
+running 11 tests
+test tuning_recall_vs_ef_m_and_data ... ignored
+test empty_single_and_k_edges ... ok
+test delete_everything_then_reuse ... ok
+test tiny_graphs_are_exact ... ok
+test duplicate_vectors_are_fine ... ok
+test delete_update_and_reinsert ... ok
+test same_seed_same_graph_different_seed_may_differ ... ok
+test filter_restricts_results ... ok
+test larger_ef_does_not_reduce_recall ... ok
+test results_are_well_formed ... ok
+test recall_at_10_is_high_for_all_metrics ... ok
+
+test result: ok. 10 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 9.56s
+
+     Running tests\hybrid.rs (target\debug\build\wisedb-model/8cdd36fb173f9fc7\out\hybrid-8cdd36fb173f9fc7.exe)
+
+running 8 tests
+test latency_by_selectivity ... ignored
+test edge_cases_and_errors ... ok
+test prefilter_is_exact_and_needs_no_graph ... ok
+test no_filter_and_pk_filter ... ok
+test same_snapshot_own_writes_updates_rollback ... ok
+test auto_picks_strategy_by_matching_count ... ok
+test ef_doubles_until_k_results_are_found ... ok
+test filtered_ann_respects_filter_and_has_high_recall_across_selectivity ... ok
+
+test result: ok. 7 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 20.20s
+
+     Running tests\store.rs (target\debug\build\wisedb-model/cc274d12ce06425c\out\store-cc274d12ce06425c.exe)
+
+running 7 tests
+test relational_crud_and_scan_order ... ok
+test models_do_not_bleed_into_each_other ... ok
+test documents_roundtrip_order_and_validation ... ok
+test wide_column_partitions_clustering_desc_and_delete ... ok
+test secondary_index_backfill_maintenance_and_atomicity ... ok
+test rows_survive_restart_and_rollback_hides_writes ... ok
+test relational_with_index_matches_model ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.23s
+
+     Running tests\vector.rs (target\debug\build\wisedb-model/68499f8fca07ba11\out\vector-68499f8fca07ba11.exe)
+
+running 7 tests
+test brute_force_speed ... ignored
+test distance_basics ... ok
+test vector_bytes_roundtrip_and_reject_bad_length ... ok
+test bad_vectors_are_rejected_on_write ... ok
+test search_order_ties_k_edges_and_nulls ... ok
+test update_delete_rollback_and_restart ... ok
+test search_matches_naive_sort ... ok
+
+test result: ok. 6 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.65s
+
+     Running unittests src\lib.rs (target\debug\build\wisedb-raft/c83ab0654b69ee4b\out\wisedb_raft-c83ab0654b69ee4b.exe)
+
+running 1 test
+test addr::tests::split_and_fallback ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\batch_apply.rs (target\debug\build\wisedb-raft/e63d49aed114b7d1\out\batch_apply-e63d49aed114b7d1.exe)
+
+running 2 tests
+test concurrent_proposals_are_applied_in_batches_each_with_its_own_result_and_survive_wal_tail_loss ... ok
+test failure_in_the_middle_of_a_batch_stops_the_node_and_restart_applies_the_rest_exactly_once ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.42s
+
+     Running tests\cluster.rs (target\debug\build\wisedb-raft/e078bdba571fc9d5\out\cluster-e078bdba571fc9d5.exe)
+
+running 10 tests
+test follower_refuses_writes_and_names_the_leader ... ok
+test strong_read_barrier_leader_ok_follower_redirected ... ok
+test failed_command_changes_nothing_anywhere ... ok
+test three_nodes_replicate_the_same_data ... ok
+test concurrent_writes_with_batch_apply_leave_three_nodes_identical ... ok
+test whole_cluster_restart_keeps_data_and_does_not_double_apply ... ok
+test partitioned_old_leader_is_stale_for_eventual_and_refused_for_strong ... ok
+test leader_failure_new_leader_and_old_node_catches_up ... ok
+test lagging_follower_gets_a_snapshot ... ok
+test chaos_kill_and_partition_never_lose_acked_writes ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 22.70s
+
+     Running tests\failstop.rs (target\debug\build\wisedb-raft/f833ab0ab50f959b\out\failstop-f833ab0ab50f959b.exe)
+
+running 2 tests
+test only_storage_and_conflict_errors_are_node_local ... ok
+test disk_error_in_apply_stops_the_node_instead_of_skipping_the_write ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s
+
+     Running unittests src\lib.rs (target\debug\build\wisedb-server/91fafdc978585fb6\out\wisedb_server-91fafdc978585fb6.exe)
+
+running 2 tests
+test auth::tests::ct_eq_basics ... ok
+test auth::tests::short_token_is_refused ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running unittests src\main.rs (target\debug\build\wisedb-server/077e4108eb7b1773\out\wisedb_server-077e4108eb7b1773.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\auth.rs (target\debug\build\wisedb-server/49d0dfc90bcbc722\out\auth-49d0dfc90bcbc722.exe)
+
+running 3 tests
+test client_port_has_no_raft_or_admin_rpc ... ok
+test execute_needs_the_right_token ... ok
+test no_token_configured_means_open ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
+
+     Running tests\cluster.rs (target\debug\build\wisedb-server/712fe4814070b920\out\cluster-712fe4814070b920.exe)
+
+running 8 tests
+test cluster_with_auth_forms_and_serves_only_authenticated_clients ... ok
+test cluster_over_tls_with_token_replicates ... ok
+test writes_go_through_raft_and_reads_follow_the_rules ... ok
+test transaction_is_one_atomic_replicated_command ... ok
+test peer_port_demands_a_client_certificate ... ok
+test two_simultaneous_membership_changes_are_serialized_and_both_succeed ... ok
+test admin_commands_over_execute_add_remove_and_need_the_admin_token ... ok
+test fourth_node_joins_as_learner_then_voter_and_data_is_identical ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.51s
+
+     Running tests\grpc.rs (target\debug\build\wisedb-server/a5e1f03d93f3299e\out\grpc-a5e1f03d93f3299e.exe)
+
+running 8 tests
+test consistency_field_is_accepted_and_hidden ... ok
+test errors_are_reported_with_partial_results ... ok
+test quick_transaction_within_limits_still_commits ... ok
+test script_over_the_wire ... ok
+test sessions_keep_transactions_across_calls_and_are_isolated ... ok
+test idle_session_with_open_txn_is_expired_and_rolled_back ... ok
+test many_concurrent_clients ... ok
+test active_client_cannot_hold_a_transaction_open_forever ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.49s
+
+     Running tests\hardening.rs (target\debug\build\wisedb-server/7cca0c3ae529e124\out\hardening-7cca0c3ae529e124.exe)
+
+running 10 tests
+test every_error_kind_maps_to_its_wire_code ... ok
+test request_past_its_deadline_gets_timeout_code ... ok
+test session_ids_are_server_made_random_and_unknown_ids_are_refused ... ok
+test too_many_concurrent_requests_are_turned_away_immediately ... ok
+test write_write_conflict_reports_conflict_code_end_to_end ... ok
+test shutdown_lets_inflight_finish_and_turns_new_requests_away ... ok
+test fail_stopped_node_refuses_even_eventual_reads_at_the_service ... ok
+test result_over_max_rows_is_resource_exhausted_not_truncated ... ok
+test serve_exits_with_failstop_when_the_raft_node_stops ... ok
+test big_request_under_the_cap_works_and_over_it_is_refused ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.29s
+
+     Running tests\tls.rs (target\debug\build\wisedb-server/764bf281b72c5693\out\tls-764bf281b72c5693.exe)
+
+running 3 tests
+test plaintext_client_cannot_use_a_tls_server ... ok
+test client_trusting_a_different_ca_is_refused ... ok
+test client_with_the_right_ca_talks_over_tls ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+     Running unittests src\lib.rs (target\debug\build\wisedb-storage/3d24126ce8cacc87\out\wisedb_storage-3d24126ce8cacc87.exe)
+
+running 127 tests
+test batch::tests::clone_is_equal ... ok
+test batch::tests::new_batch_is_empty ... ok
+test bloom::tests::decode_rejects_garbage ... ok
+test batch::tests::ops_keep_insertion_order ... ok
+test bloom::tests::huge_bits_per_key_is_capped ... ok
+test bloom::tests::disabled_filter_always_says_maybe ... ok
+test bloom::tests::tiny_filters_work ... ok
+test bloom::tests::encode_decode_roundtrip ... ok
+test bloom::tests::key_hash_is_stable ... ok
+test cache::tests::evicts_least_recently_used ... ok
+test cache::tests::hit_and_miss_are_counted ... ok
+test cache::tests::oversized_blocks_and_zero_capacity_are_not_cached ... ok
+test cache::tests::reinserting_does_not_leak_bytes ... ok
+test config::tests::empty_toml_gives_defaults ... ok
+test config::tests::partial_config_keeps_other_defaults ... ok
+test config::tests::bad_input_is_rejected ... ok
+test config::tests::out_of_range_values_are_rejected ... ok
+test config::tests::every_key_can_be_set ... ok
+test db_tests::basic_operations ... ok
+test config::tests::loads_from_file ... ok
+test db_tests::complete_batch_survives_reopen ... ok
+test db_tests::db_works_as_dyn_engine ... ok
+test db_tests::corrupt_sstable_surfaces_an_error_not_a_missing_key ... ok
+test bloom::tests::more_bits_means_fewer_false_positives ... ok
+test db_tests::five_million_overwrites_keep_disk_bounded ... ignored, dheema: 5 million overwrites
+test db_tests::db_opens_from_toml_options ... ok
+test bloom::tests::no_false_negatives ... ok
+test db_tests::compact_moves_l0_into_sorted_l1 ... ok
+test bloom::tests::false_positive_rate_under_two_percent ... ok
+test db_tests::flush_moves_data_to_an_sstable ... ok
+test db_tests::compaction_drops_tombstones_and_survives_reopen ... ok
+test db_tests::flush_counter_is_visible_as_soon_as_flush_returns ... ok
+test db_tests::db_works_with_block_cache_disabled ... ok
+test db_tests::half_written_batch_is_dropped_entirely ... ok
+test db_tests::default_open_with_fsync_per_write_survives_reopen ... ok
+test db_tests::one_million_puts_survive_restart ... ignored, dheema: 1 million puts
+test db_tests::open_fails_on_mid_file_corruption ... ok
+test db_tests::open_rejects_invalid_options ... ok
+test db_tests::metrics_include_block_cache ... ok
+test db_tests::missing_sstable_fails_open ... ok
+test db_tests::metrics_count_operations ... ok
+test db_tests::orphan_compaction_output_is_cleaned ... ok
+test db_tests::orphan_sstable_and_tmp_files_are_cleaned_up ... ok
+test db_tests::open_scan_survives_compaction ... ok
+test db_tests::second_open_of_same_directory_is_rejected ... ok
+test db_tests::stale_wal_below_min_log_is_ignored ... ok
+test db_tests::crash_recovery_restores_all_keys ... ok
+test manifest::tests::decode_rejects_hostile_payloads ... ok
+test manifest::tests::edit_roundtrip ... ok
+test manifest::tests::mid_file_corruption_is_an_error ... ok
+test db_tests::tombstone_shadows_older_layers ... ok
+test db_tests::torn_write_loses_only_the_last_record ... ok
+test memtable::tests::approx_size_grows_and_new_is_empty ... ok
+test manifest::tests::state_survives_reopen ... ok
+test memtable::tests::cursor_walks_sorted_and_stays_finished ... ok
+test memtable::tests::delete_leaves_tombstone ... ok
+test memtable::tests::iter_returns_everything_sorted ... ok
+test memtable::tests::concurrent_puts_from_many_threads ... ok
+test memtable::tests::missing_key_is_none ... ok
+test memtable::tests::overwrite_returns_last_value ... ok
+test memtable::tests::put_then_get ... ok
+test memtable::tests::range_is_sorted_and_end_exclusive ... ok
+test merge::tests::disjoint_sources_interleave_in_order ... ok
+test merge::tests::empty_inputs ... ok
+test merge::tests::error_is_surfaced_and_stops_iteration ... ok
+test merge::tests::error_on_first_entry ... ok
+test db_tests::group_commit_shares_fsyncs_between_concurrent_writers ... ok
+test merge::tests::merge_equals_btreemap_model ... ok
+test merge::tests::newest_source_wins_on_duplicate_keys ... ok
+test merge::tests::single_source_passes_through ... ok
+test merge::tests::tombstone_shadows_older_value_and_is_emitted ... ok
+test mvcc::tests::batch_is_visible_all_at_once ... ok
+test mvcc::tests::decode_rejects_malformed_input ... ok
+test db_tests::repeated_reopens_accumulate_data ... ok
+test mvcc::tests::delete_is_a_version ... ok
+test mvcc::tests::get_at_sees_the_version_as_of_read_ts ... ok
+test mvcc::tests::internal_order_is_user_key_then_newest_first ... ok
+test mvcc::tests::key_roundtrip ... ok
+test mvcc::tests::neighbouring_keys_do_not_leak_into_each_other ... ok
+test mvcc::tests::scan_at_shows_one_visible_version_per_key ... ok
+test memtable::tests::matches_btreemap_model ... ok
+test merge::tests::merge_is_lazy_over_sstables ... ok
+test sstable_reader::tests::cached_table_reads_each_block_from_disk_once ... ok
+test db_tests::many_flushes_match_a_model_before_and_after_reopen ... ok
+test mvcc::tests::versions_survive_flush_compaction_and_reopen ... ok
+test sstable_reader::tests::corrupt_data_block_is_detected_only_where_it_is ... ok
+test sstable_reader::tests::empty_table ... ok
+test sstable_reader::tests::corrupt_index_bloom_or_footer_fails_open ... ok
+test sstable_reader::tests::concurrent_reads ... ok
+test sstable_reader::tests::absent_keys_mostly_skip_disk_reads ... ok
+test db_tests::group_commit_survives_rotation_and_reopen ... ok
+test sstable_reader::tests::file_size_is_sensible ... ok
+test sstable_reader::tests::hostile_index_is_rejected_without_huge_allocation ... ok
+test manifest::tests::torn_tail_is_dropped_at_every_cut ... ok
+test sstable_reader::tests::huge_values_roundtrip ... ok
+test sstable_reader::tests::iter_and_range_semantics ... ok
+test sstable_reader::tests::keys_outside_range_and_at_block_boundaries ... ok
+test sstable_reader::tests::memtable_flush_roundtrip ... ok
+test sstable_reader::tests::non_sstable_files_are_rejected ... ok
+test sstable_reader::tests::single_entry_and_empty_key_and_value ... ok
+test sstable_reader::tests::tombstone_is_distinct_from_missing ... ok
+test sstable_reader::tests::works_without_bloom ... ok
+test sstable_reader::tests::writer_rejects_unsorted_and_cleans_up ... ok
+test wal::tests::append_then_replay_returns_records_in_order ... ok
+test wal::tests::corrupt_last_record_is_treated_as_torn_tail ... ok
+test wal::tests::decode_reports_incomplete_and_bad_checksum ... ok
+test wal::tests::encode_decode_roundtrip_for_every_type ... ok
+test wal::tests::every_n_batches_file_writes_until_the_nth_append ... ok
+test wal::tests::every_n_syncs_every_n_appends ... ok
+test wal::tests::every_write_and_os_decides_sync_counts ... ok
+test wal::tests::mid_file_corruption_is_an_error ... ok
+test wal::tests::put_record_has_the_documented_layout ... ok
+test wal::tests::reopen_appends_after_existing_records ... ok
+test wal::tests::replay_of_missing_file_is_empty ... ok
+test wal::tests::torn_tail_at_every_cut_point_keeps_earlier_records ... ok
+test wal::tests::unknown_type_with_valid_crc_is_corruption ... ok
+test sstable_reader::tests::open_never_panics_on_garbage ... ok
+test sstable_reader::tests::matches_btreemap_model ... ok
+test sstable_reader::tests::hundred_thousand_keys_random_gets ... ok
+test db_tests::readers_never_see_data_vanish_during_flushes ... ok
+test db_tests::matches_model_across_flushes_and_reopens ... ok
+test sstable_reader::tests::every_single_byte_flip_is_detected ... ok
+test sstable_reader::tests::every_truncation_fails_cleanly ... ok
+test mvcc::tests::matches_versioned_model ... ok
+test db_tests::background_compaction_keeps_tables_bounded ... ok
+test db_tests::compaction_is_not_starved_by_continuous_writes ... ok
+test db_tests::concurrent_writers_with_tight_backpressure ... ok
+
+test result: ok. 125 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 27.92s
+
+     Running tests\api_surface.rs (target\debug\build\wisedb-storage/9c0aaa79f21c9887\out\api_surface-9c0aaa79f21c9887.exe)
+
+running 7 tests
+test batch_and_entry_shapes_are_frozen ... ok
+test compaction_traits_are_object_safe ... ok
+test mvcc_signatures_are_frozen ... ok
+test engine_trait_signatures_are_frozen ... ok
+test error_variants_are_matchable ... ok
+test db_signatures_are_frozen ... ok
+test option_and_stats_shapes_are_frozen ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests\logging.rs (target\debug\build\wisedb-storage/8baee3486b8af36d\out\logging-8baee3486b8af36d.exe)
+
+running 1 test
+test flush_compaction_and_open_are_logged ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+     Running unittests src\lib.rs (target\debug\build\wisedb-txn/1ee11ed0f27f4f07\out\wisedb_txn-1ee11ed0f27f4f07.exe)
+
+running 19 tests
+test tests::disjoint_writes_commit_and_delete_conflicts ... ok
+test tests::read_only_and_rollback_write_nothing ... ok
+test tests::reserved_keys_are_rejected ... ok
+test tests::read_your_own_writes_and_commit_visibility ... ok
+test tests::conflict_history_is_pruned ... ok
+test tests::second_writer_of_same_key_conflicts ... ok
+test tests::multi_key_transaction_is_all_or_nothing_after_restart ... ok
+test tests::stats_count_commits_conflicts_and_rollbacks ... ok
+test tests::snapshot_ignores_later_commits ... ok
+test tests::txn_scan_merges_local_writes_with_snapshot ... ok
+test tests::timestamps_and_data_survive_restart ... ok
+test tests::torn_commit_record_loses_the_whole_transaction ... ok
+test tests::concurrent_counter_has_no_lost_updates ... ok
+test tests::gc_expands_range_so_versions_of_a_key_are_never_split ... ok
+test tests::gc_drops_tombstones_without_resurrecting_old_versions ... ok
+test tests::txn_scan_matches_model ... ok
+test tests::long_snapshot_keeps_its_versions_across_compaction ... ok
+test tests::gc_reclaims_old_versions_once_snapshot_is_dropped ... ok
+test tests::matches_snapshot_isolation_model ... ok
+
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.06s
+
+     Running tests\api_surface.rs (target\debug\build\wisedb-txn/4387a51fe787e612\out\api_surface-4387a51fe787e612.exe)
+
+running 2 tests
+test stats_and_error_shapes_are_frozen ... ok
+test txn_signatures_are_frozen ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\group_commit.rs (target\debug\build\wisedb-txn/e92d6cde44645dde\out\group_commit-e92d6cde44645dde.exe)
+
+running 5 tests
+test a_pending_commit_still_conflicts_with_a_later_writer_of_the_same_key ... ok
+test failed_write_poisons_the_manager_and_nobody_after_it_is_acked ... ok
+test later_ts_that_is_durable_first_stays_invisible_until_the_earlier_one_lands ... ok
+test restart_after_concurrent_commits_continues_from_durable_ts ... ok
+test concurrent_commits_never_expose_a_hole_and_ts_order_is_kept ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.28s
+
+   Doc-tests wisedb_bench
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests wisedb_exec
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests wisedb_lang
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests wisedb_model
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests wisedb_raft
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests wisedb_server
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+   Doc-tests wisedb_storage
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests wisedb_txn
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+```
+
+</details>
+
+<details><summary>Run 3</summary>
+
+```text
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.10s
+     Running unittests src\lib.rs (target\debug\build\wisedb-bench/a525689950938bd8\out\wisedb_bench-a525689950938bd8.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\bin\bench.rs (target\debug\build\wisedb-bench/1c2a0ae51811292f\out\bench-1c2a0ae51811292f.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\bin\bench_commit.rs (target\debug\build\wisedb-bench/4695272a9ffac635\out\bench_commit-4695272a9ffac635.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\bin\demo.rs (target\debug\build\wisedb-bench/36bea5f00f5a25dc\out\demo-36bea5f00f5a25dc.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\smoke.rs (target\debug\build\wisedb-bench/042b0905024c7427\out\smoke-042b0905024c7427.exe)
+
+running 1 test
+test text_to_result_roundtrip_and_vector ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running unittests src\main.rs (target\debug\build\wisedb-cli/f36eab60e3517f53\out\wisedb_cli-f36eab60e3517f53.exe)
+
+running 1 test
+test tests::hints_follow_error_code ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\lib.rs (target\debug\build\wisedb-exec/a682f5e1281bbae8\out\wisedb_exec-a682f5e1281bbae8.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\exec.rs (target\debug\build\wisedb-exec/9340427e5ebdd2eb\out\exec-9340427e5ebdd2eb.exe)
+
+running 13 tests
+test script_runs_end_to_end ... ok
+test error_kinds ... ok
+test conflicting_sessions_first_committer_wins ... ok
+test transactions_commit_rollback_and_auto_commit ... ok
+test too_many_rows_is_an_error_not_a_silent_cut ... ok
+test secondary_index_is_used_and_maintained ... ok
+test documents ... ok
+test relational_crud_filter_limit_projection ... ok
+test errors_are_reported ... ok
+test kv_drop_and_consistency ... ok
+test nearest_exact_ann_and_hybrid_agree ... ok
+test wide_column_partition_reads ... ok
+test passed_deadline_stops_a_scan_midway ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.27s
+
+     Running unittests src\lib.rs (target\debug\build\wisedb-lang/87ff195d312eb08e\out\wisedb_lang-87ff195d312eb08e.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\lang.rs (target\debug\build\wisedb-lang/24ed1362ceea26bc\out\lang-24ed1362ceea26bc.exe)
+
+running 19 tests
+test a_very_different_language_works_without_code_changes ... ok
+test is_complete_tells_repl_when_to_send ... ok
+test ambiguous_patterns_are_reported ... ok
+test admin_ops_parse ... ok
+test errors_carry_line_and_column_and_say_what_was_expected ... ok
+test expression_precedence_parens_and_not ... ok
+test scripts_comments_and_multiple_statements ... ok
+test every_op_type_parses ... ok
+test semantic_checks_at_parse_time ... ok
+test reasonable_nesting_still_parses_and_survives_json_roundtrip ... ok
+test unfilled_template_fails_and_lists_every_placeholder ... ok
+test oversized_script_is_rejected_up_front ... ok
+test invalid_language_files_are_rejected_with_reasons ... ok
+test deeply_nested_not_is_rejected_not_crashed ... ok
+test arbitrary_text_never_panics ... ok
+test deeply_nested_parentheses_are_rejected_not_crashed ... ok
+test expr_roundtrips_through_the_parser ... ok
+test random_token_soup_never_panics ... ok
+test very_long_and_chain_is_rejected_not_crashed ... ok
+
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.50s
+
+     Running unittests src\lib.rs (target\debug\build\wisedb-model/b3df2409591d4a69\out\wisedb_model-b3df2409591d4a69.exe)
+
+running 1 test
+test ann::tests::older_op_cannot_overwrite_newer ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\ann.rs (target\debug\build\wisedb-model/ec0f62bb1d362f1a\out\ann-ec0f62bb1d362f1a.exe)
+
+running 7 tests
+test checkpoint_100k_clustered ... ignored
+test checkpoint_100k_uniform_worst_case ... ignored
+test bad_arguments ... ok
+test update_moves_vector_and_null_removes_it ... ok
+test rollback_snapshot_and_own_writes ... ok
+test concurrent_writers_and_searchers_keep_graph_consistent ... ok
+test ann_matches_exact_and_rebuilds_after_restart ... ok
+
+test result: ok. 5 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 4.01s
+
+     Running tests\catalog.rs (target\debug\build\wisedb-model/36e303341dd72bd0\out\catalog-36e303341dd72bd0.exe)
+
+running 6 tests
+test check_row_types ... ok
+test uncommitted_and_rolled_back_tables_are_invisible ... ok
+test invalid_schemas_are_rejected ... ok
+test concurrent_creates_never_share_an_id ... ok
+test duplicate_name_and_ids_increase ... ok
+test create_get_and_persist_across_restart ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+     Running tests\encoding_props.rs (target\debug\build\wisedb-model/84dcc73b45596f09\out\encoding_props-84dcc73b45596f09.exe)
+
+running 12 tests
+test bogus_vector_length_does_not_allocate ... ok
+test nan_is_canonical_and_zero_signs_differ_consistently ... ok
+test json_and_vector_are_not_keyable ... ok
+test prefix_end_bounds_all_extensions ... ok
+test hostile_input_never_panics ... ok
+test value_roundtrip ... ok
+test desc_roundtrip ... ok
+test key_roundtrip ... ok
+test order_is_preserved ... ok
+test truncated_is_error_or_prefix_safe ... ok
+test desc_reverses_order ... ok
+test composite_matches_vec_order ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.39s
+
+     Running tests\hnsw.rs (target\debug\build\wisedb-model/7334894d55dd61df\out\hnsw-7334894d55dd61df.exe)
+
+running 11 tests
+test tuning_recall_vs_ef_m_and_data ... ignored
+test empty_single_and_k_edges ... ok
+test delete_everything_then_reuse ... ok
+test tiny_graphs_are_exact ... ok
+test duplicate_vectors_are_fine ... ok
+test delete_update_and_reinsert ... ok
+test same_seed_same_graph_different_seed_may_differ ... ok
+test filter_restricts_results ... ok
+test larger_ef_does_not_reduce_recall ... ok
+test results_are_well_formed ... ok
+test recall_at_10_is_high_for_all_metrics ... ok
+
+test result: ok. 10 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 11.35s
+
+     Running tests\hybrid.rs (target\debug\build\wisedb-model/8cdd36fb173f9fc7\out\hybrid-8cdd36fb173f9fc7.exe)
+
+running 8 tests
+test latency_by_selectivity ... ignored
+test edge_cases_and_errors ... ok
+test prefilter_is_exact_and_needs_no_graph ... ok
+test no_filter_and_pk_filter ... ok
+test same_snapshot_own_writes_updates_rollback ... ok
+test auto_picks_strategy_by_matching_count ... ok
+test ef_doubles_until_k_results_are_found ... ok
+test filtered_ann_respects_filter_and_has_high_recall_across_selectivity ... ok
+
+test result: ok. 7 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 18.12s
+
+     Running tests\store.rs (target\debug\build\wisedb-model/cc274d12ce06425c\out\store-cc274d12ce06425c.exe)
+
+running 7 tests
+test documents_roundtrip_order_and_validation ... ok
+test models_do_not_bleed_into_each_other ... ok
+test wide_column_partitions_clustering_desc_and_delete ... ok
+test relational_crud_and_scan_order ... ok
+test secondary_index_backfill_maintenance_and_atomicity ... ok
+test rows_survive_restart_and_rollback_hides_writes ... ok
+test relational_with_index_matches_model ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.12s
+
+     Running tests\vector.rs (target\debug\build\wisedb-model/68499f8fca07ba11\out\vector-68499f8fca07ba11.exe)
+
+running 7 tests
+test brute_force_speed ... ignored
+test distance_basics ... ok
+test vector_bytes_roundtrip_and_reject_bad_length ... ok
+test bad_vectors_are_rejected_on_write ... ok
+test search_order_ties_k_edges_and_nulls ... ok
+test update_delete_rollback_and_restart ... ok
+test search_matches_naive_sort ... ok
+
+test result: ok. 6 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.64s
+
+     Running unittests src\lib.rs (target\debug\build\wisedb-raft/c83ab0654b69ee4b\out\wisedb_raft-c83ab0654b69ee4b.exe)
+
+running 1 test
+test addr::tests::split_and_fallback ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\batch_apply.rs (target\debug\build\wisedb-raft/e63d49aed114b7d1\out\batch_apply-e63d49aed114b7d1.exe)
+
+running 2 tests
+test concurrent_proposals_are_applied_in_batches_each_with_its_own_result_and_survive_wal_tail_loss ... ok
+test failure_in_the_middle_of_a_batch_stops_the_node_and_restart_applies_the_rest_exactly_once ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.43s
+
+     Running tests\cluster.rs (target\debug\build\wisedb-raft/e078bdba571fc9d5\out\cluster-e078bdba571fc9d5.exe)
+
+running 10 tests
+test follower_refuses_writes_and_names_the_leader ... ok
+test strong_read_barrier_leader_ok_follower_redirected ... ok
+test failed_command_changes_nothing_anywhere ... ok
+test three_nodes_replicate_the_same_data ... ok
+test concurrent_writes_with_batch_apply_leave_three_nodes_identical ... ok
+test whole_cluster_restart_keeps_data_and_does_not_double_apply ... ok
+test leader_failure_new_leader_and_old_node_catches_up ... ok
+test partitioned_old_leader_is_stale_for_eventual_and_refused_for_strong ... ok
+test lagging_follower_gets_a_snapshot ... ok
+test chaos_kill_and_partition_never_lose_acked_writes ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 26.63s
+
+     Running tests\failstop.rs (target\debug\build\wisedb-raft/f833ab0ab50f959b\out\failstop-f833ab0ab50f959b.exe)
+
+running 2 tests
+test only_storage_and_conflict_errors_are_node_local ... ok
+test disk_error_in_apply_stops_the_node_instead_of_skipping_the_write ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s
+
+     Running unittests src\lib.rs (target\debug\build\wisedb-server/91fafdc978585fb6\out\wisedb_server-91fafdc978585fb6.exe)
+
+running 2 tests
+test auth::tests::ct_eq_basics ... ok
+test auth::tests::short_token_is_refused ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running unittests src\main.rs (target\debug\build\wisedb-server/077e4108eb7b1773\out\wisedb_server-077e4108eb7b1773.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\auth.rs (target\debug\build\wisedb-server/49d0dfc90bcbc722\out\auth-49d0dfc90bcbc722.exe)
+
+running 3 tests
+test client_port_has_no_raft_or_admin_rpc ... ok
+test no_token_configured_means_open ... ok
+test execute_needs_the_right_token ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+
+     Running tests\cluster.rs (target\debug\build\wisedb-server/712fe4814070b920\out\cluster-712fe4814070b920.exe)
+
+running 8 tests
+test cluster_with_auth_forms_and_serves_only_authenticated_clients ... ok
+test cluster_over_tls_with_token_replicates ... ok
+test peer_port_demands_a_client_certificate ... ok
+test writes_go_through_raft_and_reads_follow_the_rules ... ok
+test transaction_is_one_atomic_replicated_command ... ok
+test two_simultaneous_membership_changes_are_serialized_and_both_succeed ... ok
+test admin_commands_over_execute_add_remove_and_need_the_admin_token ... ok
+test fourth_node_joins_as_learner_then_voter_and_data_is_identical ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.43s
+
+     Running tests\grpc.rs (target\debug\build\wisedb-server/a5e1f03d93f3299e\out\grpc-a5e1f03d93f3299e.exe)
+
+running 8 tests
+test consistency_field_is_accepted_and_hidden ... ok
+test errors_are_reported_with_partial_results ... ok
+test quick_transaction_within_limits_still_commits ... ok
+test script_over_the_wire ... ok
+test sessions_keep_transactions_across_calls_and_are_isolated ... ok
+test idle_session_with_open_txn_is_expired_and_rolled_back ... ok
+test many_concurrent_clients ... ok
+test active_client_cannot_hold_a_transaction_open_forever ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.51s
+
+     Running tests\hardening.rs (target\debug\build\wisedb-server/7cca0c3ae529e124\out\hardening-7cca0c3ae529e124.exe)
+
+running 10 tests
+test every_error_kind_maps_to_its_wire_code ... ok
+test request_past_its_deadline_gets_timeout_code ... ok
+test session_ids_are_server_made_random_and_unknown_ids_are_refused ... ok
+test too_many_concurrent_requests_are_turned_away_immediately ... ok
+test write_write_conflict_reports_conflict_code_end_to_end ... ok
+test shutdown_lets_inflight_finish_and_turns_new_requests_away ... ok
+test result_over_max_rows_is_resource_exhausted_not_truncated ... ok
+test fail_stopped_node_refuses_even_eventual_reads_at_the_service ... ok
+test serve_exits_with_failstop_when_the_raft_node_stops ... ok
+test big_request_under_the_cap_works_and_over_it_is_refused ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.19s
+
+     Running tests\tls.rs (target\debug\build\wisedb-server/764bf281b72c5693\out\tls-764bf281b72c5693.exe)
+
+running 3 tests
+test plaintext_client_cannot_use_a_tls_server ... ok
+test client_trusting_a_different_ca_is_refused ... ok
+test client_with_the_right_ca_talks_over_tls ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s
+
+     Running unittests src\lib.rs (target\debug\build\wisedb-storage/3d24126ce8cacc87\out\wisedb_storage-3d24126ce8cacc87.exe)
+
+running 127 tests
+test batch::tests::clone_is_equal ... ok
+test batch::tests::new_batch_is_empty ... ok
+test batch::tests::ops_keep_insertion_order ... ok
+test bloom::tests::decode_rejects_garbage ... ok
+test bloom::tests::disabled_filter_always_says_maybe ... ok
+test bloom::tests::huge_bits_per_key_is_capped ... ok
+test bloom::tests::key_hash_is_stable ... ok
+test bloom::tests::encode_decode_roundtrip ... ok
+test cache::tests::oversized_blocks_and_zero_capacity_are_not_cached ... ok
+test cache::tests::hit_and_miss_are_counted ... ok
+test bloom::tests::tiny_filters_work ... ok
+test cache::tests::evicts_least_recently_used ... ok
+test cache::tests::reinserting_does_not_leak_bytes ... ok
+test config::tests::empty_toml_gives_defaults ... ok
+test config::tests::bad_input_is_rejected ... ok
+test config::tests::every_key_can_be_set ... ok
+test config::tests::out_of_range_values_are_rejected ... ok
+test config::tests::partial_config_keeps_other_defaults ... ok
+test config::tests::loads_from_file ... ok
+test db_tests::basic_operations ... ok
+test db_tests::corrupt_sstable_surfaces_an_error_not_a_missing_key ... ok
+test db_tests::complete_batch_survives_reopen ... ok
+test bloom::tests::more_bits_means_fewer_false_positives ... ok
+test db_tests::db_works_as_dyn_engine ... ok
+test db_tests::five_million_overwrites_keep_disk_bounded ... ignored, dheema: 5 million overwrites
+test db_tests::db_opens_from_toml_options ... ok
+test bloom::tests::no_false_negatives ... ok
+test db_tests::flush_moves_data_to_an_sstable ... ok
+test bloom::tests::false_positive_rate_under_two_percent ... ok
+test db_tests::compact_moves_l0_into_sorted_l1 ... ok
+test db_tests::compaction_drops_tombstones_and_survives_reopen ... ok
+test db_tests::flush_counter_is_visible_as_soon_as_flush_returns ... ok
+test db_tests::half_written_batch_is_dropped_entirely ... ok
+test db_tests::db_works_with_block_cache_disabled ... ok
+test db_tests::default_open_with_fsync_per_write_survives_reopen ... ok
+test db_tests::one_million_puts_survive_restart ... ignored, dheema: 1 million puts
+test db_tests::metrics_include_block_cache ... ok
+test db_tests::metrics_count_operations ... ok
+test db_tests::missing_sstable_fails_open ... ok
+test db_tests::open_rejects_invalid_options ... ok
+test db_tests::open_fails_on_mid_file_corruption ... ok
+test db_tests::orphan_sstable_and_tmp_files_are_cleaned_up ... ok
+test db_tests::orphan_compaction_output_is_cleaned ... ok
+test db_tests::open_scan_survives_compaction ... ok
+test db_tests::second_open_of_same_directory_is_rejected ... ok
+test db_tests::stale_wal_below_min_log_is_ignored ... ok
+test db_tests::crash_recovery_restores_all_keys ... ok
+test manifest::tests::decode_rejects_hostile_payloads ... ok
+test manifest::tests::edit_roundtrip ... ok
+test manifest::tests::mid_file_corruption_is_an_error ... ok
+test manifest::tests::state_survives_reopen ... ok
+test db_tests::torn_write_loses_only_the_last_record ... ok
+test memtable::tests::approx_size_grows_and_new_is_empty ... ok
+test db_tests::tombstone_shadows_older_layers ... ok
+test memtable::tests::cursor_walks_sorted_and_stays_finished ... ok
+test memtable::tests::delete_leaves_tombstone ... ok
+test memtable::tests::iter_returns_everything_sorted ... ok
+test memtable::tests::concurrent_puts_from_many_threads ... ok
+test memtable::tests::missing_key_is_none ... ok
+test memtable::tests::overwrite_returns_last_value ... ok
+test memtable::tests::put_then_get ... ok
+test memtable::tests::range_is_sorted_and_end_exclusive ... ok
+test merge::tests::disjoint_sources_interleave_in_order ... ok
+test merge::tests::empty_inputs ... ok
+test merge::tests::error_is_surfaced_and_stops_iteration ... ok
+test merge::tests::error_on_first_entry ... ok
+test db_tests::group_commit_shares_fsyncs_between_concurrent_writers ... ok
+test merge::tests::merge_equals_btreemap_model ... ok
+test merge::tests::newest_source_wins_on_duplicate_keys ... ok
+test merge::tests::single_source_passes_through ... ok
+test merge::tests::tombstone_shadows_older_value_and_is_emitted ... ok
+test mvcc::tests::batch_is_visible_all_at_once ... ok
+test mvcc::tests::decode_rejects_malformed_input ... ok
+test mvcc::tests::delete_is_a_version ... ok
+test mvcc::tests::get_at_sees_the_version_as_of_read_ts ... ok
+test mvcc::tests::internal_order_is_user_key_then_newest_first ... ok
+test mvcc::tests::key_roundtrip ... ok
+test memtable::tests::matches_btreemap_model ... ok
+test mvcc::tests::neighbouring_keys_do_not_leak_into_each_other ... ok
+test mvcc::tests::scan_at_shows_one_visible_version_per_key ... ok
+test db_tests::repeated_reopens_accumulate_data ... ok
+test merge::tests::merge_is_lazy_over_sstables ... ok
+test sstable_reader::tests::cached_table_reads_each_block_from_disk_once ... ok
+test db_tests::many_flushes_match_a_model_before_and_after_reopen ... ok
+test mvcc::tests::versions_survive_flush_compaction_and_reopen ... ok
+test sstable_reader::tests::corrupt_data_block_is_detected_only_where_it_is ... ok
+test sstable_reader::tests::empty_table ... ok
+test sstable_reader::tests::corrupt_index_bloom_or_footer_fails_open ... ok
+test sstable_reader::tests::concurrent_reads ... ok
+test sstable_reader::tests::absent_keys_mostly_skip_disk_reads ... ok
+test manifest::tests::torn_tail_is_dropped_at_every_cut ... ok
+test db_tests::group_commit_survives_rotation_and_reopen ... ok
+test sstable_reader::tests::huge_values_roundtrip ... ok
+test sstable_reader::tests::file_size_is_sensible ... ok
+test sstable_reader::tests::hostile_index_is_rejected_without_huge_allocation ... ok
+test sstable_reader::tests::iter_and_range_semantics ... ok
+test sstable_reader::tests::keys_outside_range_and_at_block_boundaries ... ok
+test sstable_reader::tests::memtable_flush_roundtrip ... ok
+test sstable_reader::tests::non_sstable_files_are_rejected ... ok
+test sstable_reader::tests::single_entry_and_empty_key_and_value ... ok
+test sstable_reader::tests::tombstone_is_distinct_from_missing ... ok
+test sstable_reader::tests::works_without_bloom ... ok
+test sstable_reader::tests::writer_rejects_unsorted_and_cleans_up ... ok
+test wal::tests::append_then_replay_returns_records_in_order ... ok
+test wal::tests::corrupt_last_record_is_treated_as_torn_tail ... ok
+test wal::tests::decode_reports_incomplete_and_bad_checksum ... ok
+test wal::tests::encode_decode_roundtrip_for_every_type ... ok
+test wal::tests::every_n_batches_file_writes_until_the_nth_append ... ok
+test wal::tests::every_n_syncs_every_n_appends ... ok
+test wal::tests::every_write_and_os_decides_sync_counts ... ok
+test wal::tests::mid_file_corruption_is_an_error ... ok
+test wal::tests::put_record_has_the_documented_layout ... ok
+test wal::tests::reopen_appends_after_existing_records ... ok
+test wal::tests::replay_of_missing_file_is_empty ... ok
+test wal::tests::torn_tail_at_every_cut_point_keeps_earlier_records ... ok
+test wal::tests::unknown_type_with_valid_crc_is_corruption ... ok
+test sstable_reader::tests::open_never_panics_on_garbage ... ok
+test sstable_reader::tests::matches_btreemap_model ... ok
+test db_tests::matches_model_across_flushes_and_reopens ... ok
+test sstable_reader::tests::hundred_thousand_keys_random_gets ... ok
+test db_tests::readers_never_see_data_vanish_during_flushes ... ok
+test mvcc::tests::matches_versioned_model ... ok
+test sstable_reader::tests::every_single_byte_flip_is_detected ... ok
+test db_tests::background_compaction_keeps_tables_bounded ... ok
+test sstable_reader::tests::every_truncation_fails_cleanly ... ok
+test db_tests::compaction_is_not_starved_by_continuous_writes ... ok
+test db_tests::concurrent_writers_with_tight_backpressure ... ok
+
+test result: ok. 125 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 24.18s
+
+     Running tests\api_surface.rs (target\debug\build\wisedb-storage/9c0aaa79f21c9887\out\api_surface-9c0aaa79f21c9887.exe)
+
+running 7 tests
+test error_variants_are_matchable ... ok
+test batch_and_entry_shapes_are_frozen ... ok
+test db_signatures_are_frozen ... ok
+test engine_trait_signatures_are_frozen ... ok
+test compaction_traits_are_object_safe ... ok
+test mvcc_signatures_are_frozen ... ok
+test option_and_stats_shapes_are_frozen ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests\logging.rs (target\debug\build\wisedb-storage/8baee3486b8af36d\out\logging-8baee3486b8af36d.exe)
+
+running 1 test
+test flush_compaction_and_open_are_logged ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+     Running unittests src\lib.rs (target\debug\build\wisedb-txn/1ee11ed0f27f4f07\out\wisedb_txn-1ee11ed0f27f4f07.exe)
+
+running 19 tests
+test tests::read_your_own_writes_and_commit_visibility ... ok
+test tests::disjoint_writes_commit_and_delete_conflicts ... ok
+test tests::read_only_and_rollback_write_nothing ... ok
+test tests::reserved_keys_are_rejected ... ok
+test tests::second_writer_of_same_key_conflicts ... ok
+test tests::snapshot_ignores_later_commits ... ok
+test tests::stats_count_commits_conflicts_and_rollbacks ... ok
+test tests::conflict_history_is_pruned ... ok
+test tests::txn_scan_merges_local_writes_with_snapshot ... ok
+test tests::multi_key_transaction_is_all_or_nothing_after_restart ... ok
+test tests::timestamps_and_data_survive_restart ... ok
+test tests::torn_commit_record_loses_the_whole_transaction ... ok
+test tests::concurrent_counter_has_no_lost_updates ... ok
+test tests::gc_expands_range_so_versions_of_a_key_are_never_split ... ok
+test tests::gc_drops_tombstones_without_resurrecting_old_versions ... ok
+test tests::txn_scan_matches_model ... ok
+test tests::long_snapshot_keeps_its_versions_across_compaction ... ok
+test tests::gc_reclaims_old_versions_once_snapshot_is_dropped ... ok
+test tests::matches_snapshot_isolation_model ... ok
+
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.96s
+
+     Running tests\api_surface.rs (target\debug\build\wisedb-txn/4387a51fe787e612\out\api_surface-4387a51fe787e612.exe)
+
+running 2 tests
+test stats_and_error_shapes_are_frozen ... ok
+test txn_signatures_are_frozen ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\group_commit.rs (target\debug\build\wisedb-txn/e92d6cde44645dde\out\group_commit-e92d6cde44645dde.exe)
+
+running 5 tests
+test a_pending_commit_still_conflicts_with_a_later_writer_of_the_same_key ... ok
+test failed_write_poisons_the_manager_and_nobody_after_it_is_acked ... ok
+test later_ts_that_is_durable_first_stays_invisible_until_the_earlier_one_lands ... ok
+test restart_after_concurrent_commits_continues_from_durable_ts ... ok
+test concurrent_commits_never_expose_a_hole_and_ts_order_is_kept ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.31s
+
+   Doc-tests wisedb_bench
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests wisedb_exec
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests wisedb_lang
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests wisedb_model
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests wisedb_raft
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests wisedb_server
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests wisedb_storage
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests wisedb_txn
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+```
+
+</details>

@@ -77,6 +77,8 @@ Repo ki har file ka kaam [../FILES.md](../FILES.md) mein hai. Har din ke test co
 - [day-31-p0.md](daily-log/day-31-p0.md)
 - [day-32-security.md](daily-log/day-32-security.md)
 - [day-33-hardening.md](daily-log/day-33-hardening.md)
+- [day-34-peer-port-membership.md](daily-log/day-34-peer-port-membership.md)
+- [day-35-group-commit.md](daily-log/day-35-group-commit.md)
 - [production-gaps.md](production-gaps.md): production se pehle ki list aur har item ka status.
 - [benchmark.md](benchmark.md): Day 28 benchmark numbers aur unki vyakhya.
 
@@ -107,6 +109,8 @@ Repo ki har file ka kaam [../FILES.md](../FILES.md) mein hai. Har din ke test co
 - [0024-p0-hardening.md](decisions/0024-p0-hardening.md): fail-stop apply, depth/size limits, session expiry.
 - [0025-auth-tls.md](decisions/0025-auth-tls.md): shared token, optional TLS, safe default.
 - [0026-session-ids-limits.md](decisions/0026-session-ids-limits.md): server session ids, request limits, shutdown.
+- [0027-peer-port-membership.md](decisions/0027-peer-port-membership.md): peer port, mTLS, dynamic membership.
+- [0028-group-commit.md](decisions/0028-group-commit.md): group commit, Raft apply batching.
 
 ## Likhne ke niyam
 - Har naye kaam ke saath uska doc update karo (setup, daily-log, ya decision).

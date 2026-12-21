@@ -11,7 +11,7 @@ Note: list ke claims code padh kar the; P0 ke teeno maine pehle verify/reproduce
 ## P1: Security aur server
 - [x] **Client API par auth/TLS** (Day 32): shared token + optional TLS, dekho [concepts/security.md](concepts/security.md). Asli binaries se smoke.
 - [x] **Server-generated session ids** (Day 33): `OpenSession` RPC, 128-bit random (OS RNG), anjaana id -> `NOT_FOUND`. Tests: `hardening.rs::session_ids_are_server_made_random_and_unknown_ids_are_refused`, `grpc.rs` expiry tests (NotFound). Mutation: lookup ko "na mile to naya banao" kiya -> test fail.
-- [ ] Raft RPC ab token se protected hai par abhi bhi client wale port par; alag port + mTLS baaki.
+- [x] **Raft alag port + mTLS** (Day 34): `WiseDbPeer` service, `--peer-addr`, `--peer-tls-cert/key/ca` (`client_ca_root`), client port par Raft RPC nahi. Decision 0027. Tests: `client_port_has_no_raft_or_admin_rpc`, `peer_port_demands_a_client_certificate`. Mutation (APPLIED): `client_auth_optional(true)` -> test fail.
 - [ ] Per-user auth/roles, mTLS, token rotation.
 - [x] **Request limits** (Day 33): timeout (`--request-timeout-secs`, cooperative scan deadline; txn khuli rehti hai, session ka reaper rollback karta hai), `--max-result-rows` -> error (kaatna nahi), `--max-inflight` semaphore + per-connection limit, keepalive (server + `GrpcTransport`), explicit message-size. Tests: `hardening.rs` (rows, timeout, inflight, big request), `exec.rs` (3). Mutations (confirmed applied): rows limit hata -> fail; timeout 30 s par fix -> fail; semaphore bada -> fail. Baaki: streaming results, aur 16 MiB server-side cap Raft alag port par jaane ke baad (abhi Raft 256 MiB ke liye server limit 256 MiB; Execute ki 16 MiB seema parser (`MAX_SCRIPT_BYTES`) lagata hai).
 - [x] **Error code enum** (Day 33): proto `ErrorCode` + `ExecuteResponse.code`, mapping ek jagah (`convert.rs::code_of`, `ExecError::kind`), purana `error` string bhi. CLI: CONFLICT -> "dobara try karo". Tests: `every_error_kind_maps_to_its_wire_code`, `write_write_conflict_reports_conflict_code_end_to_end`, CLI `hints_follow_error_code`. Mutation: Conflict ko Internal map kiya -> dono server tests fail.
@@ -20,7 +20,7 @@ Note: list ke claims code padh kar the; P0 ke teeno maine pehle verify/reproduce
 - [x] **Flaky `metrics_count_operations`** (Day 33): `flushes`/`compactions` counter state swap ke BAAD badhta tha, to `flush()` lautne par counter 0 dikh sakta tha (CI run 50603428476). Counter ab swap se pehle. Test: `flush_counter_is_visible_as_soon_as_flush_returns` (test hook, bina sleep). Mutation: counter wapas baad mein -> CI jaisa `left: 0, right: 1`.
 
 ## P1: Transaction throughput
-- [ ] Commit fsync ke dauraan global lock (`wisedb-txn/src/lib.rs`): lock ke bahar WAL write, commit queue.
+- [x] **Group commit** (Day 35): fsync lock ke bahar, durable-prefix par `last_committed`, write fail -> poison/fail-stop. Decision 0028. Tests: `wisedb-txn/tests/group_commit.rs` (5). Mutations (APPLIED): hole -> 2 deterministic tests fail (random stress test nahi pakadta); pending keys hata -> 3 fail. Bench: 16 threads 330 -> 2725 txn/s.
 - [ ] Sirf snapshot isolation (write skew): optional SERIALIZABLE (SSI).
 
 ## P1: Storage scale
@@ -34,9 +34,9 @@ Note: list ke claims code padh kar the; P0 ke teeno maine pehle verify/reproduce
 ## P1: Cluster (Raft)
 - [ ] Snapshot = poore DB ka JSON memory mein: chunked checkpoint stream.
 - [ ] Snapshot message 256 MB cap.
-- [ ] Har entry alag apply + alag fsync: batch apply.
+- [x] **Raft apply batching** (Day 35): max 256 entries, ek `sync()`, har entry ka apna result, `--apply-sync`. Tests: `batch_apply.rs` (2), `cluster.rs::concurrent_writes_with_batch_apply_leave_three_nodes_identical`. Mutations (APPLIED): batch=1 -> fail, logical error swallow -> fail. Bench: Raft 1-node 16 proposers 190 -> 270 (chhota gain).
 - [ ] Log/RPC JSON: bincode/prost.
-- [ ] Membership fixed: `add_learner` + `change_membership`.
+- [x] **Dynamic membership** (Day 34): `AddLearner`/`ChangeMembership`/`RemoveNode`/`ClusterStatus`, `--join`, `Op::AdminAddNode/AdminRemoveNode/AdminStatus` (admin token). Tests: `fourth_node_joins_as_learner_then_voter_and_data_is_identical`, `admin_commands_over_execute_add_remove_and_need_the_admin_token`, `two_simultaneous_membership_changes_are_serialized_and_both_succeed`. Mutations (APPLIED): admin check `if false` -> fail; membership list lock se pehle -> fail. Limits: hata hua node khud band nahi hota; node apne listen address se alag address advertise nahi kar sakta.
 - [ ] Cluster txn mein read/conflict check nahi.
 - [ ] MVCC ts = Raft log index nahi.
 

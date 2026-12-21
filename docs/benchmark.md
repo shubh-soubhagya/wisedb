@@ -23,3 +23,17 @@
 - **HNSW**: exact se ~10x tez (1.6 vs 15 ms) 99% recall par; keemat build time (4.4 s, 10k vectors) aur graph persist nahi hota (restart par dobara).
 - **Hybrid: filter column par index ho to 3x tez (31 -> 9.5 ms)**. Index na ho to executor ka `plan_filter` poori table scan (10k rows decode) karta hai, aur wahi kharch hybrid ko exact (15 ms) se bhi dheema bana deta hai. Pehle maine isse galat samjha tha ("prefilter ka kharch"); asal wajah bench mein `cat` par index na hona tha. Index ke saath bhi 9.5 ms HNSW ke 1.6 ms se zyada hai (1000 matching rows par exact-prefilter chalta hai); is par tuning nahi ki.
 - Limits: 20k rows / 10k vectors chhota scale hai; ek client thread; concurrent throughput naapa nahi; network gRPC overhead alag.
+
+## Day 35: group commit + Raft apply batching (`bench_commit`)
+`cargo run --release -p wisedb-bench --bin bench_commit` (Windows 11 laptop, ek hi machine, har run ek baar; numbers shor wale hain). Day 34 ka koi benchmark nahi (N/A: membership/port ka throughput se wasta nahi).
+
+| scenario | threads | pehle (ops/s) | baad (ops/s) |
+|---|---|---|---|
+| txn layer: autocommit insert | 1 | 348 | 319 |
+| txn layer: autocommit insert | 4 | 334 | 743 |
+| txn layer: autocommit insert | 16 | 330 | **2725** |
+| raft 1-node: propose insert | 1 | 116 | 111 |
+| raft 1-node: propose insert | 16 | 190 | **270** |
+
+- Concurrency par txn ~8x (16 threads): fsync ab lock ke bahar hai aur ek fsync kai commits ko cover karta hai. 1 thread par koi fayda nahi (~8% kam, run-to-run noise ke andar ya thoda overhead; maine alag se nahi naapa).
+- Raft 1-node par sirf ~1.4x: Raft log ka fsync alag hai aur proposal par hi lagta hai; apply batching sirf state-machine wala fsync bachata hai. 3-node cluster ka writes/s alag naapa nahi gaya.
