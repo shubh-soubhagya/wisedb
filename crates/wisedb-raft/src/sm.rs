@@ -152,12 +152,14 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
                         Ok(CommandResult {
                             results: vec![],
                             error: None,
+                            kind: None,
                         })
                     }
                     Some(cmd) => match exec.execute_atomic(cmd.ops, &meta) {
                         Ok(results) => Ok(CommandResult {
                             results,
                             error: None,
+                            kind: None,
                         }),
                         // Op fail hua: kuch nahi likha, par entry "apply" maani jaati hai (sab nodes par wahi galti).
                         // Marker alag likho. Ye bhi fail ho to asli IO error: Raft ko batao.
@@ -172,6 +174,7 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
                             Ok(CommandResult {
                                 results: vec![],
                                 error: Some(e.to_string()),
+                                kind: Some(e.kind()),
                             })
                         }
                     },

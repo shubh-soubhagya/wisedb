@@ -42,6 +42,9 @@ pub enum TxnError {
     /// Key `\0wisedb\0` se shuru hoti hai, jo andar ke kaam ke liye reserved hai.
     #[error("key ka prefix reserved hai")]
     ReservedKey,
+    /// Is transaction par laga deadline (`Txn::set_deadline`) scan ke beech mein nikal gaya: kaam adhura chhoda.
+    #[error("deadline nikal gaya: scan beech mein roka gaya")]
+    DeadlineExceeded,
     /// Neeche ke storage ka error.
     #[error(transparent)]
     Storage(#[from] StorageError),
@@ -186,6 +189,7 @@ impl TxnManager {
             read_ts: Ts(read_ts),
             writes: BTreeMap::new(),
             finished: false,
+            deadline: None,
         }
     }
 
@@ -233,9 +237,45 @@ pub struct Txn {
     writes: BTreeMap<Bytes, Option<Bytes>>,
     // commit ho chuka (Drop dobara finish na kare).
     finished: bool,
+    // Server ka per-request deadline: lambe scan ko beech mein rokne ke liye (None = koi seema nahi).
+    deadline: Option<std::time::Instant>,
+}
+
+// Scan kitne items ke baad ek baar deadline dekhe (har item par `Instant::now()` mehnga hai).
+const DEADLINE_CHECK_EVERY: u32 = 256;
+
+// Scan iterator ka wrapper: deadline nikal jaye to ek `DeadlineExceeded` de kar band ho jaata hai.
+struct DeadlineScan<I> {
+    inner: I,
+    deadline: std::time::Instant,
+    seen: u32,
+    done: bool,
+}
+
+impl<I: Iterator<Item = TxnResult<(Bytes, Bytes)>>> Iterator for DeadlineScan<I> {
+    type Item = TxnResult<(Bytes, Bytes)>;
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        // Pehle hi item par bhi dekho (deadline pehle se nikla ho), phir har 256 items par.
+        if self.seen.is_multiple_of(DEADLINE_CHECK_EVERY)
+            && std::time::Instant::now() >= self.deadline
+        {
+            self.done = true;
+            return Some(Err(TxnError::DeadlineExceeded));
+        }
+        self.seen = self.seen.wrapping_add(1);
+        self.inner.next()
+    }
 }
 
 impl Txn {
+    /// Is transaction ke scans par deadline lagao (`None` = hatao). Deadline ke baad ka scan `DeadlineExceeded` deta hai.
+    pub fn set_deadline(&mut self, deadline: Option<std::time::Instant>) {
+        self.deadline = deadline;
+    }
+
     /// Is transaction ka snapshot ts.
     pub fn read_ts(&self) -> Ts {
         self.read_ts
@@ -270,10 +310,19 @@ impl Txn {
         let local = self
             .writes
             .range::<[u8], _>((Bound::Included(start), Bound::Excluded(end)));
-        Ok(Box::new(MergeLocal {
+        let merged = MergeLocal {
             base: base.peekable(),
             local: local.peekable(),
-        }))
+        };
+        match self.deadline {
+            None => Ok(Box::new(merged)),
+            Some(deadline) => Ok(Box::new(DeadlineScan {
+                inner: merged,
+                deadline,
+                seen: 0,
+                done: false,
+            })),
+        }
     }
 
     /// `key` ko `value` par set karta hai (commit tak sirf local).

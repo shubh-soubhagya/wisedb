@@ -10,12 +10,14 @@ Note: list ke claims code padh kar the; P0 ke teeno maine pehle verify/reproduce
 
 ## P1: Security aur server
 - [x] **Client API par auth/TLS** (Day 32): shared token + optional TLS, dekho [concepts/security.md](concepts/security.md). Asli binaries se smoke.
-- [ ] Session id abhi bhi client banata hai (server random banaye): token wala client doosre ka session guess kar sakta hai.
+- [x] **Server-generated session ids** (Day 33): `OpenSession` RPC, 128-bit random (OS RNG), anjaana id -> `NOT_FOUND`. Tests: `hardening.rs::session_ids_are_server_made_random_and_unknown_ids_are_refused`, `grpc.rs` expiry tests (NotFound). Mutation: lookup ko "na mile to naya banao" kiya -> test fail.
 - [ ] Raft RPC ab token se protected hai par abhi bhi client wale port par; alag port + mTLS baaki.
 - [ ] Per-user auth/roles, mTLS, token rotation.
-- [ ] Request timeout, max rows, max message size, streaming results.
-- [ ] Error code enum (CONFLICT, NOT_LEADER, INVALID, INTERNAL), sirf string nahi.
-- [ ] SIGTERM + graceful drain (abhi sirf Ctrl+C).
+- [x] **Request limits** (Day 33): timeout (`--request-timeout-secs`, cooperative scan deadline; txn khuli rehti hai, session ka reaper rollback karta hai), `--max-result-rows` -> error (kaatna nahi), `--max-inflight` semaphore + per-connection limit, keepalive (server + `GrpcTransport`), explicit message-size. Tests: `hardening.rs` (rows, timeout, inflight, big request), `exec.rs` (3). Mutations (confirmed applied): rows limit hata -> fail; timeout 30 s par fix -> fail; semaphore bada -> fail. Baaki: streaming results, aur 16 MiB server-side cap Raft alag port par jaane ke baad (abhi Raft 256 MiB ke liye server limit 256 MiB; Execute ki 16 MiB seema parser (`MAX_SCRIPT_BYTES`) lagata hai).
+- [x] **Error code enum** (Day 33): proto `ErrorCode` + `ExecuteResponse.code`, mapping ek jagah (`convert.rs::code_of`, `ExecError::kind`), purana `error` string bhi. CLI: CONFLICT -> "dobara try karo". Tests: `every_error_kind_maps_to_its_wire_code`, `write_write_conflict_reports_conflict_code_end_to_end`, CLI `hints_follow_error_code`. Mutation: Conflict ko Internal map kiya -> dono server tests fail.
+- [x] **SIGTERM + graceful drain** (Day 33): `serve()` (drain -> in-flight poore -> gRPC band -> Raft shutdown -> flush); unix SIGTERM, Windows ctrl_close/ctrl_shutdown. Test: `shutdown_lets_inflight_finish_and_turns_new_requests_away` (+ unix-only `sigterm_triggers_the_same_drain_path`, Windows par chala nahi). Mutation: drain check hata diya -> test fail.
+- [x] **Raft fail-stop ke baad process exit** (Day 33): `RaftNode::is_healthy/fatal_error`; server watcher `serve()` -> `ServeExit::FailStop` -> non-zero exit; fail-stop ke baad har request (EVENTUAL bhi) `UNAVAILABLE`. Tests: `failstop.rs`, `hardening.rs::fail_stopped_node_refuses_even_eventual_reads_at_the_service`, `serve_exits_with_failstop_when_the_raft_node_stops`. Mutations: `fatal_error` hamesha None -> raft test fail; service ka check hata diya -> service test fail; watcher band -> serve test fail.
+- [x] **Flaky `metrics_count_operations`** (Day 33): `flushes`/`compactions` counter state swap ke BAAD badhta tha, to `flush()` lautne par counter 0 dikh sakta tha (CI run 50603428476). Counter ab swap se pehle. Test: `flush_counter_is_visible_as_soon_as_flush_returns` (test hook, bina sleep). Mutation: counter wapas baad mein -> CI jaisa `left: 0, right: 1`.
 
 ## P1: Transaction throughput
 - [ ] Commit fsync ke dauraan global lock (`wisedb-txn/src/lib.rs`): lock ke bahar WAL write, commit queue.

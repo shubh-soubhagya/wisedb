@@ -112,6 +112,9 @@ async fn disk_error_in_apply_stops_the_node_instead_of_skipping_the_write() {
         "duplicate pk command-fail hona chahiye"
     );
 
+    // Fail-stop se pehle node theek hai.
+    assert!(node.is_healthy() && node.fatal_error().is_none());
+
     // 3. disk error: ye command-fail NAHI, propose Err (node ruka)
     fail.store(1, Ordering::SeqCst); // sirf agla commit fail
     let res = tokio::time::timeout(
@@ -124,6 +127,17 @@ async fn disk_error_in_apply_stops_the_node_instead_of_skipping_the_write() {
         matches!(res, Err(ProposeError::Raft(_))),
         "disk error par propose Err(Raft) chahiye tha, mila {res:?}"
     );
+    // 3b. Node ab "zombie" nahi: health check fatal batata hai (server isi se process band karta hai). Metrics async update
+    // hote hain, isliye condition ka intezaar (timeout ke saath), sleep ke bharose assert nahi.
+    let end = Instant::now() + Duration::from_secs(15);
+    while node.is_healthy() {
+        assert!(
+            Instant::now() < end,
+            "fail-stop ke baad bhi node healthy dikhta hai"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(node.fatal_error().is_some());
     // 4. write kahin nahi hua
     let rows = match exec
         .execute(

@@ -31,6 +31,9 @@ pub struct CommandResult {
     pub results: Vec<QueryResult>,
     /// `Some` = transaction fail hui (kuch nahi likha gaya), wajah text mein.
     pub error: Option<String>,
+    /// `error` ki kism (client ko "dobara try karun ya nahi" batane ke liye). `error` ho to `Some`.
+    #[serde(default)]
+    pub kind: Option<wisedb_exec::ErrKind>,
 }
 
 openraft::declare_raft_types!(

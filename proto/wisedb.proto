@@ -7,6 +7,36 @@ service WiseDb {
   rpc Execute (ExecuteRequest) returns (ExecuteResponse);
   // Nodes ke beech Raft messages (internal; client use nahi karta).
   rpc Raft (RaftMessage) returns (RaftMessage);
+  // Naya session: server 128-bit random id deta hai. Client ab apna id nahi bana sakta (doosre ka session guess nahi kar sakta).
+  rpc OpenSession (OpenSessionRequest) returns (OpenSessionResponse);
+}
+
+message OpenSessionRequest {}
+
+message OpenSessionResponse {
+  // 32 hex characters (128 random bits). Isi ko `ExecuteRequest.session_id` mein bhejo.
+  string session_id = 1;
+}
+
+// Galti ki kism: client ke liye "ab kya karun". `ExecuteResponse.error` text insaan ke liye, ye code program ke liye.
+enum ErrorCode {
+  OK = 0;
+  // Query/data galat: dobara bhejne se wahi hoga (syntax, type, duplicate key).
+  INVALID = 1;
+  // Write conflict: dobara try karo.
+  CONFLICT = 2;
+  // Ye node leader nahi: `leader_addr` par bhejo.
+  NOT_LEADER = 3;
+  // Table/session nahi mili.
+  NOT_FOUND = 4;
+  // Deadline nikal gaya (write mein: nateeja anjaan, commit ho gaya ho sakta hai).
+  TIMEOUT = 5;
+  // Seema paar (bahut rows).
+  RESOURCE_EXHAUSTED = 6;
+  // Server ki apni galti.
+  INTERNAL = 7;
+  // Server abhi seva nahi de sakta (quorum nahi, band ho raha hai): baad mein ya dusre node par.
+  UNAVAILABLE = 8;
 }
 
 message RaftMessage {
@@ -38,6 +68,8 @@ message ExecuteResponse {
   string error = 2;
   // Cluster mode mein: ye node leader nahi tha; leader ka gRPC address (client wahan dobara bheje). Maloom na ho to khaali.
   string leader_addr = 3;
+  // Galti ki kism (OK = sab theek). Purana `error` text waisa hi rehta hai.
+  ErrorCode code = 4;
 }
 
 message Value {

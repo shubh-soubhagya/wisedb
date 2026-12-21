@@ -10,7 +10,10 @@ use rustyline::DefaultEditor;
 use wisedb_lang::Language;
 use wisedb_server::pb::value::Kind;
 use wisedb_server::pb::wise_db_client::WiseDbClient;
-use wisedb_server::pb::{result_set::Kind as K, ExecuteRequest, ExecuteResponse, ResultSet, Value};
+use wisedb_server::pb::{
+    result_set::Kind as K, ErrorCode, ExecuteRequest, ExecuteResponse, OpenSessionRequest,
+    ResultSet, Value,
+};
 
 fn arg(args: &[String], name: &str) -> Option<String> {
     args.iter()
@@ -98,6 +101,28 @@ fn print_response(resp: &ExecuteResponse) {
     }
     if !resp.error.is_empty() {
         eprintln!("error: {}", resp.error);
+        // Error code ke hisaab se agla kadam batao (string parse nahi karte).
+        if let Some(h) = code_hint(resp.code) {
+            eprintln!("{h}");
+        }
+    }
+}
+
+// Error code par user ko kya karna chahiye (None = koi khaas salah nahi).
+fn code_hint(code: i32) -> Option<&'static str> {
+    match ErrorCode::try_from(code).unwrap_or(ErrorCode::Internal) {
+        ErrorCode::Conflict => Some("(conflict: kisi aur transaction se takrao, dobara try karo)"),
+        ErrorCode::Timeout => {
+            Some("(timeout: nateeja pata nahi, pehle check karo ki likha gaya ya nahi)")
+        }
+        ErrorCode::ResourceExhausted => {
+            Some("(server vyast ya limit paar: thodi der baad try karo)")
+        }
+        ErrorCode::Unavailable => {
+            Some("(server abhi nahi de sakta: baad mein ya doosre node se try karo)")
+        }
+        ErrorCode::NotFound => Some("(session/cheez nahi mili)"),
+        ErrorCode::Ok | ErrorCode::Invalid | ErrorCode::NotLeader | ErrorCode::Internal => None,
     }
 }
 
@@ -127,6 +152,20 @@ async fn connect(
 }
 
 impl Conn {
+    // Server se naya session (id server banata hai). Session usi node par rehta hai jis se OpenSession hua.
+    async fn open_session(&mut self) -> Result<(), String> {
+        let mut request = tonic::Request::new(OpenSessionRequest {});
+        wisedb_server::auth::attach(&mut request, self.token.as_deref())?;
+        self.session_id = self
+            .client
+            .open_session(request)
+            .await
+            .map_err(|e| format!("session nahi khula: {}", e.message()))?
+            .into_inner()
+            .session_id;
+        Ok(())
+    }
+
     async fn send(&mut self, text: String) -> Result<ExecuteResponse, String> {
         let mut redirects = 0;
         loop {
@@ -137,18 +176,30 @@ impl Conn {
             };
             let mut request = tonic::Request::new(req);
             wisedb_server::auth::attach(&mut request, self.token.as_deref())?;
-            let resp = self
-                .client
-                .execute(request)
-                .await
-                .map_err(|e| e.message().to_string())?
-                .into_inner();
+            let resp = self.client.execute(request).await;
+            let resp = match resp {
+                Ok(r) => r.into_inner(),
+                // Session server par nahi mila (expire/restart/doosra node): naya session lo, par purani transaction gayi.
+                Err(st) if st.code() == tonic::Code::NotFound => {
+                    self.open_session().await?;
+                    return Err(
+                        "session expire ho gaya ya server restart hua; khuli transaction rollback maani jaaye. Naya session khol diya, statement dobara bhejo"
+                            .into(),
+                    );
+                }
+                Err(st) => return Err(st.message().to_string()),
+            };
             if !resp.leader_addr.is_empty() && resp.results.is_empty() && redirects < 3 {
                 redirects += 1;
                 eprintln!("(leader {} par dobara bhej raha hoon)", resp.leader_addr);
                 self.client = connect(&resp.leader_addr, &self.tls)
                     .await
                     .map_err(|e| format!("leader {} se connect nahi hua: {e}", resp.leader_addr))?;
+                // Session node-local hai: leader par naya session chahiye (pichla follower par reh gaya). Redirect tab
+                // hi hota hai jab kuch chala nahi, isliye koi adhura kaam nahi khota; khuli transaction (agar thi) follower par
+                // thi, wo ab yahan nahi hai: batao.
+                self.open_session().await?;
+                eprintln!("(leader par naya session; pichli khuli transaction, agar thi, rollback maani jaaye)");
                 continue;
             }
             return Ok(resp);
@@ -169,12 +220,6 @@ async fn run() -> Result<(), String> {
     let client = connect(&addr, &tls)
         .await
         .map_err(|e| format!("{addr} se connect nahi hua: {e}"))?;
-    // Har CLI ka apna session: Begin/Commit isi connection ke statements par chalte hain.
-    let session_id = format!(
-        "cli-{}-{}",
-        std::process::id(),
-        std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_nanos())
-    );
     let token = match arg(&args, "--token-file") {
         Some(p) => Some(wisedb_server::auth::read_token_file(std::path::Path::new(
             &p,
@@ -183,10 +228,13 @@ async fn run() -> Result<(), String> {
     };
     let mut conn = Conn {
         client,
-        session_id,
+        // Session id server deta hai (neeche open_session); client apna id nahi chunta.
+        session_id: String::new(),
         token,
         tls,
     };
+    // Har CLI ka apna session: Begin/Commit isi connection ke statements par chalte hain.
+    conn.open_session().await?;
 
     // Script mode: -f file, ya stdin pipe.
     let script = match arg(&args, "-f") {
@@ -251,5 +299,20 @@ async fn main() {
     if let Err(e) = run().await {
         eprintln!("error: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // CONFLICT par "dobara try karo" salah, aur jin codes par salah nahi wo None.
+    #[test]
+    fn hints_follow_error_code() {
+        let h = code_hint(ErrorCode::Conflict as i32).unwrap();
+        assert!(h.contains("dobara try karo"));
+        assert!(code_hint(ErrorCode::Ok as i32).is_none());
+        assert!(code_hint(ErrorCode::NotLeader as i32).is_none());
+        assert!(code_hint(ErrorCode::Timeout as i32).is_some());
     }
 }

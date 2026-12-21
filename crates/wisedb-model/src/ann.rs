@@ -300,6 +300,11 @@ pub struct ModelTxn {
 }
 
 impl ModelTxn {
+    /// Is transaction ke scans par deadline (server ka per-request timeout). Dekho `Txn::set_deadline`.
+    pub fn set_deadline(&mut self, deadline: Option<std::time::Instant>) {
+        self.txn.set_deadline(deadline);
+    }
+
     /// Snapshot ts.
     pub fn read_ts(&self) -> Ts {
         self.txn.read_ts()

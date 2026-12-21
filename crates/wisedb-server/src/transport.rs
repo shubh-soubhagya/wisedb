@@ -62,6 +62,11 @@ impl GrpcTransport {
             .connect_timeout(Duration::from_secs(2))
             // Snapshot jaise bade payload ke liye bhi kaafi.
             .timeout(Duration::from_secs(30))
+            // Mare hue peer connection ko pakadne ke liye: TCP aur HTTP/2 keepalive (idle mein bhi), 10 s mein jawab nahi to band.
+            .tcp_keepalive(Some(Duration::from_secs(60)))
+            .http2_keep_alive_interval(Duration::from_secs(30))
+            .keep_alive_timeout(Duration::from_secs(10))
+            .keep_alive_while_idle(true)
             .connect_lazy();
         let c = WiseDbClient::new(channel)
             .max_decoding_message_size(256 << 20)
