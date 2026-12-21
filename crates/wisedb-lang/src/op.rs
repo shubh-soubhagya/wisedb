@@ -174,4 +174,18 @@ pub enum Op {
     Rollback,
     /// Session ki read consistency badlo.
     SetConsistency(Consistency),
+    /// Cluster mein naya node jodo (learner banakar catch-up, phir voter). Sirf cluster server chalata hai; leader par.
+    AdminAddNode {
+        /// Naye node ka Raft id.
+        id: u64,
+        /// Naye node ka peer address (`host:port`, scheme ke bina).
+        addr: String,
+    },
+    /// Cluster se node hatao (voter list se nikalo).
+    AdminRemoveNode {
+        /// Hatane wale node ka id.
+        id: u64,
+    },
+    /// Cluster ka haal: har node ka role, last log index, applied index, lag.
+    AdminStatus,
 }

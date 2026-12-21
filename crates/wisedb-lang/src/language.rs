@@ -109,6 +109,12 @@ pub enum OpKind {
     Rollback,
     /// `Op::SetConsistency`.
     SetConsistency,
+    /// `Op::AdminAddNode`.
+    AdminAddNode,
+    /// `Op::AdminRemoveNode`.
+    AdminRemoveNode,
+    /// `Op::AdminStatus`.
+    AdminStatus,
 }
 
 impl OpKind {
@@ -128,6 +134,9 @@ impl OpKind {
             "Commit" => Self::Commit,
             "Rollback" => Self::Rollback,
             "SetConsistency" => Self::SetConsistency,
+            "AdminAddNode" => Self::AdminAddNode,
+            "AdminRemoveNode" => Self::AdminRemoveNode,
+            "AdminStatus" => Self::AdminStatus,
             _ => return None,
         })
     }
@@ -178,6 +187,10 @@ impl OpKind {
             Self::GetKv => &[("key", Literal, true)],
             Self::Begin | Self::Commit | Self::Rollback => &[],
             Self::SetConsistency => &[("level", Level, true)],
+            // Node jodna: id (number) + address (string literal, jaise "10.0.0.5:7001").
+            Self::AdminAddNode => &[("id", Int, true), ("addr", Literal, true)],
+            Self::AdminRemoveNode => &[("id", Int, true)],
+            Self::AdminStatus => &[],
         }
     }
 }

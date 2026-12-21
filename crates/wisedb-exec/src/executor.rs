@@ -121,7 +121,13 @@ impl Executor {
         for op in ops {
             if matches!(
                 op,
-                Op::Begin | Op::Commit | Op::Rollback | Op::SetConsistency(_)
+                Op::Begin
+                    | Op::Commit
+                    | Op::Rollback
+                    | Op::SetConsistency(_)
+                    | Op::AdminAddNode { .. }
+                    | Op::AdminRemoveNode { .. }
+                    | Op::AdminStatus
             ) {
                 return Err(ExecError::Unsupported(
                     "atomic batch mein control op nahi chalta".into(),
@@ -231,6 +237,10 @@ impl Executor {
             Op::Begin | Op::Commit | Op::Rollback | Op::SetConsistency(_) => {
                 Err(ExecError::Unsupported("control op run() mein".into()))
             }
+            // Admin ops cluster server (Raft node) ka kaam hain; akela executor unhe nahi chala sakta.
+            Op::AdminAddNode { .. } | Op::AdminRemoveNode { .. } | Op::AdminStatus => Err(
+                ExecError::Unsupported("admin command sirf cluster mode mein chalta hai".into()),
+            ),
         }
     }
 

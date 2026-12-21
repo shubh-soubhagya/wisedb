@@ -103,3 +103,15 @@ pattern = "kw_rollback"
 op = "SetConsistency"
 pattern = "kw_level <level:level>"
 levels = { strong = "lv_strong", eventual = "lv_eventual" }
+
+[commands.admin_add_node]
+op = "AdminAddNode"
+pattern = "kw_node_add <id:int> <addr:literal>"
+
+[commands.admin_remove_node]
+op = "AdminRemoveNode"
+pattern = "kw_node_drop <id:int>"
+
+[commands.admin_status]
+op = "AdminStatus"
+pattern = "kw_node_status"
