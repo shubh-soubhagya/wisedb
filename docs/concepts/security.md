@@ -10,7 +10,7 @@
 cargo run --release -p wisedb-server -- --data d1 --lang lang/test.lang.toml --addr 127.0.0.1:7878 --auth-token-file token.txt --tls-cert srv.pem --tls-key srv.key
 cargo run --release -p wisedb-cli -- --addr https://127.0.0.1:7878 --lang lang/test.lang.toml --ca-file ca.pem --token-file token.txt
 ```
-Cluster mein har node par `--auth-token-file`, `--tls-cert/--tls-key` aur `--tls-ca` (peers ko verify karne ke liye).
+Cluster mein Raft **alag peer port** par chalta hai (`--peer-addr`), client port par nahi. Peer port par mTLS: `--peer-tls-cert/--peer-tls-key/--peer-tls-ca` (dono taraf certificate; mTLS ho to token nahi chahiye). mTLS na ho to peer port par shared token chahiye (ya loopback/`--insecure`). Membership badalne wale language commands ke liye alag `--admin-token-file` (header `x-admin-token`); bina uske `PERMISSION_DENIED`. Dekho decision 0027.
 
 **Abhi nahi (limits):**
 - Ek hi shared token: user/role/permissions nahi; jiske paas token hai wo sab kuch kar sakta hai.
