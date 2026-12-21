@@ -2268,9 +2268,11 @@ name = "wisedb-bench"
 version = "0.1.0"
 dependencies = [
  "tempfile",
+ "tokio",
  "wisedb-exec",
  "wisedb-lang",
  "wisedb-model",
+ "wisedb-raft",
  "wisedb-storage",
  "wisedb-txn",
 ]

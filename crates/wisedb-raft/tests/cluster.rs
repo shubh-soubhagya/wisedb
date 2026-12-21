@@ -74,6 +74,7 @@ fn fast_opts() -> NodeOptions {
         heartbeat_ms: 80,
         snapshot_every: 5000,
         keep_after_snapshot: 1000,
+        ..NodeOptions::default()
     }
 }
 
@@ -239,6 +240,33 @@ async fn three_nodes_replicate_the_same_data() {
     let a = c.read(1, "kw_get kw_all kw_from t;");
     assert_eq!(a, c.read(2, "kw_get kw_all kw_from t;"));
     assert_eq!(a, c.read(3, "kw_get kw_all kw_from t;"));
+}
+
+// Apply batching (Day 35): ek-saath 80 writes; leader par entries batches mein apply hoti hain, aur teeno nodes mein
+// state bilkul identical (har entry ka apna atomic apply, order wahi).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_writes_with_batch_apply_leave_three_nodes_identical() {
+    let c = Cluster::new(3, fast_opts()).await;
+    assert!(c.write(CREATE).await.error.is_none());
+    let writes = (0..80).map(|i| {
+        let c = &c;
+        async move {
+            c.write(&format!("kw_put t ( id, v ) kw_rows ({i}, 'v{i}');"))
+                .await
+        }
+    });
+    let results = futures_util::future::join_all(writes).await;
+    assert!(results.iter().all(|r| r.error.is_none()));
+    c.wait_rows("kw_get id kw_from t;", 80).await;
+    let a = c.read(1, "kw_get kw_all kw_from t;");
+    assert_eq!(a, c.read(2, "kw_get kw_all kw_from t;"));
+    assert_eq!(a, c.read(3, "kw_get kw_all kw_from t;"));
+    // Kam se kam ek node par batch 1 se bada bana (kul entries > batches).
+    let batched = c.members.iter().any(|m| {
+        let (b, e) = m.node.apply_stats();
+        b < e
+    });
+    assert!(batched, "kisi node par batch nahi bana");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
