@@ -16,7 +16,7 @@ use wisedb_model::ModelDb;
 use wisedb_raft::{NodeOptions, RaftNode, Transport};
 use wisedb_server::auth::attach;
 use wisedb_server::pb::wise_db_client::WiseDbClient;
-use wisedb_server::pb::{ExecuteRequest, ExecuteResponse};
+use wisedb_server::pb::{ExecuteRequest, ExecuteResponse, OpenSessionRequest};
 use wisedb_server::{secured, GrpcTransport, WiseDbService};
 use wisedb_storage::MvccDb;
 use wisedb_txn::TxnManager;
@@ -149,6 +149,53 @@ async fn exec(c: &Cluster, via: usize, session: &str, text: &str) -> ExecuteResp
     }
 }
 
+// Request par cluster ka token lagao (auth ho to).
+fn with_token(c: &Cluster, r: ExecuteRequest) -> tonic::Request<ExecuteRequest> {
+    let mut req = tonic::Request::new(r);
+    attach(&mut req, c.token.as_deref()).unwrap();
+    req
+}
+
+// Leader ka address: jis node par STRONG read seedha chale (follower redirect/error deta hai). Election ke liye poll.
+async fn find_leader(c: &Cluster) -> String {
+    let end = Instant::now() + Duration::from_secs(30);
+    loop {
+        for a in &c.addrs {
+            let r = connect(a, c.ca_pem.as_deref())
+                .await
+                .execute(with_token(
+                    c,
+                    ExecuteRequest {
+                        session_id: String::new(),
+                        text: "kw_get id kw_from t;".into(),
+                        consistency: 0,
+                    },
+                ))
+                .await;
+            if let Ok(r) = r {
+                if r.into_inner().error.is_empty() {
+                    return a.clone();
+                }
+            }
+        }
+        assert!(Instant::now() < end, "leader nahi mila");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+// Is node par naya session (server random id deta hai).
+async fn open_session_on(c: &Cluster, addr: &str) -> String {
+    let mut req = tonic::Request::new(OpenSessionRequest {});
+    attach(&mut req, c.token.as_deref()).unwrap();
+    connect(addr, c.ca_pem.as_deref())
+        .await
+        .open_session(req)
+        .await
+        .unwrap()
+        .into_inner()
+        .session_id
+}
+
 fn rows(r: &ExecuteResponse) -> usize {
     r.results.last().map_or(0, |x| x.rows.len())
 }
@@ -230,36 +277,34 @@ async fn transaction_is_one_atomic_replicated_command() {
     let c = start(3).await;
     exec(&c, 0, "", "kw_make kw_tbl t ( id t_int ) kw_key ( id );").await;
     exec(&c, 0, "", "kw_put t ( id ) kw_rows (1);").await;
-    // Begin leader par hona chahiye: redirect khud follow hoga, session leader par banega.
-    let begin = exec(&c, 1, "tx", "kw_begin;").await;
+    // Session sirf usi node par rehta hai jahan bana: leader dhoondo (STRONG read wahi deta hai), wahin OpenSession.
+    let leader = find_leader(&c).await;
+    let tx = open_session_on(&c, &leader).await;
+    let begin = connect(&leader, c.ca_pem.as_deref())
+        .await
+        .execute(with_token(
+            &c,
+            ExecuteRequest {
+                session_id: tx.clone(),
+                text: "kw_begin;".into(),
+                consistency: 0,
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner();
     assert_eq!(begin.error, "");
-    // leader dhoondo: jis par Begin chala, uska session. Baaki statements usi par bhejo.
-    let leader = {
-        let mut found = None;
-        for a in &c.addrs {
-            let r = connect(a, None)
-                .await
-                .execute(ExecuteRequest {
-                    session_id: "tx".into(),
-                    text: "kw_put t ( id ) kw_rows (2);".into(),
-                    consistency: 0,
-                })
-                .await
-                .unwrap()
-                .into_inner();
-            if r.error.is_empty() {
-                found = Some(a.clone());
-                break;
-            }
-        }
-        found.expect("kisi node par session nahi mila")
-    };
     // duplicate pk (1 pehle se hai): Commit poora rad, (2) bhi nahi likha jaana chahiye
-    let mut cl = connect(&leader, None).await;
-    let send = |text: &str| ExecuteRequest {
-        session_id: "tx".into(),
-        text: text.into(),
-        consistency: 0,
+    let mut cl = connect(&leader, c.ca_pem.as_deref()).await;
+    let send = |text: &str| {
+        with_token(
+            &c,
+            ExecuteRequest {
+                session_id: tx.clone(),
+                text: text.into(),
+                consistency: 0,
+            },
+        )
     };
     cl.execute(send("kw_put t ( id ) kw_rows (1);"))
         .await

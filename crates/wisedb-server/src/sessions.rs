@@ -86,15 +86,37 @@ impl<T: Reapable> SessionTable<T> {
         }
     }
 
-    /// Is `id` ka session (na ho to `make()` se banao). `last_used` abhi par.
-    pub fn get_or_create(&self, id: &str, make: impl FnOnce() -> T) -> Arc<T> {
+    /// Naya session: server 128-bit random id banata hai (OS RNG), `make()` se session. Client apna id nahi chun sakta,
+    /// isliye doosre ka id guess karke uski khuli transaction mein ghusna mumkin nahi (2^128 mein se ek).
+    pub fn create(&self, make: impl FnOnce() -> T) -> Result<(String, Arc<T>), String> {
+        let mut bytes = [0u8; 16];
+        getrandom::fill(&mut bytes).map_err(|e| format!("random id nahi bana: {e}"))?;
+        let id: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let value = Arc::new(make());
+        lock(&self.map).insert(
+            id.clone(),
+            Entry {
+                value: Arc::clone(&value),
+                last_used: Instant::now(),
+            },
+        );
+        Ok((id, value))
+    }
+
+    /// Maujooda session (`None` = kabhi nahi bana, expire ho gaya, ya server restart hua). Kabhi naya nahi banata.
+    /// `last_used` abhi par (idle TTL isi se naapi jaati hai).
+    pub fn get(&self, id: &str) -> Option<Arc<T>> {
         let mut m = lock(&self.map);
-        let e = m.entry(id.to_string()).or_insert_with(|| Entry {
-            value: Arc::new(make()),
-            last_used: Instant::now(),
-        });
+        let e = m.get_mut(id)?;
         e.last_used = Instant::now();
-        Arc::clone(&e.value)
+        Some(Arc::clone(&e.value))
+    }
+
+    /// Ginti ka handle jo table ke saath clone hota hai (service server mein move hone ke baad bhi ginti dekhne ke liye).
+    /// Ginti lena session ko "use" nahi karta (`last_used` nahi badhta).
+    pub fn counter(&self) -> Arc<dyn Fn() -> usize + Send + Sync> {
+        let map = Arc::clone(&self.map);
+        Arc::new(move || lock(&map).len())
     }
 
     /// Abhi kitne sessions hain.

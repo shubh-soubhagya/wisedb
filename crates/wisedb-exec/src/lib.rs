@@ -7,6 +7,6 @@ pub mod executor;
 pub mod session;
 
 pub use applier::{Applier, LocalApplier};
-pub use error::{ExecError, Result};
+pub use error::{ErrKind, ExecError, Result};
 pub use executor::Executor;
-pub use session::{QueryResult, Session};
+pub use session::{ExecLimits, QueryResult, Session};

@@ -395,3 +395,65 @@ fn script_runs_end_to_end() {
     }
     assert_eq!(ids(last), vec![2]);
 }
+
+// ---- Day 33: limits aur error kinds
+
+#[test]
+fn too_many_rows_is_an_error_not_a_silent_cut() {
+    let mut e = env();
+    e.ok("kw_make kw_tbl big ( id t_int ) kw_key ( id )");
+    let rows: Vec<String> = (0..50).map(|i| format!("({i})")).collect();
+    e.ok(&format!("kw_put big ( id ) kw_rows {}", rows.join(", ")));
+    e.s.limits = wisedb_exec::ExecLimits {
+        deadline: None,
+        max_rows: Some(10),
+    };
+    let err = e.run("kw_get id kw_from big").unwrap_err();
+    assert!(matches!(err, ExecError::TooManyRows(50, 10)), "{err:?}");
+    assert_eq!(err.kind(), wisedb_exec::ErrKind::ResourceExhausted);
+    // seema ke andar ya limit ke barabar wala nateeja theek
+    assert_eq!(e.rows("kw_get id kw_from big kw_cap 10").len(), 10);
+    // seema hatao: poora nateeja
+    e.s.limits = Default::default();
+    assert_eq!(e.rows("kw_get id kw_from big").len(), 50);
+}
+
+#[test]
+fn passed_deadline_stops_a_scan_midway() {
+    let mut e = env();
+    e.ok("kw_make kw_tbl big ( id t_int ) kw_key ( id )");
+    // 1000 rows: deadline-check har 256 items par hota hai, to scan beech mein hi rukna chahiye.
+    for chunk in 0..10 {
+        let rows: Vec<String> = (0..100).map(|i| format!("({})", chunk * 100 + i)).collect();
+        e.ok(&format!("kw_put big ( id ) kw_rows {}", rows.join(", ")));
+    }
+    // Deadline pehle hi nikla hua (ab): deterministic, kisi sleep par nirbhar nahi.
+    e.s.limits = wisedb_exec::ExecLimits {
+        deadline: Some(std::time::Instant::now()),
+        max_rows: None,
+    };
+    let err = e.run("kw_get id kw_from big").unwrap_err();
+    assert_eq!(err.kind(), wisedb_exec::ErrKind::Timeout, "{err:?}");
+    // deadline hatao: wahi query poori chalti hai (kuch bigda nahi)
+    e.s.limits = Default::default();
+    assert_eq!(e.rows("kw_get id kw_from big").len(), 1000);
+}
+
+#[test]
+fn error_kinds() {
+    use wisedb_exec::ErrKind::*;
+    let mut e = env();
+    assert_eq!(
+        e.run("kw_get id kw_from nope").unwrap_err().kind(),
+        NotFound
+    );
+    e.ok("kw_make kw_tbl t ( id t_int ) kw_key ( id )");
+    e.ok("kw_put t ( id ) kw_rows (1)");
+    // duplicate pk: client ki galti, dobara try karne se wahi hoga
+    assert_eq!(
+        e.run("kw_put t ( id ) kw_rows (1)").unwrap_err().kind(),
+        Invalid
+    );
+    assert_eq!(e.run("kw_commit").unwrap_err().kind(), Invalid);
+    assert_eq!(e.run("kw_get nope kw_from t").unwrap_err().kind(), Invalid);
+}

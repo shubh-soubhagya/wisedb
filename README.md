@@ -34,6 +34,7 @@ cargo run --release -p wisedb-bench --bin demo
 cargo run --release -p wisedb-bench --bin bench
 
 # server + CLI (do terminal); optional: --session-idle-secs 300 --txn-max-secs 300
+#   limits: --request-timeout-secs 30 --max-result-rows 100000 --max-inflight 256 --drain-secs 10
 cargo run --release -p wisedb-server -- --data data1 --lang lang/test.lang.toml
 cargo run --release -p wisedb-cli -- --lang lang/test.lang.toml            # REPL; script: -f file
 

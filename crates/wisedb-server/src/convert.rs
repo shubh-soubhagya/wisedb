@@ -1,6 +1,6 @@
 //! `Datum` / `QueryResult` <-> protobuf.
 
-use wisedb_exec::QueryResult;
+use wisedb_exec::{ErrKind, QueryResult};
 use wisedb_model::Datum;
 
 use crate::pb::{self, value::Kind};
@@ -73,4 +73,17 @@ pub fn result_to_pb(r: &QueryResult) -> pb::ResultSet {
         }
     }
     out
+}
+
+/// Executor ki error-kism ko wire ke `ErrorCode` mein. `match` mein `_` nahi: `ErrKind` mein naya variant aaye to yahan
+/// compile error aata hai aur wire code socchna padta hai.
+pub fn code_of(kind: ErrKind) -> pb::ErrorCode {
+    match kind {
+        ErrKind::Invalid => pb::ErrorCode::Invalid,
+        ErrKind::Conflict => pb::ErrorCode::Conflict,
+        ErrKind::NotFound => pb::ErrorCode::NotFound,
+        ErrKind::Timeout => pb::ErrorCode::Timeout,
+        ErrKind::ResourceExhausted => pb::ErrorCode::ResourceExhausted,
+        ErrKind::Internal => pb::ErrorCode::Internal,
+    }
 }

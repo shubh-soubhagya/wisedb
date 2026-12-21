@@ -199,6 +199,9 @@ struct Inner {
     bg_error: Mutex<Option<String>>,
     // Directory ka exclusive lock (drop par chhootta hai).
     _lock: File,
+    // Sirf tests: flush ke state swap ke TURANT baad flusher ko yahan rok kar race ko deterministic banane ke liye.
+    #[cfg(test)]
+    after_swap_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 fn wal_path(dir: &Path, id: u64) -> PathBuf {
@@ -296,6 +299,19 @@ fn table_last(t: &TableHandle) -> &[u8] {
 }
 
 impl Inner {
+    // Sirf tests: hook ho to chalao (flusher thread isi mein ruk sakta hai).
+    #[cfg(test)]
+    fn run_after_swap_hook(&self) {
+        let hook = self
+            .after_swap_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(h) = hook {
+            h();
+        }
+    }
+
     // Abhi ka snapshot. Poisoned lock se bhi pointer le lete hain: isme sirf Arc swap hota hai, kuch adhoora nahi rehta.
     fn snapshot(&self) -> Arc<LsmState> {
         Arc::clone(&self.state.read().unwrap_or_else(PoisonError::into_inner))
@@ -563,6 +579,11 @@ impl Inner {
                 next_file_id: Some(self.next_file_id.load(Ordering::SeqCst)),
             })?;
 
+        // Counter state swap se PEHLE: `Db::flush()` ka waiter "immutables khaali" dekh kar laut jaata hai, aur wo state
+        // swap ke baad hi khaali dikhta hai. Counter swap ke baad badhta to flush() ke turant baad `metrics().flushes`
+        // purani (0) value dikha sakta tha (CI mein dikha bhi: metrics_count_operations). Manifest append commit-point hai.
+        Metrics::inc(&self.ctx.metrics.flushes);
+
         // 3. State swap: naya table jodo aur immutable hatao, ek saath (readers ko beech ka haal nahi dikhta).
         self.update_state(|current| {
             let immutables = current
@@ -581,10 +602,13 @@ impl Inner {
             }
         });
 
+        // Test hook: swap ho chuka, ab waiter chhoot sakte hain; flusher yahan ruka rehta hai (sirf tests mein).
+        #[cfg(test)]
+        self.run_after_swap_hook();
+
         // 4. Purana WAL hatao. Fail hua to bhi theek: manifest ke hisaab se wo bekaar hai, startup par hat jaayega.
         let _ = fs::remove_file(wal_path(&self.dir, imm.wal_id));
         self.notify_space();
-        Metrics::inc(&self.ctx.metrics.flushes);
         tracing::info!(
             table_id = id,
             entries,
@@ -751,6 +775,10 @@ impl Inner {
                 next_file_id: Some(self.next_file_id.load(Ordering::SeqCst)),
             })?;
 
+        // Counter state swap se pehle (flush jaisi hi wajah): jo `compact()` ke baad ya state dekh kar intezaar kare use
+        // purana count na dikhe. Manifest edit commit-point hai.
+        Metrics::inc(&self.ctx.metrics.compactions);
+
         // State swap. Is beech flusher ne naye L0 tables jode ho sakte hain (wo humare inputs se nayi hain):
         // sirf apne inputs hatao, baaki rakho.
         self.update_state(|current| {
@@ -781,7 +809,6 @@ impl Inner {
         for id in removed {
             let _ = fs::remove_file(sst_path(&self.dir, id));
         }
-        Metrics::inc(&self.ctx.metrics.compactions);
         tracing::info!(
             inputs = removed_count,
             outputs = outputs.len(),
@@ -1043,6 +1070,8 @@ impl Db {
             shutdown: AtomicBool::new(false),
             bg_error: Mutex::new(None),
             _lock: lock,
+            #[cfg(test)]
+            after_swap_hook: Mutex::new(None),
         });
         let worker = Arc::clone(&inner);
         let flusher = std::thread::Builder::new()
@@ -1089,6 +1118,16 @@ impl Db {
             }
             ws = inner.wait_space(ws)?;
         }
+    }
+
+    // Sirf tests: flusher state swap ke baad `hook` chalayega (use rok kar race ko deterministic banate hain).
+    #[cfg(test)]
+    pub(crate) fn set_after_swap_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        *self
+            .inner
+            .after_swap_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(hook);
     }
 
     /// Counters ki tasveer: kitne puts/gets/flushes/compactions hue, Bloom aur block cache ne kitna bachaya.

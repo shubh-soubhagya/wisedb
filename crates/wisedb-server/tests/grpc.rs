@@ -12,7 +12,9 @@ use wisedb_lang::Language;
 use wisedb_model::{Datum, ModelDb};
 use wisedb_server::convert::datum_from_pb;
 use wisedb_server::pb::wise_db_client::WiseDbClient;
-use wisedb_server::pb::{result_set::Kind, Consistency, ExecuteRequest, ExecuteResponse};
+use wisedb_server::pb::{
+    result_set::Kind, Consistency, ExecuteRequest, ExecuteResponse, OpenSessionRequest,
+};
 use wisedb_server::{SessionLimits, WiseDbServer, WiseDbService};
 use wisedb_storage::MvccDb;
 use wisedb_txn::TxnManager;
@@ -20,6 +22,8 @@ use wisedb_txn::TxnManager;
 struct Srv {
     _dir: TempDir,
     client: WiseDbClient<Channel>,
+    // Server mein kitne sessions hain (ginti session ko touch nahi karti).
+    sessions: Arc<dyn Fn() -> usize + Send + Sync>,
 }
 
 async fn start() -> Srv {
@@ -31,6 +35,7 @@ async fn start_with(limits: SessionLimits) -> Srv {
     let mgr = TxnManager::open(Arc::new(MvccDb::open(dir.path()).unwrap())).unwrap();
     let lang = Language::from_toml(include_str!("../../../lang/test.lang.toml")).unwrap();
     let svc = WiseDbService::with_limits(lang, Executor::new(ModelDb::new(mgr)), limits);
+    let sessions = svc.session_counter();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(
@@ -41,7 +46,11 @@ async fn start_with(limits: SessionLimits) -> Srv {
     let client = WiseDbClient::connect(format!("http://{addr}"))
         .await
         .unwrap();
-    Srv { _dir: dir, client }
+    Srv {
+        _dir: dir,
+        client,
+        sessions,
+    }
 }
 
 async fn exec(c: &mut WiseDbClient<Channel>, session: &str, text: &str) -> ExecuteResponse {
@@ -53,6 +62,43 @@ async fn exec(c: &mut WiseDbClient<Channel>, session: &str, text: &str) -> Execu
     .await
     .unwrap()
     .into_inner()
+}
+
+// Naya session (server random id deta hai).
+async fn open(c: &mut WiseDbClient<Channel>) -> String {
+    c.open_session(OpenSessionRequest {})
+        .await
+        .unwrap()
+        .into_inner()
+        .session_id
+}
+
+// `exec`, par gRPC Status error bhi lautao (NOT_FOUND, UNAVAILABLE ... ke tests ke liye).
+async fn try_exec(
+    c: &mut WiseDbClient<Channel>,
+    session: &str,
+    text: &str,
+) -> Result<ExecuteResponse, tonic::Status> {
+    c.execute(ExecuteRequest {
+        session_id: session.into(),
+        text: text.into(),
+        consistency: Consistency::Default as i32,
+    })
+    .await
+    .map(|r| r.into_inner())
+}
+
+// Condition ka intezaar (sleep ke bharose assert nahi): `f` true hone tak poll, 20 s ke timeout ke saath.
+async fn wait_until<F, Fut>(what: &str, mut f: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let end = std::time::Instant::now() + Duration::from_secs(20);
+    while !f().await {
+        assert!(std::time::Instant::now() < end, "intezaar poora: {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 fn int_col(r: &ExecuteResponse, col: usize) -> Vec<i64> {
@@ -140,28 +186,30 @@ async fn sessions_keep_transactions_across_calls_and_are_isolated() {
         "kw_make kw_tbl t ( id t_int ) kw_key ( id );",
     )
     .await;
-    assert_eq!(exec(&mut s.client, "A", "kw_begin;").await.error, "");
-    exec(&mut s.client, "A", "kw_put t ( id ) kw_rows (1);").await;
+    let a = open(&mut s.client).await;
+    let b = open(&mut s.client).await;
+    assert_eq!(exec(&mut s.client, &a, "kw_begin;").await.error, "");
+    exec(&mut s.client, &a, "kw_put t ( id ) kw_rows (1);").await;
     // A ko apni likhi dikhti hai, B ko (commit se pehle) nahi
     assert_eq!(
-        int_col(&exec(&mut s.client, "A", "kw_get id kw_from t;").await, 0),
+        int_col(&exec(&mut s.client, &a, "kw_get id kw_from t;").await, 0),
         vec![1]
     );
-    assert!(int_col(&exec(&mut s.client, "B", "kw_get id kw_from t;").await, 0).is_empty());
-    assert_eq!(exec(&mut s.client, "A", "kw_commit;").await.error, "");
+    assert!(int_col(&exec(&mut s.client, &b, "kw_get id kw_from t;").await, 0).is_empty());
+    assert_eq!(exec(&mut s.client, &a, "kw_commit;").await.error, "");
     assert_eq!(
-        int_col(&exec(&mut s.client, "B", "kw_get id kw_from t;").await, 0),
+        int_col(&exec(&mut s.client, &b, "kw_get id kw_from t;").await, 0),
         vec![1]
     );
     // rollback
     exec(
         &mut s.client,
-        "A",
+        &a,
         "kw_begin; kw_put t ( id ) kw_rows (2); kw_rollback;",
     )
     .await;
     assert_eq!(
-        int_col(&exec(&mut s.client, "B", "kw_get id kw_from t;").await, 0),
+        int_col(&exec(&mut s.client, &b, "kw_get id kw_from t;").await, 0),
         vec![1]
     );
     // khaali session_id = har baar naya: Commit bina Begin ke error
@@ -174,7 +222,7 @@ async fn consistency_field_is_accepted_and_hidden() {
     let r = s
         .client
         .execute(ExecuteRequest {
-            session_id: "c".into(),
+            session_id: String::new(),
             text: "kw_kvput 'k' 'v';".into(),
             consistency: Consistency::Eventual as i32,
         })
@@ -186,7 +234,7 @@ async fn consistency_field_is_accepted_and_hidden() {
     let bad = s
         .client
         .execute(ExecuteRequest {
-            session_id: "c".into(),
+            session_id: String::new(),
             text: String::new(),
             consistency: 99,
         })
@@ -208,11 +256,13 @@ async fn many_concurrent_clients() {
     for w in 0..8i64 {
         let mut c = s.client.clone();
         tasks.push(tokio::spawn(async move {
+            // Har worker ka apna server-diya session.
+            let sid = open(&mut c).await;
             for n in 0..25i64 {
                 let id = w * 100 + n;
                 let r = exec(
                     &mut c,
-                    &format!("w{w}"),
+                    &sid,
                     &format!("kw_put t ( id, who ) kw_rows ({id}, {w});"),
                 )
                 .await;
@@ -242,21 +292,27 @@ async fn idle_session_with_open_txn_is_expired_and_rolled_back() {
         "kw_make kw_tbl t ( id t_int ) kw_key ( id );",
     )
     .await;
+    let gayab = open(&mut s.client).await;
     let r = exec(
         &mut s.client,
-        "gayab",
+        &gayab,
         "kw_begin; kw_put t ( id ) kw_rows (1);",
     )
     .await;
     assert!(r.error.is_empty(), "{}", r.error);
-    // client gayab: koi request nahi; reaper ko session hatane ka waqt do
-    tokio::time::sleep(Duration::from_millis(900)).await;
-    // session ab naya/khaali: purani txn nahi, to Commit error deta hai
-    let r = exec(&mut s.client, "gayab", "kw_commit;").await;
-    assert!(
-        !r.error.is_empty(),
-        "expire hue session ka commit chal gaya"
-    );
+    assert_eq!((s.sessions)(), 1);
+    // Client gayab: koi request nahi. Reaper session hataye tab tak poll (ginti session ko touch nahi karti).
+    let count = s.sessions.clone();
+    wait_until("idle session hata", || {
+        let c = count.clone();
+        async move { c() == 0 }
+    })
+    .await;
+    // Hata hua session NOT_FOUND deta hai (naya/khaali session nahi banta).
+    let e = try_exec(&mut s.client, &gayab, "kw_commit;")
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), tonic::Code::NotFound);
     // aur uska adha likha hissa kahin nahi pahuncha
     let r = exec(&mut s.client, "", "kw_get id kw_from t;").await;
     assert!(r.error.is_empty());
@@ -276,20 +332,26 @@ async fn active_client_cannot_hold_a_transaction_open_forever() {
         "kw_make kw_tbl t ( id t_int ) kw_key ( id );",
     )
     .await;
+    let busy = open(&mut s.client).await;
     let r = exec(
         &mut s.client,
-        "busy",
+        &busy,
         "kw_begin; kw_put t ( id ) kw_rows (1);",
     )
     .await;
     assert!(r.error.is_empty(), "{}", r.error);
-    // session active rehta hai (idle nahi), par txn ki umar seema paar kar leti hai
-    for _ in 0..16 {
-        tokio::time::sleep(Duration::from_millis(60)).await;
-        exec(&mut s.client, "busy", "kw_kvget 'x';").await;
-    }
-    let r = exec(&mut s.client, "busy", "kw_commit;").await;
-    assert!(!r.error.is_empty(), "purani txn commit ho gayi");
+    // Session idle nahi (TTL 60 s), par txn ki umar seema paar karti hai. Probe = `kw_begin;`: txn abhi khuli ho to
+    // error, reaper ne rollback kar di ho to Ok. Is condition tak poll.
+    wait_until("purani txn reap hui", || {
+        let mut c = s.client.clone();
+        let id = busy.clone();
+        async move {
+            try_exec(&mut c, &id, "kw_begin;")
+                .await
+                .is_ok_and(|r| r.error.is_empty())
+        }
+    })
+    .await;
     let r = exec(&mut s.client, "", "kw_get id kw_from t;").await;
     assert!(r.results[0].rows.is_empty(), "rollback nahi hua");
 }
@@ -307,9 +369,10 @@ async fn quick_transaction_within_limits_still_commits() {
         "kw_make kw_tbl t ( id t_int ) kw_key ( id );",
     )
     .await;
+    let ok = open(&mut s.client).await;
     let r = exec(
         &mut s.client,
-        "ok",
+        &ok,
         "kw_begin; kw_put t ( id ) kw_rows (1); kw_commit;",
     )
     .await;

@@ -12,13 +12,14 @@
 
 use std::sync::Arc;
 
-use wisedb_exec::{Executor, QueryResult, Session};
+use wisedb_exec::{ExecLimits, Executor, QueryResult, Session};
 use wisedb_lang::{Consistency, Language, Op};
 use wisedb_raft::{ProposeError, RaftNode};
 
-use crate::convert::result_to_pb;
-use crate::pb::ExecuteResponse;
-use crate::sessions::{Reapable, SessionLimits, SessionTable};
+use crate::convert::{code_of, result_to_pb};
+use crate::gate::ServiceConfig;
+use crate::pb::{ErrorCode, ExecuteResponse};
+use crate::sessions::{Reapable, SessionTable};
 
 #[derive(Default)]
 struct ClusterSession {
@@ -47,6 +48,9 @@ pub struct ClusterBackend {
     exec: Arc<Executor>,
     node: Arc<RaftNode>,
     sessions: SessionTable<tokio::sync::Mutex<ClusterSession>>,
+    // Write (propose) aur read ka adhiktam waqt, aur nateeje ki adhiktam rows.
+    request_timeout: std::time::Duration,
+    max_rows: usize,
 }
 
 fn is_write(op: &Op) -> bool {
@@ -64,7 +68,7 @@ fn is_write(op: &Op) -> bool {
 
 // Ek statement ka nateeja ya rukne ki wajah.
 enum Stop {
-    Error(String),
+    Error(String, ErrorCode),
     Redirect { msg: String, leader: Option<String> },
 }
 
@@ -74,14 +78,27 @@ impl ClusterBackend {
         lang: Arc<Language>,
         exec: Arc<Executor>,
         node: Arc<RaftNode>,
-        limits: SessionLimits,
+        cfg: &ServiceConfig,
     ) -> Self {
         Self {
             lang,
             exec,
             node,
-            sessions: SessionTable::new(limits),
+            sessions: SessionTable::new(cfg.session),
+            request_timeout: cfg.request_timeout,
+            max_rows: cfg.max_result_rows,
         }
+    }
+
+    /// Naya session (server ka random id). Session isi node par rehta hai: leader badle (ya node restart ho) to
+    /// client ko naya `OpenSession` karna padta hai, aur khuli transaction (jo isi node ke buffer mein thi) rollback maani jaati hai.
+    pub fn open_session(&self) -> Result<String, String> {
+        Ok(self.sessions.create(Default::default)?.0)
+    }
+
+    /// Session-ginti ka handle (`WiseDbService::session_counter`).
+    pub fn session_counter(&self) -> Arc<dyn Fn() -> usize + Send + Sync> {
+        self.sessions.counter()
     }
 
     /// Abhi kitne named sessions hain.
@@ -94,11 +111,12 @@ impl ClusterBackend {
         &self.node
     }
 
-    fn session(&self, id: &str) -> Arc<tokio::sync::Mutex<ClusterSession>> {
+    // Khaali id = ek-baar ka session; non-empty id table mein hona chahiye (client apna id nahi bana sakta).
+    fn session(&self, id: &str) -> Option<Arc<tokio::sync::Mutex<ClusterSession>>> {
         if id.is_empty() {
-            return Default::default();
+            return Some(Default::default());
         }
-        self.sessions.get_or_create(id, Default::default)
+        self.sessions.get(id)
     }
 
     /// `text` ke statements chalao (service ke `run_text` jaisa contract: pehle poora parse, phir ek-ek).
@@ -113,11 +131,18 @@ impl ClusterBackend {
             Err(e) => {
                 return ExecuteResponse {
                     error: e.to_string(),
+                    code: ErrorCode::Invalid as i32,
                     ..Default::default()
                 }
             }
         };
-        let session = self.session(session_id);
+        let Some(session) = self.session(session_id) else {
+            return ExecuteResponse {
+                error: "session nahi mila ya expire ho gaya".into(),
+                code: ErrorCode::NotFound as i32,
+                ..Default::default()
+            };
+        };
         let mut s = session.lock().await;
         if consistency.is_some() {
             s.consistency = consistency;
@@ -126,11 +151,12 @@ impl ClusterBackend {
         for op in ops {
             match self.run_op(&mut s, op).await {
                 Ok(r) => results.extend(r.iter().map(result_to_pb)),
-                Err(Stop::Error(e)) => {
+                Err(Stop::Error(e, code)) => {
                     return ExecuteResponse {
                         results,
                         error: e,
                         leader_addr: String::new(),
+                        code: code as i32,
                     }
                 }
                 Err(Stop::Redirect { msg, leader }) => {
@@ -138,21 +164,35 @@ impl ClusterBackend {
                         results,
                         error: msg,
                         leader_addr: leader.unwrap_or_default(),
+                        code: ErrorCode::NotLeader as i32,
                     }
                 }
             }
         }
         ExecuteResponse {
             results,
-            ..Default::default()
+            ..Default::default() // code = OK (0)
         }
     }
 
     async fn propose(&self, ops: Vec<Op>) -> Result<Vec<QueryResult>, Stop> {
-        match self.node.propose(ops).await {
+        // Timeout par write ka nateeja ANJAAN hai: proposal log mein ja chuka ho sakta hai aur baad mein commit ho sakta hai.
+        // Client ko saaf batate hain (TIMEOUT), taaki wo "fail hua" na maane; idempotent na ho to pehle padh kar dekhe.
+        let proposed =
+            match tokio::time::timeout(self.request_timeout, self.node.propose(ops)).await {
+                Ok(p) => p,
+                Err(_) => {
+                    return Err(Stop::Error(
+                        "write ka waqt nikal gaya: nateeja anjaan hai (commit ho sakta hai)".into(),
+                        ErrorCode::Timeout,
+                    ))
+                }
+            };
+        match proposed {
             Ok(r) => match r.error {
                 None => Ok(r.results),
-                Some(e) => Err(Stop::Error(e)),
+                // Command ki apni galti (har node par wahi): kism node ne bhej di (`CommandResult.kind`).
+                Some(e) => Err(Stop::Error(e, r.kind.map_or(ErrorCode::Internal, code_of))),
             },
             Err(ProposeError::NotLeader {
                 leader_id,
@@ -161,12 +201,13 @@ impl ClusterBackend {
                 msg: format!("ye node leader nahi hai (leader: {leader_id:?})"),
                 leader: leader_addr,
             }),
-            Err(e) => Err(Stop::Error(e.to_string())),
+            // Raft ne mana kiya (quorum nahi, shutdown, ...): baad mein / dusre node par try karo.
+            Err(e) => Err(Stop::Error(e.to_string(), ErrorCode::Unavailable)),
         }
     }
 
     async fn run_op(&self, s: &mut ClusterSession, op: Op) -> Result<Vec<QueryResult>, Stop> {
-        let err = |m: &str| Stop::Error(m.to_string());
+        let err = |m: &str| Stop::Error(m.to_string(), ErrorCode::Invalid);
         match op {
             Op::Begin => {
                 // Buffer isi node ki memory mein rehta hai: Commit usi leader tak pahunche, isliye shuru hi leader par.
@@ -241,19 +282,32 @@ impl ClusterBackend {
                                 leader: leader_addr,
                             })
                         }
+                        // Majority nahi mili: stale data nahi dete, client baad mein dobara try kare.
                         Err(e) => {
-                            return Err(Stop::Error(format!("STRONG read nahi ho saka: {e}")))
+                            return Err(Stop::Error(
+                                format!("STRONG read nahi ho saka: {e}"),
+                                ErrorCode::Unavailable,
+                            ))
                         }
                     }
                 }
                 // EVENTUAL: kisi bhi node par local read, bina barrier ke (purana data ho sakta hai).
                 // Local, blocking executor: tokio worker ko rokne se bachane ke liye alag thread.
                 let exec = Arc::clone(&self.exec);
-                tokio::task::spawn_blocking(move || exec.execute(&mut Session::new(), op))
-                    .await
-                    .map_err(|e| Stop::Error(e.to_string()))?
-                    .map(|r| vec![r])
-                    .map_err(|e| Stop::Error(e.to_string()))
+                let (timeout, max_rows) = (self.request_timeout, self.max_rows);
+                tokio::task::spawn_blocking(move || {
+                    // Har read ki apni deadline aur row-seema (writes yahan nahi: wo Raft apply mein, deterministic).
+                    let mut session = Session::new();
+                    session.limits = ExecLimits {
+                        deadline: Some(std::time::Instant::now() + timeout),
+                        max_rows: Some(max_rows),
+                    };
+                    exec.execute(&mut session, op)
+                })
+                .await
+                .map_err(|e| Stop::Error(e.to_string(), ErrorCode::Internal))?
+                .map(|r| vec![r])
+                .map_err(|e| Stop::Error(e.to_string(), code_of(e.kind())))
             }
         }
     }

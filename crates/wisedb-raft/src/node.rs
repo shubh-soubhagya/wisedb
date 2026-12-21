@@ -121,6 +121,21 @@ impl RaftNode {
         self.raft.is_initialized().await.map_err(|e| e.to_string())
     }
 
+    /// Agar Raft core ruk gaya hai (storage error ya panic: fail-stop, ya band ho chuka) to uski wajah, warna `None`.
+    ///
+    /// Kyun: apply mein disk error par openraft ruk jaata hai, par PROCESS chalta rehta hai. Bina is check ke server request
+    /// leta rehta, EVENTUAL reads hamesha ke liye purana data dete, aur koi supervisor (systemd/Docker) use restart nahi
+    /// karta kyunki process zinda hai. Isse server fail-stop par poora band ho sakta hai.
+    pub fn fatal_error(&self) -> Option<String> {
+        let m = self.raft.metrics().borrow_watched().clone();
+        m.running_state.err().map(|e| e.to_string())
+    }
+
+    /// Raft core chal raha hai (fatal/band nahi)?
+    pub fn is_healthy(&self) -> bool {
+        self.fatal_error().is_none()
+    }
+
     /// Jo leader is node ko abhi maloom hai: (id, address).
     pub fn leader(&self) -> Option<(u64, String)> {
         let m = self.raft.metrics().borrow_watched().clone();

@@ -7,17 +7,20 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use tokio_stream::wrappers::TcpListenerStream;
 use wisedb_exec::Executor;
 use wisedb_lang::Language;
 use wisedb_model::ModelDb;
 use wisedb_raft::{NodeOptions, RaftNode, Transport};
 use wisedb_server::auth::read_token_file;
 use wisedb_server::tls;
-use wisedb_server::{secured, GrpcTransport, SessionLimits, WiseDbService};
+use wisedb_server::{
+    serve, GrpcTransport, ServeConfig, ServeExit, ServiceConfig, SessionLimits, WiseDbService,
+};
 use wisedb_storage::MvccDb;
 use wisedb_txn::TxnManager;
 
-const USAGE: &str = "use: wisedb-server --data <dir> [--addr 127.0.0.1:7878] [--lang <file.lang.toml>] [--id N --peers 1=host:port,2=host:port,...] [--session-idle-secs 300] [--txn-max-secs 300] [--auth-token-file <file>] [--insecure] [--tls-cert <pem> --tls-key <pem>] [--tls-ca <pem>]";
+const USAGE: &str = "use: wisedb-server --data <dir> [--addr 127.0.0.1:7878] [--lang <file.lang.toml>] [--id N --peers 1=host:port,2=host:port,...] [--session-idle-secs 300] [--txn-max-secs 300] [--auth-token-file <file>] [--insecure] [--tls-cert <pem> --tls-key <pem>] [--tls-ca <pem>] [--request-timeout-secs 30] [--max-result-rows 100000] [--max-inflight 256] [--drain-secs 10]";
 
 // Chhota flag parser (bahari crate ki zaroorat nahi): `--naam value` jodiyan.
 fn arg(args: &[String], name: &str) -> Option<String> {
@@ -96,7 +99,11 @@ fn run() -> Result<(), String> {
     std::fs::create_dir_all(&db_dir).map_err(|e| format!("{}: {e}", db_dir.display()))?;
     let addr = match (&cluster, arg(&args, "--addr")) {
         (_, Some(a)) => a,
-        (Some((id, p)), None) => p[id].trim_start_matches("http://").to_string(),
+        // Peer address `http://host:port` ya (TLS par) `https://host:port` hota hai: dono scheme hatao.
+        (Some((id, p)), None) => p[id]
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .to_string(),
         (None, None) => "127.0.0.1:7878".into(),
     };
     let engine =
@@ -132,17 +139,35 @@ fn run() -> Result<(), String> {
             },
         }
     };
-    let limits = SessionLimits {
-        idle_ttl: secs("--session-idle-secs", 300)?,
-        max_txn_age: secs("--txn-max-secs", 300)?,
+    let count = |name: &str, default: usize| -> Result<usize, String> {
+        match arg(&args, name) {
+            None => Ok(default),
+            Some(v) => match v.parse::<usize>() {
+                Ok(n) if n > 0 => Ok(n),
+                _ => Err(format!("{name}: 1 ya zyada chahiye")),
+            },
+        }
     };
+    let cfg = ServiceConfig {
+        session: SessionLimits {
+            idle_ttl: secs("--session-idle-secs", 300)?,
+            max_txn_age: secs("--txn-max-secs", 300)?,
+        },
+        // Ek request ka adhiktam waqt (scan beech mein ruk jaata hai) aur nateeje ki adhiktam rows.
+        request_timeout: secs("--request-timeout-secs", 30)?,
+        max_result_rows: count("--max-result-rows", 100_000)?,
+        // Ek saath chalte Execute: isse zyada par turant RESOURCE_EXHAUSTED.
+        max_inflight: count("--max-inflight", 256)?,
+    };
+    // Band hote waqt chalte requests ko itna waqt.
+    let drain = secs("--drain-secs", 10)?;
     let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
     rt.block_on(async move {
         let svc = match cluster {
-            None => WiseDbService::with_limits(
+            None => WiseDbService::with_config(
                 Arc::try_unwrap(lang).map_err(|_| "lang shared".to_string())?,
                 Arc::try_unwrap(exec).map_err(|_| "exec shared".to_string())?,
-                limits,
+                cfg,
             ),
             Some((id, peers)) => {
                 let transport: Arc<dyn Transport> =
@@ -168,25 +193,75 @@ fn run() -> Result<(), String> {
                         }
                     });
                 }
-                WiseDbService::clustered_with_limits(lang, exec, node, limits)
+                WiseDbService::clustered_with_config(lang, exec, node, cfg)
             }
         };
         println!(
             "wisedb-server sunn raha hai: {addr} (data: {})",
             data.display()
         );
-        let mut builder = tonic::transport::Server::builder();
-        if let Some(t) = server_tls {
-            builder = builder.tls_config(t).map_err(|e| e.to_string())?;
-        }
-        builder
-            .add_service(secured(svc, token))
-            .serve_with_shutdown(addr, async {
-                let _ = tokio::signal::ctrl_c().await;
-            })
+        let listener = tokio::net::TcpListener::bind(addr)
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|e| format!("{addr}: {e}"))?;
+        let serve_cfg = ServeConfig {
+            token,
+            tls: server_tls,
+            drain,
+        };
+        match serve(
+            svc,
+            TcpListenerStream::new(listener),
+            serve_cfg,
+            wait_for_signal(),
+        )
+        .await?
+        {
+            ServeExit::Signal => Ok(()),
+            // Process ko non-zero code se nikalo: supervisor (systemd/Docker) restart kar sake.
+            ServeExit::FailStop(why) => Err(format!("raft fail-stop: {why}")),
+        }
     })
+}
+
+// Band hone ka signal: Ctrl+C sab jagah; Unix par SIGTERM (Docker/systemd), Windows par console close/shutdown bhi.
+async fn wait_for_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let term = signal(SignalKind::terminate());
+        match term {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            // SIGTERM handler na lag paye to bhi Ctrl+C chalta rahe.
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        use tokio::signal::windows::{ctrl_close, ctrl_shutdown};
+        match (ctrl_close(), ctrl_shutdown()) {
+            (Ok(mut close), Ok(mut shutdown)) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = close.recv() => {}
+                    _ = shutdown.recv() => {}
+                }
+            }
+            _ => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 fn main() {

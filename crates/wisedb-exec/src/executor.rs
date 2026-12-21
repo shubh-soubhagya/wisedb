@@ -83,12 +83,20 @@ impl Executor {
                 Ok(QueryResult::Ok)
             }
             op => {
+                // Server ki per-request seemayein (deadline: scan beech mein rukta hai; max_rows: bada nateeja error).
+                let limits = session.limits;
                 if let Some(txn) = session.txn.as_mut() {
-                    return self.run(txn, op);
+                    txn.set_deadline(limits.deadline);
+                    let out = self.run(txn, op)?;
+                    check_rows(&out, limits.max_rows)?;
+                    return Ok(out);
                 }
                 // Auto-commit: error par txn drop = rollback.
                 let mut txn = self.db.begin();
+                txn.set_deadline(limits.deadline);
                 let out = self.run(&mut txn, op)?;
+                // Commit se PEHLE: bade nateeje wala statement kuch likhta bhi nahi.
+                check_rows(&out, limits.max_rows)?;
                 self.applier.commit(txn)?;
                 Ok(out)
             }
@@ -656,6 +664,19 @@ impl Executor {
         Ok(Filter::PkIn(
             rows.iter().map(|r| pick(r, &schema.primary_key)).collect(),
         ))
+    }
+}
+
+// Nateeje mein rows `max` se zyada ho to `TooManyRows` (chupchap kaatna nahi: client ko adhura nateeja sahi na lage).
+fn check_rows(out: &QueryResult, max: Option<usize>) -> Result<()> {
+    let n = match out {
+        QueryResult::Rows { rows, .. } => rows.len(),
+        QueryResult::Scored { rows, .. } => rows.len(),
+        QueryResult::Ok | QueryResult::Affected(_) | QueryResult::Value(_) => return Ok(()),
+    };
+    match max {
+        Some(m) if n > m => Err(ExecError::TooManyRows(n, m)),
+        _ => Ok(()),
     }
 }
 

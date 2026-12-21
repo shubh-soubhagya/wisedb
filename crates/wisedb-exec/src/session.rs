@@ -12,6 +12,19 @@ pub struct Session {
     pub consistency: Option<Consistency>,
     // `Begin` kab hua (txn khuli ho tabhi maayne rakhta hai).
     pub(crate) txn_started: Option<std::time::Instant>,
+    /// Is session ke statements par seemayein (server har request par lagata hai).
+    pub limits: ExecLimits,
+}
+
+/// Ek request ki seemayein. `Default` = koi seema nahi (local/embedded use, aur Raft apply: wahan deterministic hona
+/// zaroori hai, deadline se alag-alag nodes par alag nateeja nahi aana chahiye).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ExecLimits {
+    /// Isse baad scan beech mein ruk kar `Timeout` deta hai. Kisi statement ke ADHURE rukne par khuli transaction
+    /// khuli hi rehti hai (har fail hue statement ki tarah, user `Rollback` kare ya server ka txn-age timeout hataye).
+    pub deadline: Option<std::time::Instant>,
+    /// Nateeje mein isse zyada rows ho to `TooManyRows` (kaatna nahi).
+    pub max_rows: Option<usize>,
 }
 
 impl Session {

@@ -1024,6 +1024,29 @@ fn db_works_with_block_cache_disabled() {
 
 // ---- Day 13: config, metrics ----
 
+// Race jo CI (ubuntu) par metrics_count_operations ko kabhi-kabhi tod deta tha: flush() jaise hi immutable hat jaye lautta hai,
+// par counter pehle swap ke BAAD badhta tha. Yahan flusher ko swap ke turant baad ek channel par rok dete hain (koi sleep
+// nahi): flush() tab bhi lautna chahiye aur counter 1 dikhna chahiye, kyunki counter swap se pehle badhta hai.
+#[test]
+fn flush_counter_is_visible_as_soon_as_flush_returns() {
+    let dir = tempdir().unwrap();
+    let db = open(&dir, opts(usize::MAX));
+    db.put(b("k"), b("v")).unwrap();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = std::sync::Mutex::new(release_rx);
+    // Hook: swap ho gaya, flusher yahin ruka rahe jab tak test release na kare (10 s ka safety timeout).
+    db.set_after_swap_hook(Arc::new(move || {
+        let _ = release_rx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .recv_timeout(std::time::Duration::from_secs(10));
+    }));
+    db.flush().unwrap();
+    // Flusher abhi hook mein ruka hai; counter pehle se badha hona chahiye.
+    assert_eq!(db.metrics().flushes, 1);
+    let _ = release_tx.send(());
+}
+
 // Counters har kaam par badhte hain aur snapshot mein dikhte hain.
 #[test]
 fn metrics_count_operations() {

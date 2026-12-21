@@ -147,6 +147,11 @@ Docs intent ke hisaab se folders mein baante gaye hain. Index: [docs/README.md](
 | [crates/wisedb-server/src/auth.rs](crates/wisedb-server/src/auth.rs) | Token interceptor + client header. | Code. |
 | [crates/wisedb-server/src/tls.rs](crates/wisedb-server/src/tls.rs) | TLS config (server/client). | Code. |
 | [crates/wisedb-server/src/sessions.rs](crates/wisedb-server/src/sessions.rs) | Session table + expiry reaper. | Code. |
+| [crates/wisedb-server/src/gate.rs](crates/wisedb-server/src/gate.rs) | Drain flag, in-flight ginti, concurrency semaphore, `ServiceConfig`. | Code. |
+| [crates/wisedb-server/src/server.rs](crates/wisedb-server/src/server.rs) | `serve()`: graceful shutdown + fail-stop exit. | Code. |
+| [crates/wisedb-server/tests/hardening.rs](crates/wisedb-server/tests/hardening.rs) | Session ids, limits, error codes, shutdown, fail-stop tests. | Test. |
+| [docs/daily-log/day-33-hardening.md](docs/daily-log/day-33-hardening.md) | Day 33 record. | Roz ka record. |
+| [docs/decisions/0026-session-ids-limits.md](docs/decisions/0026-session-ids-limits.md) | Session id/limits faisle. | Docs. |
 | [crates/wisedb-raft/tests/failstop.rs](crates/wisedb-raft/tests/failstop.rs) | Apply fail-stop test. | Test. |
 | [docs/concepts/hybrid-query.md](docs/concepts/hybrid-query.md) | Hybrid query concept. | Docs. |
 | [docs/daily-log/day-20-hybrid-query.md](docs/daily-log/day-20-hybrid-query.md) | Day 20 record. | Roz ka record. |
