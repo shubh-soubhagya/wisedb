@@ -79,6 +79,31 @@ pub fn attach<T>(req: &mut Request<T>, token: Option<&str>) -> Result<(), String
     Ok(())
 }
 
+/// Admin token ka header naam (client port par admin commands ke liye: normal client token se alag).
+pub const ADMIN_HEADER: &str = "x-admin-token";
+
+/// Client ki taraf: admin token ka header lagao (`None` = kuch nahi).
+pub fn attach_admin<T>(req: &mut Request<T>, token: Option<&str>) -> Result<(), String> {
+    if let Some(t) = token {
+        let v: MetadataValue<_> = t
+            .parse()
+            .map_err(|_| "admin token mein galat character (sirf printable ASCII)".to_string())?;
+        req.metadata_mut().insert(ADMIN_HEADER, v);
+    }
+    Ok(())
+}
+
+/// Server ki taraf: request ke saath sahi admin token aaya? `expected = None` (server ke paas admin token hi nahi) to
+/// kisi ko admin nahi maante: admin commands tab client port par band hain.
+pub fn is_admin(meta: &tonic::metadata::MetadataMap, expected: Option<&str>) -> bool {
+    let Some(expected) = expected else {
+        return false;
+    };
+    meta.get(ADMIN_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|g| ct_eq(g.as_bytes(), expected.as_bytes()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

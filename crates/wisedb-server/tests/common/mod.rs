@@ -4,6 +4,7 @@
 use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair, SanType};
 
 /// Ek CA aur uska signed server certificate.
+#[derive(Clone)]
 pub struct Certs {
     pub ca_pem: String,
     pub cert_pem: String,

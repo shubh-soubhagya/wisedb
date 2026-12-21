@@ -1,8 +1,10 @@
-//! Cluster mode gRPC par: 3 servers (asli sockets), writes Raft se, redirect, atomic transaction, EVENTUAL reads.
+//! Cluster mode gRPC par: 3 servers (asli sockets), writes Raft se (alag peer port par), redirect, atomic transaction,
+//! EVENTUAL reads, node join/remove (membership), mTLS peer port.
 
 mod common;
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -13,95 +15,212 @@ use tonic::transport::Channel;
 use wisedb_exec::Executor;
 use wisedb_lang::Language;
 use wisedb_model::ModelDb;
+use wisedb_raft::addr::join_addr;
 use wisedb_raft::{NodeOptions, RaftNode, Transport};
-use wisedb_server::auth::attach;
+use wisedb_server::auth::{attach, attach_admin};
 use wisedb_server::pb::wise_db_client::WiseDbClient;
 use wisedb_server::pb::{ExecuteRequest, ExecuteResponse, OpenSessionRequest};
-use wisedb_server::{secured, GrpcTransport, WiseDbService};
+use wisedb_server::{serve, GrpcTransport, PeerListener, ServeConfig, ServeExit, WiseDbService};
 use wisedb_storage::MvccDb;
 use wisedb_txn::TxnManager;
 
+// Ek chalta node: do addresses, uska Raft handle, aur band karne ka raasta.
+struct Node {
+    client: String,
+    peer: String,
+    raft: Arc<RaftNode>,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    done: Option<tokio::task::JoinHandle<Result<ServeExit, String>>>,
+}
+
+// Cluster ke sab nodes ke liye saanjhi suraksha settings.
+#[derive(Clone, Default)]
+struct Opts {
+    // Shared token (client port par; peer port par sirf jab peer mTLS na ho).
+    token: Option<Arc<str>>,
+    // Client port ka TLS (clients `https://` se jaate hain).
+    client_tls: Option<common::Certs>,
+    // Peer port ka mTLS (cert + key + CA): server client-cert maangta hai, peers apna cert dikhate hain.
+    peer_mtls: Option<common::Certs>,
+    // Client port par admin commands ka token.
+    admin_token: Option<Arc<str>>,
+}
+
 struct Cluster {
     _root: TempDir,
+    opts: Opts,
+    // Har node ka client address (`http(s)://...`).
     addrs: Vec<String>,
+    nodes: Vec<Node>,
+    // Client TLS ho to clients ke liye CA.
+    ca_pem: Option<String>,
     // Cluster ka shared token (None = auth band).
     token: Option<Arc<str>>,
-    // TLS ho to client ke liye CA.
-    ca_pem: Option<String>,
+}
+
+fn scheme(tls: bool) -> &'static str {
+    if tls {
+        "https"
+    } else {
+        "http"
+    }
+}
+
+fn peer_server_tls(c: &common::Certs) -> tonic::transport::ServerTlsConfig {
+    wisedb_server::tls::mtls_server_from_pem(
+        c.cert_pem.as_bytes(),
+        c.key_pem.as_bytes(),
+        c.ca_pem.as_bytes(),
+    )
+}
+
+fn peer_client_tls(c: &common::Certs) -> tonic::transport::ClientTlsConfig {
+    wisedb_server::tls::mtls_client_from_pem(
+        c.cert_pem.as_bytes(),
+        c.key_pem.as_bytes(),
+        c.ca_pem.as_bytes(),
+    )
+}
+
+// Ek node banao aur `serve()` se chalao. `init = Some(members)` to (pehli baar) cluster initialize bhi karta hai; `None` =
+// naya node jo `join` se aayega (khaali, kisi cluster ka hissa nahi).
+async fn spawn_node(
+    root: &Path,
+    id: u64,
+    opts: &Opts,
+    init: Option<BTreeMap<u64, String>>,
+    client_l: TcpListener,
+    peer_l: TcpListener,
+) -> Node {
+    let lang = Arc::new(Language::from_toml(include_str!("../../../lang/test.lang.toml")).unwrap());
+    let dir = root.join(format!("n{id}"));
+    std::fs::create_dir_all(dir.join("db")).unwrap();
+    let mgr = TxnManager::open(Arc::new(MvccDb::open(dir.join("db")).unwrap())).unwrap();
+    let exec = Arc::new(Executor::new(ModelDb::new(mgr)));
+    let peer_tok = if opts.peer_mtls.is_some() {
+        None
+    } else {
+        opts.token.clone()
+    };
+    let transport: Arc<dyn Transport> = Arc::new(GrpcTransport::with_security(
+        peer_tok.clone(),
+        opts.peer_mtls.as_ref().map(peer_client_tls),
+    ));
+    let node_opts = NodeOptions {
+        election_min_ms: 300,
+        election_max_ms: 600,
+        heartbeat_ms: 80,
+        ..NodeOptions::default()
+    };
+    let raft = RaftNode::start(id, &dir, Arc::clone(&exec), transport, node_opts)
+        .await
+        .unwrap();
+    if let Some(members) = init {
+        raft.initialize(members).await.unwrap();
+    }
+    let client = format!(
+        "{}://{}",
+        scheme(opts.client_tls.is_some()),
+        client_l.local_addr().unwrap()
+    );
+    let peer = format!(
+        "{}://{}",
+        scheme(opts.peer_mtls.is_some()),
+        peer_l.local_addr().unwrap()
+    );
+    let svc = WiseDbService::clustered(lang, exec, Arc::clone(&raft))
+        .with_admin_token(opts.admin_token.clone());
+    let (stop, rx) = tokio::sync::oneshot::channel::<()>();
+    let cfg = ServeConfig {
+        token: opts.token.clone(),
+        tls: opts.client_tls.as_ref().map(|c| {
+            tonic::transport::ServerTlsConfig::new().identity(tonic::transport::Identity::from_pem(
+                &c.cert_pem,
+                &c.key_pem,
+            ))
+        }),
+        drain: Duration::from_secs(5),
+        peer: Some(PeerListener {
+            incoming: TcpListenerStream::new(peer_l),
+            tls: opts.peer_mtls.as_ref().map(peer_server_tls),
+            token: peer_tok,
+        }),
+    };
+    let done = tokio::spawn(serve(svc, TcpListenerStream::new(client_l), cfg, async {
+        let _ = rx.await;
+    }));
+    Node {
+        client,
+        peer,
+        raft,
+        stop: Some(stop),
+        done: Some(done),
+    }
+}
+
+async fn two_listeners() -> (TcpListener, TcpListener) {
+    (
+        TcpListener::bind("127.0.0.1:0").await.unwrap(),
+        TcpListener::bind("127.0.0.1:0").await.unwrap(),
+    )
 }
 
 async fn start(n: u64) -> Cluster {
-    start_with(n, None).await
+    start_full(n, Opts::default()).await
 }
 
 async fn start_with(n: u64, token: Option<&str>) -> Cluster {
-    start_full(n, token, None).await
+    start_full(
+        n,
+        Opts {
+            token: token.map(Into::into),
+            ..Opts::default()
+        },
+    )
+    .await
 }
 
-async fn start_full(n: u64, token: Option<&str>, certs: Option<&common::Certs>) -> Cluster {
-    let token: Option<Arc<str>> = token.map(Into::into);
-    let scheme = if certs.is_some() { "https" } else { "http" };
+async fn start_full(n: u64, opts: Opts) -> Cluster {
     let root = TempDir::new().unwrap();
-    let lang = Arc::new(Language::from_toml(include_str!("../../../lang/test.lang.toml")).unwrap());
-    // Pehle saare ports le lo (peers map ke liye), phir nodes banao.
-    let mut listeners = Vec::new();
+    // Pehle saare ports le lo (members map ke liye), phir nodes banao.
+    let mut ls = Vec::new();
     for _ in 0..n {
-        listeners.push(TcpListener::bind("127.0.0.1:0").await.unwrap());
+        ls.push(two_listeners().await);
     }
-    let addrs: Vec<String> = listeners
-        .iter()
-        .map(|l| format!("{scheme}://{}", l.local_addr().unwrap()))
-        .collect();
-    let members: BTreeMap<u64, String> = addrs
+    let members: BTreeMap<u64, String> = ls
         .iter()
         .enumerate()
-        .map(|(i, a)| (i as u64 + 1, a.clone()))
+        .map(|(i, (c, p))| {
+            (
+                i as u64 + 1,
+                join_addr(
+                    &format!(
+                        "{}://{}",
+                        scheme(opts.peer_mtls.is_some()),
+                        p.local_addr().unwrap()
+                    ),
+                    &format!(
+                        "{}://{}",
+                        scheme(opts.client_tls.is_some()),
+                        c.local_addr().unwrap()
+                    ),
+                ),
+            )
+        })
         .collect();
-    for (i, listener) in listeners.into_iter().enumerate() {
+    let mut nodes = Vec::new();
+    for (i, (c, p)) in ls.into_iter().enumerate() {
         let id = i as u64 + 1;
-        let dir = root.path().join(format!("n{id}"));
-        std::fs::create_dir_all(dir.join("db")).unwrap();
-        let mgr = TxnManager::open(Arc::new(MvccDb::open(dir.join("db")).unwrap())).unwrap();
-        let exec = Arc::new(Executor::new(ModelDb::new(mgr)));
-        let transport: Arc<dyn Transport> = Arc::new(GrpcTransport::with_security(
-            token.clone(),
-            certs.map(|c| {
-                tonic::transport::ClientTlsConfig::new()
-                    .ca_certificate(tonic::transport::Certificate::from_pem(&c.ca_pem))
-            }),
-        ));
-        let opts = NodeOptions {
-            election_min_ms: 300,
-            election_max_ms: 600,
-            heartbeat_ms: 80,
-            ..NodeOptions::default()
-        };
-        let node = RaftNode::start(id, &dir, Arc::clone(&exec), transport, opts)
-            .await
-            .unwrap();
-        if id == 1 {
-            node.initialize(members.clone()).await.unwrap();
-        }
-        let svc = WiseDbService::clustered(Arc::clone(&lang), exec, node);
-        let mut builder = tonic::transport::Server::builder();
-        if let Some(c) = certs {
-            builder = builder
-                .tls_config(tonic::transport::ServerTlsConfig::new().identity(
-                    tonic::transport::Identity::from_pem(&c.cert_pem, &c.key_pem),
-                ))
-                .unwrap();
-        }
-        tokio::spawn(
-            builder
-                .add_service(secured(svc, token.clone()))
-                .serve_with_incoming(TcpListenerStream::new(listener)),
-        );
+        let init = (id == 1).then(|| members.clone());
+        nodes.push(spawn_node(root.path(), id, &opts, init, c, p).await);
     }
     Cluster {
         _root: root,
-        addrs,
-        token,
-        ca_pem: certs.map(|c| c.ca_pem.clone()),
+        addrs: nodes.iter().map(|n| n.client.clone()).collect(),
+        ca_pem: opts.client_tls.as_ref().map(|c| c.ca_pem.clone()),
+        token: opts.token.clone(),
+        opts,
+        nodes,
     }
 }
 
@@ -120,6 +239,17 @@ async fn connect(addr: &str, ca_pem: Option<&str>) -> WiseDbClient<Channel> {
 
 // Text bhejo; `leader_addr` aaye (aur kuch chala nahi) to wahan dobara; election chal rahi ho to thoda ruk kar.
 async fn exec(c: &Cluster, via: usize, session: &str, text: &str) -> ExecuteResponse {
+    exec_as(c, via, session, text, None).await
+}
+
+// `exec`, par `x-admin-token` ke saath (admin commands).
+async fn exec_as(
+    c: &Cluster,
+    via: usize,
+    session: &str,
+    text: &str,
+    admin: Option<&str>,
+) -> ExecuteResponse {
     let mut addr = c.addrs[via].clone();
     let end = Instant::now() + Duration::from_secs(30);
     loop {
@@ -129,6 +259,7 @@ async fn exec(c: &Cluster, via: usize, session: &str, text: &str) -> ExecuteResp
             consistency: 0,
         });
         attach(&mut req, c.token.as_deref()).unwrap();
+        attach_admin(&mut req, admin).unwrap();
         let resp = connect(&addr, c.ca_pem.as_deref())
             .await
             .execute(req)
@@ -368,7 +499,16 @@ async fn cluster_with_auth_forms_and_serves_only_authenticated_clients() {
 async fn cluster_over_tls_with_token_replicates() {
     // Peers `https://` par aur CA se verify karte hain; clients bhi.
     let certs = common::gen_certs();
-    let c = start_full(3, Some("cluster-shared-secret-123"), Some(&certs)).await;
+    let c = start_full(
+        3,
+        Opts {
+            token: Some("cluster-shared-secret-123".into()),
+            client_tls: Some(certs.clone()),
+            peer_mtls: Some(certs),
+            ..Opts::default()
+        },
+    )
+    .await;
     let r = exec(
         &c,
         2,
@@ -378,4 +518,266 @@ async fn cluster_over_tls_with_token_replicates() {
     .await;
     assert_eq!(r.error, "");
     assert_eq!(rows(&exec(&c, 0, "", "kw_get id kw_from t;").await), 3);
+}
+
+// ---------------- Membership: node jodna / hatana, mTLS peer port ----------------
+
+const ADMIN: &str = "admin-secret-token-12345";
+
+fn admin_opts() -> Opts {
+    Opts {
+        admin_token: Some(ADMIN.into()),
+        ..Opts::default()
+    }
+}
+
+// Is address ke node ki LOCAL (EVENTUAL) state se `t` ke saare ids, sorted.
+async fn local_ids(c: &Cluster, addr: &str) -> Vec<i64> {
+    let mut req = tonic::Request::new(ExecuteRequest {
+        session_id: String::new(),
+        text: "kw_get id kw_from t;".into(),
+        consistency: wisedb_server::pb::Consistency::Eventual as i32,
+    });
+    attach(&mut req, c.token.as_deref()).unwrap();
+    let r = connect(addr, c.ca_pem.as_deref())
+        .await
+        .execute(req)
+        .await
+        .unwrap()
+        .into_inner();
+    let mut ids: Vec<i64> = r
+        .results
+        .last()
+        .map(|x| {
+            x.rows
+                .iter()
+                .filter_map(
+                    |row| match wisedb_server::convert::datum_from_pb(&row.values[0]) {
+                        wisedb_model::Datum::Int(i) => Some(i),
+                        _ => None,
+                    },
+                )
+                .collect()
+        })
+        .unwrap_or_default();
+    ids.sort();
+    ids
+}
+
+// `AdminStatus` ki rows: (id, role) sorted by id.
+async fn status(c: &Cluster, via: usize) -> Vec<(i64, String)> {
+    let r = exec_as(c, via, "", "kw_node_status;", Some(ADMIN)).await;
+    assert!(r.error.is_empty(), "{}", r.error);
+    let mut out: Vec<(i64, String)> = r.results[0]
+        .rows
+        .iter()
+        .map(|row| {
+            let id = match wisedb_server::convert::datum_from_pb(&row.values[0]) {
+                wisedb_model::Datum::Int(i) => i,
+                d => panic!("{d:?}"),
+            };
+            let role = match wisedb_server::convert::datum_from_pb(&row.values[2]) {
+                wisedb_model::Datum::Text(t) => t,
+                d => panic!("{d:?}"),
+            };
+            (id, role)
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+async fn fill(c: &Cluster, from: i64, to: i64) {
+    exec(c, 0, "", "kw_make kw_tbl t ( id t_int ) kw_key ( id );").await;
+    for i in from..=to {
+        let r = exec(c, 0, "", &format!("kw_put t ( id ) kw_rows ({i});")).await;
+        assert!(r.error.is_empty(), "{}", r.error);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fourth_node_joins_as_learner_then_voter_and_data_is_identical() {
+    let mut c = start_full(3, admin_opts()).await;
+    fill(&c, 1, 20).await;
+    // Naya khaali node: kisi cluster ka hissa nahi.
+    let (cl, pl) = two_listeners().await;
+    let new = spawn_node(c._root.path(), 4, &c.opts, None, cl, pl).await;
+    let me = join_addr(&new.peer, &new.client);
+    // Join ek FOLLOWER ke peer address se shuru: redirect follow hona chahiye.
+    let follower = c.nodes.iter().position(|n| !n.raft.is_leader()).unwrap();
+    wisedb_server::join_cluster(&GrpcTransport::new(), &c.nodes[follower].peer, 4, &me)
+        .await
+        .unwrap();
+    c.addrs.push(new.client.clone());
+    c.nodes.push(new);
+    // 4 voters (1 leader + 3 voter), koi learner nahi bacha.
+    let st = status(&c, 0).await;
+    assert_eq!(st.len(), 4, "{st:?}");
+    assert!(
+        st.iter().all(|(_, r)| r == "leader" || r == "voter"),
+        "{st:?}"
+    );
+    // Naye node par purana data (catch-up) aur naya write dono, aur teeno... chaaron nodes mein identical.
+    exec(&c, 0, "", "kw_put t ( id ) kw_rows (21);").await;
+    let want: Vec<i64> = (1..=21).collect();
+    for (i, addr) in c.addrs.clone().iter().enumerate() {
+        let mut got = Vec::new();
+        let end = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < end {
+            got = local_ids(&c, addr).await;
+            if got == want {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(got, want, "node index {i} ka data alag");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn admin_commands_over_execute_add_remove_and_need_the_admin_token() {
+    let mut c = start_full(3, admin_opts()).await;
+    fill(&c, 1, 5).await;
+    let (cl, pl) = two_listeners().await;
+    let new = spawn_node(c._root.path(), 4, &c.opts, None, cl, pl).await;
+    let me = join_addr(&new.peer, &new.client);
+    let cmd = format!("kw_node_add 4 '{me}';");
+    // Admin token ke bina: mana, aur node nahi judta.
+    let r = exec(&c, 0, "", &cmd).await;
+    assert_eq!(
+        r.code,
+        wisedb_server::pb::ErrorCode::PermissionDenied as i32,
+        "{}",
+        r.error
+    );
+    // Galat token bhi mana.
+    let r = exec_as(&c, 0, "", &cmd, Some("wrong-admin-token-123")).await;
+    assert_eq!(
+        r.code,
+        wisedb_server::pb::ErrorCode::PermissionDenied as i32
+    );
+    assert_eq!(status(&c, 0).await.len(), 3);
+    // Address mein `#` nahi: saaf error.
+    let r = exec_as(
+        &c,
+        0,
+        "",
+        "kw_node_add 9 'http://127.0.0.1:1';",
+        Some(ADMIN),
+    )
+    .await;
+    assert!(!r.error.is_empty() && r.results.is_empty(), "{r:?}");
+    // Sahi token (follower se bhejo: leader par redirect).
+    let follower = c.nodes.iter().position(|n| !n.raft.is_leader()).unwrap();
+    let r = exec_as(&c, follower, "", &cmd, Some(ADMIN)).await;
+    assert!(r.error.is_empty(), "{}", r.error);
+    c.addrs.push(new.client.clone());
+    c.nodes.push(new);
+    assert_eq!(status(&c, 0).await.len(), 4);
+    // Ab node 3 hatao: baaki (1, 2, 4) par writes chalte rehte hain.
+    let r = exec_as(&c, 0, "", "kw_node_drop 3;", Some(ADMIN)).await;
+    assert!(r.error.is_empty(), "{}", r.error);
+    let st = status(&c, 0).await;
+    assert_eq!(
+        st.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
+        vec![1, 2, 4],
+        "{st:?}"
+    );
+    // Hataya hua node band bhi kar do (machine hata di): baaki 3 par writes phir bhi chalte hain.
+    if let Some(stop) = c.nodes[2].stop.take() {
+        let _ = stop.send(());
+    }
+    if let Some(done) = c.nodes[2].done.take() {
+        assert_eq!(done.await.unwrap().unwrap(), ServeExit::Signal);
+    }
+    let r = exec(&c, 0, "", "kw_put t ( id ) kw_rows (6);").await;
+    assert!(r.error.is_empty(), "{}", r.error);
+    let want: Vec<i64> = (1..=6).collect();
+    let addr4 = c.addrs[3].clone();
+    let mut got = Vec::new();
+    let end = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < end && got != want {
+        got = local_ids(&c, &addr4).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(got, want);
+    // Aakhri bacha voter / anjaana node hatana mana.
+    let r = exec_as(&c, 0, "", "kw_node_drop 77;", Some(ADMIN)).await;
+    assert!(!r.error.is_empty(), "anjaana node hat nahi sakta");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_simultaneous_membership_changes_are_serialized_and_both_succeed() {
+    let mut c = start_full(3, admin_opts()).await;
+    fill(&c, 1, 3).await;
+    let mut cmds = Vec::new();
+    for id in [4u64, 5] {
+        let (cl, pl) = two_listeners().await;
+        let n = spawn_node(c._root.path(), id, &c.opts, None, cl, pl).await;
+        cmds.push(format!(
+            "kw_node_add {id} '{}';",
+            join_addr(&n.peer, &n.client)
+        ));
+        c.addrs.push(n.client.clone());
+        c.nodes.push(n);
+    }
+    // Dono ek saath: ek waqt par ek badlaav (lock), isliye dono poore hone chahiye.
+    let (a, b) = tokio::join!(
+        exec_as(&c, 0, "", &cmds[0], Some(ADMIN)),
+        exec_as(&c, 0, "", &cmds[1], Some(ADMIN))
+    );
+    assert!(a.error.is_empty(), "{}", a.error);
+    assert!(b.error.is_empty(), "{}", b.error);
+    assert_eq!(status(&c, 0).await.len(), 5);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn peer_port_demands_a_client_certificate() {
+    use wisedb_server::pb::wise_db_peer_client::WiseDbPeerClient;
+    use wisedb_server::pb::ClusterStatusRequest;
+    let certs = common::gen_certs();
+    let c = start_full(
+        3,
+        Opts {
+            peer_mtls: Some(certs.clone()),
+            ..Opts::default()
+        },
+    )
+    .await;
+    // mTLS peer port par bhi cluster bana (peers ek dusre ko certificate dikhate hain) aur data replicate hota hai.
+    fill(&c, 1, 3).await;
+    let peer = c.nodes[0].peer.clone();
+    let call = |tls: tonic::transport::ClientTlsConfig, addr: String| async move {
+        let ep = tonic::transport::Endpoint::from_shared(addr)
+            .unwrap()
+            .tls_config(tls)
+            .unwrap();
+        let ch = ep.connect().await.map_err(|e| e.to_string())?;
+        WiseDbPeerClient::new(ch)
+            .cluster_status(ClusterStatusRequest {})
+            .await
+            .map(|r| r.into_inner().nodes.len())
+            .map_err(|e| e.to_string())
+    };
+    // Sahi cert: chalta hai.
+    assert_eq!(call(peer_client_tls(&certs), peer.clone()).await, Ok(3));
+    // Server ko verify kare par apna cert na dikhaye: mana.
+    let no_cert = tonic::transport::ClientTlsConfig::new()
+        .ca_certificate(tonic::transport::Certificate::from_pem(&certs.ca_pem));
+    assert!(
+        call(no_cert, peer.clone()).await.is_err(),
+        "bina client cert ke peer port khula hai"
+    );
+    // Kisi aur CA ka cert: mana.
+    let other = common::gen_certs();
+    let wrong = tonic::transport::ClientTlsConfig::new()
+        .ca_certificate(tonic::transport::Certificate::from_pem(&certs.ca_pem))
+        .identity(tonic::transport::Identity::from_pem(
+            &other.cert_pem,
+            &other.key_pem,
+        ));
+    assert!(
+        call(wrong, peer).await.is_err(),
+        "galat CA ka cert chal gaya"
+    );
 }
