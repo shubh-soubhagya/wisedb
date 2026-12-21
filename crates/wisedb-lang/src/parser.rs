@@ -475,6 +475,15 @@ impl Language {
                 _ => Ok(None),
             }
         }
+        // Node id: negative nahi ho sakta (u64).
+        fn node_id(caps: &mut HashMap<String, Value>, k: &str) -> std::result::Result<u64, String> {
+            match caps.remove(k) {
+                Some(Value::Int(i)) => {
+                    u64::try_from(i).map_err(|_| format!("`{k}` negative nahi ho sakta"))
+                }
+                _ => Err(format!("slot `{k}` nahi mila")),
+            }
+        }
         fn bytes(
             caps: &mut HashMap<String, Value>,
             k: &str,
@@ -598,6 +607,17 @@ impl Language {
                 Some(Value::Level(l)) => Op::SetConsistency(l),
                 _ => return Err("slot `level` nahi mila".into()),
             },
+            OpKind::AdminAddNode => Op::AdminAddNode {
+                id: node_id(c, "id")?,
+                addr: match c.remove("addr") {
+                    Some(Value::Literal(Datum::Text(s))) => s,
+                    _ => return Err("slot `addr` string hona chahiye".into()),
+                },
+            },
+            OpKind::AdminRemoveNode => Op::AdminRemoveNode {
+                id: node_id(c, "id")?,
+            },
+            OpKind::AdminStatus => Op::AdminStatus,
         })
     }
 

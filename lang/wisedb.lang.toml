@@ -112,3 +112,15 @@ pattern = "{{KW_ROLLBACK}}"
 op = "SetConsistency"
 pattern = "{{KW_CONSISTENCY}} <level:level>"
 levels = { strong = "{{LVL_STRONG}}", eventual = "{{LVL_EVENTUAL}}" }
+
+[commands.admin_add_node]
+op = "AdminAddNode"
+pattern = "{{KW_NODE_ADD}} <id:int> <addr:literal>"
+
+[commands.admin_remove_node]
+op = "AdminRemoveNode"
+pattern = "{{KW_NODE_REMOVE}} <id:int>"
+
+[commands.admin_status]
+op = "AdminStatus"
+pattern = "{{KW_NODE_STATUS}}"

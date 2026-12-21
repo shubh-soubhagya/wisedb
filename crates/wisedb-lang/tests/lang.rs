@@ -720,3 +720,24 @@ fn oversized_script_is_rejected_up_front() {
     );
     assert!(matches!(l.parse_script(&q), Err(LangError::Parse { .. })));
 }
+
+// Cluster admin commands (Day 34): node jodna/hatana/status. Words test language ke dummy hain.
+#[test]
+fn admin_ops_parse() {
+    let l = test_lang();
+    assert_eq!(
+        l.parse("kw_node_add 4 'http://h:1#http://h:2';").unwrap(),
+        Op::AdminAddNode {
+            id: 4,
+            addr: "http://h:1#http://h:2".into()
+        }
+    );
+    assert_eq!(
+        l.parse("kw_node_drop 3;").unwrap(),
+        Op::AdminRemoveNode { id: 3 }
+    );
+    assert_eq!(l.parse("kw_node_status;").unwrap(), Op::AdminStatus);
+    // id negative nahi, addr string hona chahiye
+    assert!(l.parse("kw_node_drop -1;").is_err());
+    assert!(l.parse("kw_node_add 4 5;").is_err());
+}
