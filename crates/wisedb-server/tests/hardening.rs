@@ -131,6 +131,7 @@ async fn spawn(dir: TempDir, svc: WiseDbService, ctl: Ctl) -> Srv {
             token: None,
             tls: None,
             drain: Duration::from_secs(20),
+            peer: None,
         },
         async {
             let _ = rx.await;

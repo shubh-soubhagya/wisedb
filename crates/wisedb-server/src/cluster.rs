@@ -14,6 +14,8 @@ use std::sync::Arc;
 
 use wisedb_exec::{ExecLimits, Executor, QueryResult, Session};
 use wisedb_lang::{Consistency, Language, Op};
+use wisedb_model::Datum;
+use wisedb_raft::addr::client_of;
 use wisedb_raft::{ProposeError, RaftNode};
 
 use crate::convert::{code_of, result_to_pb};
@@ -52,6 +54,9 @@ pub struct ClusterBackend {
     request_timeout: std::time::Duration,
     max_rows: usize,
 }
+
+// Admin kaam (catch-up samet) ka adhiktam waqt.
+const ADMIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 fn is_write(op: &Op) -> bool {
     matches!(
@@ -125,6 +130,7 @@ impl ClusterBackend {
         session_id: &str,
         text: &str,
         consistency: Option<Consistency>,
+        admin: bool,
     ) -> ExecuteResponse {
         let ops = match self.lang.parse_script(text) {
             Ok(o) => o,
@@ -149,7 +155,7 @@ impl ClusterBackend {
         }
         let mut results = Vec::new();
         for op in ops {
-            match self.run_op(&mut s, op).await {
+            match self.run_op(&mut s, op, admin).await {
                 Ok(r) => results.extend(r.iter().map(result_to_pb)),
                 Err(Stop::Error(e, code)) => {
                     return ExecuteResponse {
@@ -199,14 +205,122 @@ impl ClusterBackend {
                 leader_addr,
             }) => Err(Stop::Redirect {
                 msg: format!("ye node leader nahi hai (leader: {leader_id:?})"),
-                leader: leader_addr,
+                leader: leader_addr.map(|a| client_of(&a).to_string()),
             }),
             // Raft ne mana kiya (quorum nahi, shutdown, ...): baad mein / dusre node par try karo.
             Err(e) => Err(Stop::Error(e.to_string(), ErrorCode::Unavailable)),
         }
     }
 
-    async fn run_op(&self, s: &mut ClusterSession, op: Op) -> Result<Vec<QueryResult>, Stop> {
+    // Cluster admin command (client port par): admin token zaroori, membership badlaav sirf leader par aur ek waqt par ek.
+    async fn admin_op(&self, op: Op, admin: bool) -> Result<Vec<QueryResult>, Stop> {
+        if !admin {
+            return Err(Stop::Error(
+                "admin command ke liye admin token chahiye (server --admin-token-file, client x-admin-token)".into(),
+                ErrorCode::PermissionDenied,
+            ));
+        }
+        if matches!(op, Op::AdminStatus) {
+            return Ok(vec![self.status_rows()]);
+        }
+        // Membership badlaav leader par: follower par leader ka client address lautao (CLI wahan dobara bhejta hai).
+        if !self.node.is_leader() {
+            return Err(Stop::Redirect {
+                msg: "admin command leader par chalta hai".into(),
+                leader: self.node.leader().map(|l| client_of(&l.1).to_string()),
+            });
+        }
+        // `peer#client` dono chahiye: bina client address ke redirect kaam nahi karega (kaam shuru karne se pehle jaanch).
+        if let Op::AdminAddNode { addr, .. } = &op {
+            match addr.split_once('#') {
+                Some((p, c)) if !p.is_empty() && !c.is_empty() => {}
+                _ => {
+                    return Err(Stop::Error(
+                        "addr `peer_addr#client_addr` hona chahiye (dono scheme ke saath)".into(),
+                        ErrorCode::Invalid,
+                    ))
+                }
+            }
+        }
+        // Remove ki jaanch kaam shuru karne se pehle: anjaana node NOT_FOUND, aakhri voter INVALID.
+        if let Op::AdminRemoveNode { id } = &op {
+            let voters = self.node.voters();
+            if !voters.contains(id) {
+                return Err(Stop::Error(
+                    format!("node {id} cluster ka voter nahi hai"),
+                    ErrorCode::NotFound,
+                ));
+            }
+            if voters.len() == 1 {
+                return Err(Stop::Error(
+                    "aakhri voter nahi hataya ja sakta".into(),
+                    ErrorCode::Invalid,
+                ));
+            }
+        }
+        let node = &self.node;
+        let work = async move {
+            match op {
+                Op::AdminAddNode { id, addr } => {
+                    // 1. learner jodo (catch-up tak ruko), 2. catch-up ke baad voter banao (incremental add).
+                    node.add_learner(id, addr).await?;
+                    node.add_voters(std::collections::BTreeSet::from([id]))
+                        .await
+                }
+                Op::AdminRemoveNode { id } => node.remove_node(id).await,
+                _ => Ok(()),
+            }
+        };
+        // Catch-up bada snapshot ho to lamba chalta hai: request_timeout se alag, lamba admin waqt.
+        match tokio::time::timeout(ADMIN_TIMEOUT, work).await {
+            Err(_) => Err(Stop::Error(
+                "admin kaam ka waqt nikal gaya: nateeja anjaan, `status` se dekho".into(),
+                ErrorCode::Timeout,
+            )),
+            Ok(Ok(())) => Ok(vec![QueryResult::Ok]),
+            Ok(Err(ProposeError::NotLeader {
+                leader_id,
+                leader_addr,
+            })) => Err(Stop::Redirect {
+                msg: format!("ab ye node leader nahi raha (leader: {leader_id:?})"),
+                leader: leader_addr.map(|a| client_of(&a).to_string()),
+            }),
+            Ok(Err(e)) => Err(Stop::Error(e.to_string(), ErrorCode::Unavailable)),
+        }
+    }
+
+    // `AdminStatus` ka nateeja: har node ek row.
+    fn status_rows(&self) -> QueryResult {
+        let opt = |v: Option<u64>| v.map_or(Datum::Null, |x| Datum::Int(x as i64));
+        let rows = self
+            .node
+            .status()
+            .into_iter()
+            .map(|n| {
+                vec![
+                    Datum::Int(n.id as i64),
+                    Datum::Text(n.addr),
+                    Datum::Text(n.role),
+                    opt(n.matched),
+                    opt(n.lag),
+                    opt(n.applied),
+                ]
+            })
+            .collect();
+        QueryResult::Rows {
+            cols: ["id", "addr", "role", "matched", "lag", "applied"]
+                .map(String::from)
+                .to_vec(),
+            rows,
+        }
+    }
+
+    async fn run_op(
+        &self,
+        s: &mut ClusterSession,
+        op: Op,
+        admin: bool,
+    ) -> Result<Vec<QueryResult>, Stop> {
         let err = |m: &str| Stop::Error(m.to_string(), ErrorCode::Invalid);
         match op {
             Op::Begin => {
@@ -214,7 +328,7 @@ impl ClusterBackend {
                 if !self.node.is_leader() {
                     return Err(Stop::Redirect {
                         msg: "transaction leader par shuru karo".into(),
-                        leader: self.node.leader().map(|l| l.1),
+                        leader: self.node.leader().map(|l| client_of(&l.1).to_string()),
                     });
                 }
                 if s.buffer.is_some() {
@@ -247,6 +361,12 @@ impl ClusterBackend {
                 s.consistency = Some(c);
                 Ok(vec![QueryResult::Ok])
             }
+            Op::AdminAddNode { .. } | Op::AdminRemoveNode { .. } | Op::AdminStatus => {
+                if s.buffer.is_some() {
+                    return Err(err("transaction ke andar admin command nahi chalta"));
+                }
+                self.admin_op(op, admin).await
+            }
             op if is_write(&op) => match s.buffer.as_mut() {
                 // Transaction ke andar: abhi sirf jama; asli nateeja Commit par.
                 Some(buf) => {
@@ -268,7 +388,7 @@ impl ClusterBackend {
                         return Err(Stop::Redirect {
                             msg: "STRONG read ke liye leader chahiye (ya level EVENTUAL karo)"
                                 .into(),
-                            leader: self.node.leader().map(|l| l.1),
+                            leader: self.node.leader().map(|l| client_of(&l.1).to_string()),
                         });
                     }
                     match self.node.read_barrier().await {
@@ -279,7 +399,7 @@ impl ClusterBackend {
                         }) => {
                             return Err(Stop::Redirect {
                                 msg: format!("ab ye node leader nahi raha (leader: {leader_id:?})"),
-                                leader: leader_addr,
+                                leader: leader_addr.map(|a| client_of(&a).to_string()),
                             })
                         }
                         // Majority nahi mili: stale data nahi dete, client baad mein dobara try kare.

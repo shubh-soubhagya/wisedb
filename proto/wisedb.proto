@@ -5,10 +5,64 @@ package wisedb;
 service WiseDb {
   // Text ke saare statements chalao (session ke andar).
   rpc Execute (ExecuteRequest) returns (ExecuteResponse);
-  // Nodes ke beech Raft messages (internal; client use nahi karta).
-  rpc Raft (RaftMessage) returns (RaftMessage);
   // Naya session: server 128-bit random id deta hai. Client ab apna id nahi bana sakta (doosre ka session guess nahi kar sakta).
   rpc OpenSession (OpenSessionRequest) returns (OpenSessionResponse);
+}
+
+// Alag peer port par chalne wali service: nodes ke beech Raft aur cluster admin. Client port par ye RPC hain hi nahi.
+service WiseDbPeer {
+  // Nodes ke beech Raft messages.
+  rpc Raft (RaftMessage) returns (RaftMessage);
+  // Naya node learner ki tarah jodo; catch-up tak intezaar. Sirf leader par (follower leader_addr batata hai).
+  rpc AddLearner (AddLearnerRequest) returns (AdminResponse);
+  // Voters ki poori nayi list. Sirf leader par.
+  rpc ChangeMembership (ChangeMembershipRequest) returns (AdminResponse);
+  // Node ko voters se hatao. Sirf leader par.
+  rpc RemoveNode (RemoveNodeRequest) returns (AdminResponse);
+  // Is node ka dekha hua cluster haal (leader se poora sahi).
+  rpc ClusterStatus (ClusterStatusRequest) returns (ClusterStatusResponse);
+}
+
+message AddLearnerRequest {
+  uint64 id = 1;
+  // Node ka address: `peer_addr` ya `peer_addr#client_addr` (scheme ke saath).
+  string addr = 2;
+}
+
+message ChangeMembershipRequest {
+  repeated uint64 voters = 1;
+  // false = `voters` poori nayi list (REPLACE). true = `voters` ko maujooda voters mein JODO (incremental: do ek-saath
+  // badlaav ek dusre ko nahi mitate; join isi se).
+  bool add_only = 2;
+}
+
+message RemoveNodeRequest {
+  uint64 id = 1;
+}
+
+message AdminResponse {
+  // Khaali = theek.
+  string error = 1;
+  // NOT_LEADER par leader ka PEER address.
+  string leader_addr = 2;
+  ErrorCode code = 3;
+}
+
+message ClusterStatusRequest {}
+
+message NodeInfo {
+  uint64 id = 1;
+  string addr = 2;
+  // "leader" / "voter" / "learner".
+  string role = 3;
+  optional uint64 matched = 4;
+  optional uint64 lag = 5;
+  // Sirf us node ki apni row mein.
+  optional uint64 applied = 6;
+}
+
+message ClusterStatusResponse {
+  repeated NodeInfo nodes = 1;
 }
 
 message OpenSessionRequest {}
@@ -37,6 +91,8 @@ enum ErrorCode {
   INTERNAL = 7;
   // Server abhi seva nahi de sakta (quorum nahi, band ho raha hai): baad mein ya dusre node par.
   UNAVAILABLE = 8;
+  // Ye kaam is credential se allowed nahi (admin command bina admin token ke).
+  PERMISSION_DENIED = 9;
 }
 
 message RaftMessage {

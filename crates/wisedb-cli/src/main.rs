@@ -122,6 +122,9 @@ fn code_hint(code: i32) -> Option<&'static str> {
             Some("(server abhi nahi de sakta: baad mein ya doosre node se try karo)")
         }
         ErrorCode::NotFound => Some("(session/cheez nahi mili)"),
+        ErrorCode::PermissionDenied => Some(
+            "(admin command ke liye CLI ko --admin-token-file do aur server par bhi wahi token)",
+        ),
         ErrorCode::Ok | ErrorCode::Invalid | ErrorCode::NotLeader | ErrorCode::Internal => None,
     }
 }
@@ -133,6 +136,8 @@ struct Conn {
     session_id: String,
     // Server ka token (`--token-file`), har request par jaata hai.
     token: Option<std::sync::Arc<str>>,
+    // `--admin-token-file`: admin commands (node jodo/hatao) ke liye `x-admin-token` header.
+    admin_token: Option<std::sync::Arc<str>>,
     // `--ca-file` ho to `https://` connections is CA se verify hote hain.
     tls: Option<tonic::transport::ClientTlsConfig>,
 }
@@ -176,6 +181,7 @@ impl Conn {
             };
             let mut request = tonic::Request::new(req);
             wisedb_server::auth::attach(&mut request, self.token.as_deref())?;
+            wisedb_server::auth::attach_admin(&mut request, self.admin_token.as_deref())?;
             let resp = self.client.execute(request).await;
             let resp = match resp {
                 Ok(r) => r.into_inner(),
@@ -226,11 +232,18 @@ async fn run() -> Result<(), String> {
         ))?),
         None => None,
     };
+    let admin_token = match arg(&args, "--admin-token-file") {
+        Some(p) => Some(wisedb_server::auth::read_token_file(std::path::Path::new(
+            &p,
+        ))?),
+        None => None,
+    };
     let mut conn = Conn {
         client,
         // Session id server deta hai (neeche open_session); client apna id nahi chunta.
         session_id: String::new(),
         token,
+        admin_token,
         tls,
     };
     // Har CLI ka apna session: Begin/Commit isi connection ke statements par chalte hain.

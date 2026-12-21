@@ -7,13 +7,13 @@ use std::time::Duration;
 use tonic::transport::{Channel, Endpoint};
 use wisedb_raft::{BoxFut, Transport};
 
-use crate::pb::wise_db_client::WiseDbClient;
+use crate::pb::wise_db_peer_client::WiseDbPeerClient;
 use crate::pb::RaftMessage;
 
 /// Har peer ke liye ek (lazy) gRPC channel.
 #[derive(Default)]
 pub struct GrpcTransport {
-    clients: Mutex<HashMap<String, WiseDbClient<Channel>>>,
+    clients: Mutex<HashMap<String, WiseDbPeerClient<Channel>>>,
     // Cluster ka shared token: har Raft RPC par lagta hai (peer ke interceptor ko chahiye).
     token: Option<std::sync::Arc<str>>,
     // `Some` = peers `https://` hain aur server cert is CA se verify hoga.
@@ -46,7 +46,13 @@ impl GrpcTransport {
         }
     }
 
-    fn client(&self, addr: &str) -> Result<WiseDbClient<Channel>, String> {
+    /// Request par is transport ka token lagao (mTLS ho to token hota hi nahi, kuch nahi lagta).
+    pub fn attach<T>(&self, req: &mut tonic::Request<T>) -> Result<(), String> {
+        crate::auth::attach(req, self.token.as_deref())
+    }
+
+    /// Peer port ka client (har address ke liye ek lazy channel, cache mein). Raft aur admin dono isi se.
+    pub fn peer_client(&self, addr: &str) -> Result<WiseDbPeerClient<Channel>, String> {
         let mut map = self.clients.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(c) = map.get(addr) {
             return Ok(c.clone());
@@ -68,7 +74,7 @@ impl GrpcTransport {
             .keep_alive_timeout(Duration::from_secs(10))
             .keep_alive_while_idle(true)
             .connect_lazy();
-        let c = WiseDbClient::new(channel)
+        let c = WiseDbPeerClient::new(channel)
             .max_decoding_message_size(256 << 20)
             .max_encoding_message_size(256 << 20);
         map.insert(addr.to_string(), c.clone());
@@ -83,7 +89,7 @@ impl Transport for GrpcTransport {
         kind: &'static str,
         payload: Vec<u8>,
     ) -> BoxFut<Result<Vec<u8>, String>> {
-        let client = self.client(&addr);
+        let client = self.peer_client(&addr);
         let token = self.token.clone();
         Box::pin(async move {
             let mut client = client?;

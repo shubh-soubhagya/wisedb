@@ -19,7 +19,7 @@ use std::time::Duration;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::ServerTlsConfig;
 
-use crate::{secured, WiseDbService};
+use crate::{secured, secured_peer, PeerService, WiseDbService};
 
 /// `serve` ke options.
 pub struct ServeConfig {
@@ -29,6 +29,18 @@ pub struct ServeConfig {
     pub tls: Option<ServerTlsConfig>,
     /// Band hote waqt chalte requests ko itna waqt do.
     pub drain: Duration,
+    /// `Some` = cluster ka alag peer port (Raft + admin). Cluster mode mein zaroori, local mode mein `None`.
+    pub peer: Option<PeerListener>,
+}
+
+/// Peer port ka listener aur uski suraksha.
+pub struct PeerListener {
+    /// Peer port ka socket.
+    pub incoming: TcpListenerStream,
+    /// `Some` = TLS; mTLS ke liye `tls::mtls_server_config` wali config do (client certificate maangegi).
+    pub tls: Option<ServerTlsConfig>,
+    /// Shared token: sirf tab do jab mTLS na ho (mTLS ho to certificate hi pehchaan hai).
+    pub token: Option<Arc<str>>,
 }
 
 /// Server kyun band hua.
@@ -64,6 +76,7 @@ pub async fn serve(
     let node = svc.node();
     let exec = svc.executor();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let (peer_stop_tx, peer_stop_rx) = tokio::sync::oneshot::channel::<()>();
 
     let mut builder = tonic::transport::Server::builder()
         // Mare hue / gayab connections ko pakadne ke liye (peers aur clients dono taraf).
@@ -80,12 +93,38 @@ pub async fn serve(
         .serve_with_incoming_shutdown(incoming, async {
             let _ = stop_rx.await;
         });
+    // Peer server: alag port, apni TLS/mTLS. `None` ho (local mode) to ye future kabhi khatam nahi hota.
+    let peer_server = async {
+        let Some(p) = cfg.peer else {
+            // Local mode: peer port nahi. Shutdown ke signal tak "chalta" dikhao (select ki branch na toote).
+            let _ = peer_stop_rx.await;
+            return Ok(());
+        };
+        let Some(node) = node.clone() else {
+            return Err("peer port sirf cluster mode mein".to_string());
+        };
+        let mut b = tonic::transport::Server::builder()
+            .tcp_keepalive(Some(Duration::from_secs(60)))
+            .http2_keepalive_interval(Some(Duration::from_secs(30)))
+            .http2_keepalive_timeout(Some(Duration::from_secs(10)));
+        if let Some(t) = p.tls {
+            b = b.tls_config(t).map_err(|e| e.to_string())?;
+        }
+        b.add_service(secured_peer(PeerService::new(node), p.token))
+            .serve_with_incoming_shutdown(p.incoming, async {
+                let _ = peer_stop_rx.await;
+            })
+            .await
+            .map_err(|e| e.to_string())
+    };
     tokio::pin!(server);
+    tokio::pin!(peer_server);
     tokio::pin!(shutdown);
 
     let exit = tokio::select! {
         // Server khud khatam (error): shutdown ka raasta nahi, seedha lautao.
         r = &mut server => return r.map(|()| ServeExit::Signal).map_err(|e| e.to_string()),
+        r = &mut peer_server => return r.map(|()| ServeExit::Signal).map_err(|e| format!("peer port: {e}")),
         () = &mut shutdown => ServeExit::Signal,
         why = fail_stop(node.clone()) => ServeExit::FailStop(why),
     };
@@ -111,9 +150,13 @@ pub async fn serve(
     }
     // 3. gRPC server graceful band (kuch der se zyada nahi).
     let _ = stop_tx.send(());
-    if tokio::time::timeout(Duration::from_secs(5), &mut server)
-        .await
-        .is_err()
+    let _ = peer_stop_tx.send(());
+    if tokio::time::timeout(Duration::from_secs(5), async {
+        let _ = (&mut server).await;
+        let _ = (&mut peer_server).await;
+    })
+    .await
+    .is_err()
     {
         eprintln!("shutdown: gRPC server 5 s mein band nahi hua, aage badh raha hoon");
     }

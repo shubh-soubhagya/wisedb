@@ -50,6 +50,8 @@ pub struct WiseDbService {
     cluster: Option<Arc<ClusterBackend>>,
     gate: Arc<Gate>,
     cfg: ServiceConfig,
+    /// `Some` = client port par admin commands (node jodo/hatao) is token ke saath (`x-admin-token` header) chalte hain.
+    admin_token: Option<Arc<str>>,
 }
 
 impl WiseDbService {
@@ -79,6 +81,7 @@ impl WiseDbService {
             cluster: None,
             gate: Gate::new(cfg.max_inflight),
             cfg,
+            admin_token: None,
         }
     }
 
@@ -125,7 +128,14 @@ impl WiseDbService {
             cluster: Some(backend),
             gate: Gate::new(cfg.max_inflight),
             cfg,
+            admin_token: None,
         }
+    }
+
+    /// Client port par admin commands ka token set karo (`None` = admin commands client port par band).
+    pub fn with_admin_token(mut self, token: Option<Arc<str>>) -> Self {
+        self.admin_token = token;
+        self
     }
 
     /// Admission/drain gate (shutdown aur tests ke liye).
@@ -216,6 +226,8 @@ impl WiseDb for WiseDbService {
         &self,
         request: Request<ExecuteRequest>,
     ) -> Result<Response<ExecuteResponse>, Status> {
+        // Admin token request ke metadata mein hai: `into_inner` se pehle dekh lo.
+        let admin = crate::auth::is_admin(request.metadata(), self.admin_token.as_deref());
         let req = request.into_inner();
         // Gate pehle: drain mein UNAVAILABLE, bhare hue par RESOURCE_EXHAUSTED. Admission request ke poore kaam tak
         // (blocking thread khatam hone tak) zinda rehti hai.
@@ -233,7 +245,7 @@ impl WiseDb for WiseDbService {
         };
         if let Some(cluster) = &self.cluster {
             let resp = cluster
-                .run_text(&req.session_id, &req.text, consistency)
+                .run_text(&req.session_id, &req.text, consistency, admin)
                 .await;
             drop(admission);
             return Ok(Response::new(resp));
@@ -297,37 +309,5 @@ impl WiseDb for WiseDbService {
             }
         };
         Ok(Response::new(OpenSessionResponse { session_id }))
-    }
-
-    async fn raft(
-        &self,
-        request: Request<pb::RaftMessage>,
-    ) -> Result<Response<pb::RaftMessage>, Status> {
-        let Some(cluster) = &self.cluster else {
-            return Err(Status::failed_precondition(
-                "ye server cluster mode mein nahi",
-            ));
-        };
-        // Fail-stop node peers ko jawab nahi deta: wo ruka hua hai, aadha-jawab dena cluster ko bhrmit karega.
-        if let Some(why) = self.fatal() {
-            return Err(Status::unavailable(format!(
-                "node fail-stop mein hai: {why}"
-            )));
-        }
-        let msg = request.into_inner();
-        // Raft ka mana karna `error` field mein (transport error nahi): bhejne wala use `Unreachable` maanta hai.
-        let reply = match cluster.node().handle_rpc(&msg.kind, &msg.payload).await {
-            Ok(payload) => pb::RaftMessage {
-                kind: String::new(),
-                payload,
-                error: String::new(),
-            },
-            Err(error) => pb::RaftMessage {
-                kind: String::new(),
-                payload: Vec::new(),
-                error,
-            },
-        };
-        Ok(Response::new(reply))
     }
 }
