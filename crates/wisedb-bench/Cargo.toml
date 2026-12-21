@@ -12,3 +12,5 @@ wisedb-lang.workspace = true
 wisedb-model.workspace = true
 wisedb-storage.workspace = true
 wisedb-txn.workspace = true
+wisedb-raft.workspace = true
+tokio.workspace = true

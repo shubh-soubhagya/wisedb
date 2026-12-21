@@ -62,7 +62,8 @@ impl RaftNetworkFactory<TypeConfig> for Network {
 
     async fn new_client(&mut self, _target: u64, node: &BasicNode) -> Client {
         Client {
-            addr: node.addr.clone(),
+            // Membership string `peer#client` ho sakti hai: Raft sirf peer port par baat karta hai.
+            addr: crate::addr::peer_of(&node.addr).to_string(),
             transport: Arc::clone(&self.transport),
         }
     }

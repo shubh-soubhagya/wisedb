@@ -1,11 +1,12 @@
 //! `RaftNode`: ek cluster ka ek member. Raft + log store + state machine ko jodta hai.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
 use openraft::async_runtime::watch::WatchReceiver;
 use openraft::errors::{ClientWriteError, LinearizableReadError, RaftError};
+use openraft::impls::ChangeMembers;
 use openraft::{BasicNode, Config, Raft, SnapshotPolicy};
 use wisedb_exec::Executor;
 use wisedb_lang::Op;
@@ -28,6 +29,8 @@ pub struct NodeOptions {
     pub snapshot_every: u64,
     /// Snapshot ke baad bhi itni purani entries log mein rakho (peeche rahe follower ko log se hi mil jaaye).
     pub keep_after_snapshot: u64,
+    /// State machine ek `apply` batch mein adhiktam kitni entries (ek sync). 1 = har entry alag.
+    pub apply_batch: usize,
 }
 
 impl Default for NodeOptions {
@@ -38,6 +41,7 @@ impl Default for NodeOptions {
             heartbeat_ms: 150,
             snapshot_every: 5000,
             keep_after_snapshot: 1000,
+            apply_batch: crate::sm::DEFAULT_APPLY_BATCH,
         }
     }
 }
@@ -58,8 +62,29 @@ pub enum ProposeError {
     Raft(String),
 }
 
+/// Ek node ka haal (`RaftNode::status`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NodeStatus {
+    /// Raft id.
+    pub id: u64,
+    /// Peer address.
+    pub addr: String,
+    /// "leader" / "voter" / "learner".
+    pub role: String,
+    /// Leader ke hisaab se is node par pakka hua last log index.
+    pub matched: Option<u64>,
+    /// Leader ka last log - matched.
+    pub lag: Option<u64>,
+    /// Is node ka apna last applied index (sirf apne row mein, baaki `None`).
+    pub applied: Option<u64>,
+}
+
 /// Cluster ka member.
 pub struct RaftNode {
+    // Apply batch ginti (state machine ke saath saanjha).
+    apply_stats: Arc<crate::sm::ApplyStats>,
+    // Ek waqt par ek membership badlaav (do admin ek saath chalayein to doosra intezaar kare).
+    membership_lock: tokio::sync::Mutex<()>,
     id: u64,
     raft: Raft<TypeConfig, StateMachine>,
 }
@@ -85,16 +110,17 @@ impl RaftNode {
         .validate()
         .map_err(|e| e.to_string())?;
         let log = LogStore::open(dir.join("raft")).map_err(|e| e.to_string())?;
-        let raft = Raft::new(
+        let sm = StateMachine::with_batch(exec, opts.apply_batch);
+        let apply_stats = sm.stats();
+        let raft = Raft::new(id, Arc::new(config), Network::new(transport), log, sm)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(Arc::new(Self {
+            apply_stats,
+            membership_lock: tokio::sync::Mutex::new(()),
             id,
-            Arc::new(config),
-            Network::new(transport),
-            log,
-            StateMachine::new(exec),
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-        Ok(Arc::new(Self { id, raft }))
+            raft,
+        }))
     }
 
     /// Is node ka id.
@@ -183,6 +209,131 @@ impl RaftNode {
                 })
             }
             Err(e) => Err(ProposeError::Raft(e.to_string())),
+        }
+    }
+
+    /// `(batches, entries)`: state machine ne ab tak kitne apply batch chalaye aur kul kitni entries apply kin.
+    pub fn apply_stats(&self) -> (u64, u64) {
+        self.apply_stats.snapshot()
+    }
+
+    /// Cluster ke har node ka haal (leader se hi poora sahi: replication progress sirf leader jaanta hai).
+    /// Har node: id, address, role, `matched` (leader ne us node par kitna log bhej kar pakka kiya), `lag` (leader ka
+    /// last log - matched), aur `applied` (sirf is node ka apna `last_applied`; doosron ka applied hum nahi jaante).
+    pub fn status(&self) -> Vec<NodeStatus> {
+        let m = self.raft.metrics().borrow_watched().clone();
+        let membership = m.membership_config.membership().clone();
+        let voters: BTreeSet<u64> = membership.voter_ids().collect();
+        let leader_last = m.last_log_index;
+        let mut out = Vec::new();
+        for (id, node) in membership.nodes() {
+            let role = if m.current_leader == Some(*id) {
+                "leader"
+            } else if voters.contains(id) {
+                "voter"
+            } else {
+                "learner"
+            };
+            // Leader ke paas har peer ki progress hai; apna khud ka last log hi uska matched hai.
+            let matched = if *id == self.id {
+                m.last_log_index
+            } else {
+                m.replication
+                    .as_ref()
+                    .and_then(|r| r.get(id))
+                    .and_then(|l| l.as_ref())
+                    .map(|l| l.index)
+            };
+            let lag = match (leader_last, matched) {
+                (Some(l), Some(x)) => Some(l.saturating_sub(x)),
+                _ => None,
+            };
+            let applied = if *id == self.id {
+                m.last_applied.as_ref().map(|l| l.index)
+            } else {
+                None
+            };
+            out.push(NodeStatus {
+                id: *id,
+                addr: node.addr.clone(),
+                role: role.to_string(),
+                matched,
+                lag,
+                applied,
+            });
+        }
+        out
+    }
+
+    /// Naya node learner ki tarah jodo aur uske catch-up ka intezaar karo (`blocking = true`). Sirf leader par.
+    /// Ek waqt par ek hi membership badlaav: `membership_lock` doosra badlaav tab tak rokta hai.
+    pub async fn add_learner(&self, id: u64, addr: String) -> Result<(), ProposeError> {
+        let _one_at_a_time = self.membership_lock.lock().await;
+        self.raft
+            .add_learner(id, BasicNode::new(addr), true)
+            .await
+            .map(|_| ())
+            .map_err(Self::admin_err)
+    }
+
+    /// Voters ki poori nayi list lagao (REPLACE: jo list mein nahi wo voter nahi rehta). `retain = false`: jo list mein nahi,
+    /// wo poori tarah nikal jaate hain (learner bhi nahi rehte). Sirf leader par; ek waqt par ek badlaav.
+    pub async fn change_membership(&self, voters: BTreeSet<u64>) -> Result<(), ProposeError> {
+        let _one_at_a_time = self.membership_lock.lock().await;
+        self.raft
+            .change_membership(voters, false)
+            .await
+            .map(|_| ())
+            .map_err(Self::admin_err)
+    }
+
+    /// In nodes ko voters mein **jodo** (incremental: leader maujooda voters ke saath khud milata hai). Poori list bhej kar
+    /// badalne se do ek-saath badlaav ek dusre ko mita dete the (lost update); isliye join/add isi se.
+    pub async fn add_voters(&self, ids: BTreeSet<u64>) -> Result<(), ProposeError> {
+        let _one_at_a_time = self.membership_lock.lock().await;
+        self.raft
+            .change_membership(ChangeMembers::AddVoterIds(ids), false)
+            .await
+            .map(|_| ())
+            .map_err(Self::admin_err)
+    }
+
+    /// Node ko cluster se hatao (incremental `RemoveVoters`, `retain = false`: learner bhi nahi rehta). Aakhri voter ko
+    /// hatana mana (cluster khatam ho jaata), aur jo voter hi nahi use bhi.
+    pub async fn remove_node(&self, id: u64) -> Result<(), ProposeError> {
+        let voters = self.voters();
+        if !voters.contains(&id) {
+            return Err(ProposeError::Raft(format!("node {id} voter nahi hai")));
+        }
+        if voters.len() == 1 {
+            return Err(ProposeError::Raft(
+                "aakhri voter nahi hataya ja sakta".into(),
+            ));
+        }
+        let _one_at_a_time = self.membership_lock.lock().await;
+        self.raft
+            .change_membership(ChangeMembers::RemoveVoters(BTreeSet::from([id])), false)
+            .await
+            .map(|_| ())
+            .map_err(Self::admin_err)
+    }
+
+    /// Maujooda voters ki list (membership badalne se pehle dekhne ke liye).
+    pub fn voters(&self) -> BTreeSet<u64> {
+        let m = self.raft.metrics().borrow_watched().clone();
+        m.membership_config.membership().voter_ids().collect()
+    }
+
+    // openraft ka admin error -> `ProposeError` (leader nahi to redirect jaankari).
+    fn admin_err(e: RaftError<TypeConfig, ClientWriteError<TypeConfig>>) -> ProposeError {
+        match e {
+            RaftError::APIError(
+                ClientWriteError::ForwardToLeader(f) | ClientWriteError::LogEntryDiscarded(f),
+            ) => ProposeError::NotLeader {
+                leader_id: f.leader_id,
+                leader_addr: f.leader_node.map(|n| n.addr),
+            },
+            other => ProposeError::Raft(other.to_string()),
         }
     }
 

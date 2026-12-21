@@ -78,6 +78,7 @@ async fn disk_error_in_apply_stops_the_node_instead_of_skipping_the_write() {
         heartbeat_ms: 60,
         snapshot_every: 5000,
         keep_after_snapshot: 1000,
+        ..NodeOptions::default()
     };
     let node = RaftNode::start(1, dir.path(), Arc::clone(&exec), Arc::new(NoNet), opts)
         .await
