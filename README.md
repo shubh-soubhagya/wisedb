@@ -37,6 +37,11 @@ cargo run --release -p wisedb-bench --bin bench
 cargo run --release -p wisedb-server -- --data data1 --lang lang/test.lang.toml
 cargo run --release -p wisedb-cli -- --lang lang/test.lang.toml            # REPL; script: -f file
 
+# security (token + TLS): dekho docs/concepts/security.md
+#   server: --auth-token-file token.txt --tls-cert srv.pem --tls-key srv.key
+#   cli:    --addr https://127.0.0.1:7878 --ca-file ca.pem --token-file token.txt
+# bina token ke server sirf 127.0.0.1 par chalta hai (non-loopback par --insecure chahiye)
+
 # 3-node cluster (teen terminal, lowest id cluster initialize karta hai)
 cargo run --release -p wisedb-server -- --data d1 --lang lang/test.lang.toml --id 1 --peers 1=127.0.0.1:7901,2=127.0.0.1:7902,3=127.0.0.1:7903
 ```
@@ -46,7 +51,8 @@ Phir REPL mein, jaise: `kw_make kw_tbl users ( id t_int, name t_text ) kw_key ( 
 ## Maloom limits
 
 - Production se pehle ka kaam: [docs/production-gaps.md](docs/production-gaps.md) (P0 ho chuka: apply fail-stop, parser depth limit, session expiry).
-- Cluster membership fixed (node jodna/hatana nahi); Raft RPC par TLS/auth nahi; cluster mode mein transaction ke andar read nahi.
+- Auth sirf ek shared token (user/role nahi), mTLS nahi, `session_id` client banata hai; Raft RPC client wale port par (token se protected).
+- Cluster membership fixed (node jodna/hatana nahi); cluster mode mein transaction ke andar read nahi.
 - Cluster mein ~43 sequential writes/s (3 nodes par fsync); single node ~340 autocommit writes/s, ~15k rows/s batch mein.
 - HNSW graph persist nahi hota: restart ke baad pehli query par dobara banta hai (10k x 32d par ~4 s, 100k par minutes).
 - Bina index wale filter par poori table scan hoti hai (hybrid mein 3x dheema).

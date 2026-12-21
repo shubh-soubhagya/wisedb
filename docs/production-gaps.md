@@ -9,8 +9,10 @@ Note: list ke claims code padh kar the; P0 ke teeno maine pehle verify/reproduce
 - [x] **Sessions expire nahi hote** (`service.rs`, `cluster.rs`). Naya `sessions.rs`: idle TTL (default 300 s) + khuli txn ki max umar (300 s), background reaper thread. Server flags `--session-idle-secs`, `--txn-max-secs`. Tests: `wisedb-server/tests/grpc.rs` (3). Limit: cluster-mode ka expiry path wahi `SessionTable` use karta hai par uska alag end-to-end test nahi hai.
 
 ## P1: Security aur server
-- [ ] Client API par auth/TLS nahi; session id client banata hai (server random banaye).
-- [ ] Raft RPC client wale port par (alag port + mTLS).
+- [x] **Client API par auth/TLS** (Day 32): shared token + optional TLS, dekho [concepts/security.md](concepts/security.md). Asli binaries se smoke.
+- [ ] Session id abhi bhi client banata hai (server random banaye): token wala client doosre ka session guess kar sakta hai.
+- [ ] Raft RPC ab token se protected hai par abhi bhi client wale port par; alag port + mTLS baaki.
+- [ ] Per-user auth/roles, mTLS, token rotation.
 - [ ] Request timeout, max rows, max message size, streaming results.
 - [ ] Error code enum (CONFLICT, NOT_LEADER, INVALID, INTERNAL), sirf string nahi.
 - [ ] SIGTERM + graceful drain (abhi sirf Ctrl+C).

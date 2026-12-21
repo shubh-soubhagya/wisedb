@@ -11,11 +11,13 @@ use wisedb_exec::Executor;
 use wisedb_lang::Language;
 use wisedb_model::ModelDb;
 use wisedb_raft::{NodeOptions, RaftNode, Transport};
-use wisedb_server::{GrpcTransport, SessionLimits, WiseDbServer, WiseDbService};
+use wisedb_server::auth::read_token_file;
+use wisedb_server::tls;
+use wisedb_server::{secured, GrpcTransport, SessionLimits, WiseDbService};
 use wisedb_storage::MvccDb;
 use wisedb_txn::TxnManager;
 
-const USAGE: &str = "use: wisedb-server --data <dir> [--addr 127.0.0.1:7878] [--lang <file.lang.toml>] [--id N --peers 1=host:port,2=host:port,...] [--session-idle-secs 300] [--txn-max-secs 300]";
+const USAGE: &str = "use: wisedb-server --data <dir> [--addr 127.0.0.1:7878] [--lang <file.lang.toml>] [--id N --peers 1=host:port,2=host:port,...] [--session-idle-secs 300] [--txn-max-secs 300] [--auth-token-file <file>] [--insecure] [--tls-cert <pem> --tls-key <pem>] [--tls-ca <pem>]";
 
 // Chhota flag parser (bahari crate ki zaroorat nahi): `--naam value` jodiyan.
 fn arg(args: &[String], name: &str) -> Option<String> {
@@ -24,8 +26,8 @@ fn arg(args: &[String], name: &str) -> Option<String> {
         .and_then(|i| args.get(i + 1).cloned())
 }
 
-// "1=host:port,2=..." -> {1: "http://host:port", ...}
-fn parse_peers(s: &str) -> Result<BTreeMap<u64, String>, String> {
+// "1=host:port,2=..." -> {1: "http://host:port", ...} (TLS par `https://`)
+fn parse_peers(s: &str, scheme: &str) -> Result<BTreeMap<u64, String>, String> {
     let mut out = BTreeMap::new();
     for part in s.split(',').filter(|p| !p.is_empty()) {
         let (id, addr) = part
@@ -34,7 +36,7 @@ fn parse_peers(s: &str) -> Result<BTreeMap<u64, String>, String> {
         let id: u64 = id
             .parse()
             .map_err(|_| format!("peer id `{id}` number nahi"))?;
-        out.insert(id, format!("http://{addr}"));
+        out.insert(id, format!("{scheme}://{addr}"));
     }
     Ok(out)
 }
@@ -51,7 +53,33 @@ fn run() -> Result<(), String> {
                 .map_err(|_| "--id number hona chahiye".to_string())
         })
         .transpose()?;
-    let peers = arg(&args, "--peers").map(|p| parse_peers(&p)).transpose()?;
+    // TLS: server cert+key dono ya koi nahi. Cluster mein peers `https://` aur `--tls-ca` se verify hote hain.
+    let tls_cert = arg(&args, "--tls-cert");
+    let tls_key = arg(&args, "--tls-key");
+    let server_tls = match (&tls_cert, &tls_key) {
+        (Some(c), Some(k)) => Some(tls::server_config(
+            std::path::Path::new(c),
+            std::path::Path::new(k),
+        )?),
+        (None, None) => None,
+        _ => return Err("--tls-cert aur --tls-key saath dene hain".into()),
+    };
+    let client_tls = arg(&args, "--tls-ca")
+        .map(|p| tls::client_config(std::path::Path::new(&p)))
+        .transpose()?;
+    if server_tls.is_some() != client_tls.is_some() && arg(&args, "--peers").is_some() {
+        return Err(
+            "cluster mein TLS ke liye --tls-cert/--tls-key aur --tls-ca teeno chahiye".into(),
+        );
+    }
+    let scheme = if server_tls.is_some() {
+        "https"
+    } else {
+        "http"
+    };
+    let peers = arg(&args, "--peers")
+        .map(|p| parse_peers(&p, scheme))
+        .transpose()?;
     if id.is_some() != peers.is_some() {
         return Err("--id aur --peers saath dene hain".into());
     }
@@ -75,7 +103,25 @@ fn run() -> Result<(), String> {
         MvccDb::open(&db_dir).map_err(|e| format!("data dir {}: {e}", db_dir.display()))?;
     let mgr = TxnManager::open(Arc::new(engine)).map_err(|e| e.to_string())?;
     let exec = Arc::new(Executor::new(ModelDb::new(mgr)));
-    let addr = addr.parse().map_err(|e| format!("addr: {e}"))?;
+    let addr: std::net::SocketAddr = addr.parse().map_err(|e| format!("addr: {e}"))?;
+    // Auth: token file se. Bina token ke sirf loopback par chalne dete hain (network par khula DB nahi), jab tak
+    // `--insecure` na ho.
+    let token = match arg(&args, "--auth-token-file") {
+        Some(p) => Some(read_token_file(std::path::Path::new(&p))?),
+        None => None,
+    };
+    let insecure = args.iter().any(|a| a == "--insecure");
+    if token.is_none() {
+        if !addr.ip().is_loopback() && !insecure {
+            return Err(format!(
+                "{addr}: loopback nahi hai aur --auth-token-file nahi diya. Token do, ya (khatre ke saath) --insecure"
+            ));
+        }
+        eprintln!("CHETAVNI: auth band hai, jo bhi {addr} tak pahunch sakta hai data padh/badal sakta hai");
+    }
+    if token.is_some() && server_tls.is_none() && !addr.ip().is_loopback() {
+        eprintln!("CHETAVNI: TLS band hai, token aur data network par plaintext jaate hain");
+    }
     // Session seemayein: gayab client ki khuli transaction GC rokti hai, isliye idle TTL aur txn ki adhiktam umar.
     let secs = |name: &str, default: u64| -> Result<std::time::Duration, String> {
         match arg(&args, name) {
@@ -99,7 +145,8 @@ fn run() -> Result<(), String> {
                 limits,
             ),
             Some((id, peers)) => {
-                let transport: Arc<dyn Transport> = Arc::new(GrpcTransport::new());
+                let transport: Arc<dyn Transport> =
+                    Arc::new(GrpcTransport::with_security(token.clone(), client_tls));
                 let node = RaftNode::start(
                     id,
                     &data,
@@ -128,8 +175,12 @@ fn run() -> Result<(), String> {
             "wisedb-server sunn raha hai: {addr} (data: {})",
             data.display()
         );
-        tonic::transport::Server::builder()
-            .add_service(WiseDbServer::new(svc))
+        let mut builder = tonic::transport::Server::builder();
+        if let Some(t) = server_tls {
+            builder = builder.tls_config(t).map_err(|e| e.to_string())?;
+        }
+        builder
+            .add_service(secured(svc, token))
             .serve_with_shutdown(addr, async {
                 let _ = tokio::signal::ctrl_c().await;
             })

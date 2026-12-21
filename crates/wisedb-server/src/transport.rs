@@ -14,12 +14,36 @@ use crate::pb::RaftMessage;
 #[derive(Default)]
 pub struct GrpcTransport {
     clients: Mutex<HashMap<String, WiseDbClient<Channel>>>,
+    // Cluster ka shared token: har Raft RPC par lagta hai (peer ke interceptor ko chahiye).
+    token: Option<std::sync::Arc<str>>,
+    // `Some` = peers `https://` hain aur server cert is CA se verify hoga.
+    tls: Option<tonic::transport::ClientTlsConfig>,
 }
 
 impl GrpcTransport {
-    /// Naya, khaali.
+    /// Naya, bina token ke (auth band cluster).
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Token ke saath: har RPC par `authorization: Bearer ...`.
+    pub fn with_token(token: Option<std::sync::Arc<str>>) -> Self {
+        Self {
+            token,
+            ..Self::default()
+        }
+    }
+
+    /// Token aur TLS dono ke saath (peer addresses `https://...` hone chahiye).
+    pub fn with_security(
+        token: Option<std::sync::Arc<str>>,
+        tls: Option<tonic::transport::ClientTlsConfig>,
+    ) -> Self {
+        Self {
+            token,
+            tls,
+            ..Self::default()
+        }
     }
 
     fn client(&self, addr: &str) -> Result<WiseDbClient<Channel>, String> {
@@ -28,8 +52,13 @@ impl GrpcTransport {
             return Ok(c.clone());
         }
         // Lazy: abhi connect nahi, pehle RPC par; peer band ho to har call alag fail hoti hai (Raft backoff karta hai).
-        let channel = Endpoint::from_shared(addr.to_string())
-            .map_err(|e| e.to_string())?
+        let mut endpoint = Endpoint::from_shared(addr.to_string()).map_err(|e| e.to_string())?;
+        if let Some(tls) = &self.tls {
+            endpoint = endpoint
+                .tls_config(tls.clone())
+                .map_err(|e| e.to_string())?;
+        }
+        let channel = endpoint
             .connect_timeout(Duration::from_secs(2))
             // Snapshot jaise bade payload ke liye bhi kaafi.
             .timeout(Duration::from_secs(30))
@@ -50,14 +79,17 @@ impl Transport for GrpcTransport {
         payload: Vec<u8>,
     ) -> BoxFut<Result<Vec<u8>, String>> {
         let client = self.client(&addr);
+        let token = self.token.clone();
         Box::pin(async move {
             let mut client = client?;
+            let mut req = tonic::Request::new(RaftMessage {
+                kind: kind.to_string(),
+                payload,
+                error: String::new(),
+            });
+            crate::auth::attach(&mut req, token.as_deref())?;
             let resp = client
-                .raft(RaftMessage {
-                    kind: kind.to_string(),
-                    payload,
-                    error: String::new(),
-                })
+                .raft(req)
                 .await
                 .map_err(|e| format!("{addr}: {}", e.message()))?
                 .into_inner();
