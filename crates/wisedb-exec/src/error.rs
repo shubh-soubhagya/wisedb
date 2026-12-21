@@ -115,8 +115,10 @@ impl ExecError {
         use wisedb_txn::TxnError;
         match self {
             // Storage (IO/corruption) ya conflict: dono node-local.
-            Self::Txn(TxnError::Storage(_) | TxnError::Conflict)
-            | Self::Model(ModelError::Txn(TxnError::Storage(_) | TxnError::Conflict)) => true,
+            Self::Txn(TxnError::Storage(_) | TxnError::Conflict | TxnError::Poisoned(_))
+            | Self::Model(ModelError::Txn(
+                TxnError::Storage(_) | TxnError::Conflict | TxnError::Poisoned(_),
+            )) => true,
             _ => false,
         }
     }

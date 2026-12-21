@@ -188,6 +188,11 @@ impl MvccDb {
         Ok(Self::new(Db::open(dir)?))
     }
 
+    /// `open`, par WAL sync mode alag (`SyncMode::OsDecides` + haath se `Db::sync`: Raft state machine batch ke baad ek sync).
+    pub fn open_with(dir: impl AsRef<std::path::Path>, sync_mode: crate::SyncMode) -> Result<Self> {
+        Ok(Self::new(Db::open_with(dir, sync_mode)?))
+    }
+
     /// Neeche ka `Db` (flush, compact, stats jaise kaam ke liye).
     pub fn inner(&self) -> &Db {
         &self.db
