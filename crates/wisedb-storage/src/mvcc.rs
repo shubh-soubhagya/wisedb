@@ -197,6 +197,35 @@ impl MvccDb {
     pub fn inner(&self) -> &Db {
         &self.db
     }
+
+    /// `write_batch_at` ka pipelined roop: fsync ka intezaar kiye bina ticket lautata hai (dekho
+    /// [`Db::write_batch_deferred`]).
+    pub fn write_batch_at_deferred(&self, batch: WriteBatch, commit_ts: Ts) -> Result<u64> {
+        // Khaali batch: koi version nahi banta.
+        if batch.is_empty() {
+            return Ok(0);
+        }
+        self.db.write_batch_deferred(versioned(&batch, commit_ts))
+    }
+}
+
+// Har op ek version ban jaata hai (key + ts); saare ek Db batch mein, to WAL ka ek record: atomic.
+fn versioned(batch: &WriteBatch, commit_ts: Ts) -> WriteBatch {
+    let mut out = WriteBatch::new();
+    for op in batch.iter() {
+        match op {
+            BatchOp::Put { key, value } => {
+                out.put(Bytes::from(encode_key(key, commit_ts)), encode_put(value));
+            }
+            BatchOp::Delete { key } => {
+                out.put(
+                    Bytes::from(encode_key(key, commit_ts)),
+                    Bytes::from_static(&[TAG_DELETE]),
+                );
+            }
+        }
+    }
+    out
 }
 
 impl MvccEngine for MvccDb {
@@ -225,22 +254,7 @@ impl MvccEngine for MvccDb {
         if batch.is_empty() {
             return Ok(());
         }
-        // Har op ek version ban jaata hai; saare ek Db batch mein, to WAL ka ek record: atomic.
-        let mut out = WriteBatch::new();
-        for op in batch.iter() {
-            match op {
-                BatchOp::Put { key, value } => {
-                    out.put(Bytes::from(encode_key(key, commit_ts)), encode_put(value));
-                }
-                BatchOp::Delete { key } => {
-                    out.put(
-                        Bytes::from(encode_key(key, commit_ts)),
-                        Bytes::from_static(&[TAG_DELETE]),
-                    );
-                }
-            }
-        }
-        self.db.write_batch(out)
+        self.db.write_batch(versioned(&batch, commit_ts))
     }
 }
 
