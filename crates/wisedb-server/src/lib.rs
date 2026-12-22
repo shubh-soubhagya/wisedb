@@ -17,6 +17,7 @@ pub mod server;
 mod service;
 pub mod sessions;
 pub mod statement;
+pub mod storage_flags;
 pub mod stream;
 pub mod tls;
 pub mod transport;
@@ -29,6 +30,7 @@ pub use peer::{PeerService, WiseDbPeerServer};
 pub use server::{serve, PeerListener, ServeConfig, ServeExit};
 pub use service::{WiseDbServer, WiseDbService};
 pub use sessions::SessionLimits;
+pub use storage_flags::{storage_options, STORAGE_USAGE};
 pub use stream::StreamConfig;
 pub use transport::GrpcTransport;
 

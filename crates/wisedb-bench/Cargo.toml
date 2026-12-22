@@ -6,6 +6,7 @@ license.workspace = true
 description = "Day 28: benchmark (bench) aur demo app (demo), dono poore text -> parse -> execute raste se."
 
 [dependencies]
+bytes.workspace = true
 tempfile.workspace = true
 wisedb-exec.workspace = true
 wisedb-lang.workspace = true
