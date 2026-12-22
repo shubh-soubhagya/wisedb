@@ -1,4 +1,4 @@
-//! `wisedb-cli [--addr http://127.0.0.1:7878] [--lang <file.lang.toml>] [-f script.txt]`
+//! `wisedb-cli [--addr http://127.0.0.1:7878] [--lang <file.lang.toml>] [-f script.txt]` `[--param kism:value]...`
 //!
 //! REPL: statement `;` (ya language ka `statement_end`) tak multi-line likho. Language file sirf ye jaanne ke liye
 //! padhi jaati hai ki statement kab poora hua; parse server karta hai. `-f` ya piped stdin: bina prompt ke chalata hai.
@@ -8,6 +8,8 @@ use std::io::{IsTerminal, Read};
 use rustyline::error::ReadlineError;
 use rustyline::DefaultEditor;
 use wisedb_lang::Language;
+use wisedb_model::Datum;
+use wisedb_server::convert::datum_to_pb;
 use wisedb_server::pb::value::Kind;
 use wisedb_server::pb::wise_db_client::WiseDbClient;
 use wisedb_server::pb::{
@@ -234,6 +236,40 @@ struct Conn {
     admin_token: Option<std::sync::Arc<str>>,
     // `--ca-file` ho to `https://` connections is CA se verify hote hain.
     tls: Option<tonic::transport::ClientTlsConfig>,
+    // `--param`: script ke param markers ki values (binary jaati hain, text mein nahi judti).
+    params: Vec<Value>,
+}
+
+// `--param` ki value: `kism:value`. Kism likhna zaroori hai, taaki "5" number hai ya text ye andaaza na lagana pade.
+fn parse_param(s: &str) -> Result<Value, String> {
+    let (kind, v) = s
+        .split_once(':')
+        .ok_or_else(|| format!("--param `{s}`: `kism:value` chahiye"))?;
+    let bad = |e: String| format!("--param `{s}`: {e}");
+    let datum = match kind {
+        "int" => Datum::Int(v.parse().map_err(|_| bad("poora number nahi".into()))?),
+        "float" => Datum::Float(v.parse().map_err(|_| bad("number nahi".into()))?),
+        "bool" => Datum::Bool(v.parse().map_err(|_| bad("true ya false".into()))?),
+        "text" => Datum::Text(v.to_string()),
+        "null" => Datum::Null,
+        "json" => Datum::Json(serde_json::from_str(v).map_err(|e| bad(e.to_string()))?),
+        "vector" => Datum::Vector(
+            v.split(',')
+                .map(|x| x.trim().parse::<f32>())
+                .collect::<Result<_, _>>()
+                .map_err(|_| bad("comma se alag numbers chahiye".into()))?,
+        ),
+        _ => return Err(bad("kism int|float|bool|text|null|json|vector".into())),
+    };
+    Ok(datum_to_pb(&datum))
+}
+
+// Saare `--param`, likhe gaye order mein.
+fn params_from(args: &[String]) -> Result<Vec<Value>, String> {
+    args.windows(2)
+        .filter(|w| w[0] == "--param")
+        .map(|w| parse_param(&w[1]))
+        .collect()
 }
 
 // Server se judo (TLS config ho to uske saath).
@@ -275,6 +311,8 @@ impl Conn {
                 session_id: self.session_id.clone(),
                 text: text.clone(),
                 consistency: 0,
+                params: self.params.clone(),
+                ..Default::default()
             };
             let mut request = tonic::Request::new(req);
             wisedb_server::auth::attach(&mut request, self.token.as_deref())?;
@@ -360,6 +398,7 @@ async fn run() -> Result<(), String> {
         token,
         admin_token,
         tls,
+        params: params_from(&args)?,
     };
     // Har CLI ka apna session: Begin/Commit isi connection ke statements par chalte hain.
     conn.open_session().await?;
@@ -384,6 +423,10 @@ async fn run() -> Result<(), String> {
         };
     }
 
+    // REPL mein har statement ke params alag hote; ek hi list sab par lagana galti hoti.
+    if !conn.params.is_empty() {
+        return Err("--param sirf script mode mein (-f ya stdin)".into());
+    }
     let mut rl = DefaultEditor::new().map_err(|e| e.to_string())?;
     let mut buf = String::new();
     loop {
@@ -430,6 +473,40 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // `--param` kism ke saath padha jaata hai; hostile text bhi sirf text.
+    #[test]
+    fn params_are_typed_and_keep_their_order() {
+        let args: Vec<String> = [
+            "-f",
+            "x",
+            "--param",
+            "text:a:'; drop",
+            "--param",
+            "int:-5",
+            "--param",
+            "vector:1, 2.5",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let got: Vec<Datum> = params_from(&args)
+            .unwrap()
+            .iter()
+            .map(wisedb_server::convert::datum_from_pb)
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                Datum::Text("a:'; drop".into()),
+                Datum::Int(-5),
+                Datum::Vector(vec![1.0, 2.5])
+            ]
+        );
+        for bad in ["5", "int:x", "vector:", "json:{", "blob:1"] {
+            assert!(parse_param(bad).is_err(), "{bad}");
+        }
+    }
 
     // CONFLICT par "dobara try karo" salah, aur jin codes par salah nahi wo None.
     #[test]

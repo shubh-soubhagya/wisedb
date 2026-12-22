@@ -35,6 +35,16 @@ pub fn datum_from_pb(v: &pb::Value) -> Datum {
     }
 }
 
+/// Client ka bheja param. `datum_from_pb` se farq: kharab JSON chup-chaap Null nahi banta, error deta hai.
+pub fn param_from_pb(v: &pb::Value) -> Result<Datum, String> {
+    match &v.kind {
+        Some(Kind::Json(s)) => serde_json::from_str(s)
+            .map(Datum::Json)
+            .map_err(|e| format!("JSON galat: {e}")),
+        _ => Ok(datum_from_pb(v)),
+    }
+}
+
 fn serde_or_null(s: &str) -> Datum {
     serde_json::from_str(s).map_or(Datum::Null, Datum::Json)
 }

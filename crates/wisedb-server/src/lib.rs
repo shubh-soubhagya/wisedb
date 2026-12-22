@@ -16,6 +16,7 @@ pub mod peer;
 pub mod server;
 mod service;
 pub mod sessions;
+pub mod statement;
 pub mod stream;
 pub mod tls;
 pub mod transport;

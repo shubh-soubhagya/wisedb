@@ -163,18 +163,14 @@ fn page_size(rows: u32, cfg: &StreamConfig) -> usize {
     .max(1)
 }
 
-/// `text` (ek `Fetch`) par cursor kholo, `session` mein rakho. `first_rows > 0` ho to pehla page bhi.
+/// `ops` (theek ek `Fetch`) par cursor kholo, `session` mein rakho. `first_rows > 0` ho to pehla page bhi.
 pub fn cursor_open(
     exec: &wisedb_exec::Executor,
-    lang: &wisedb_lang::Language,
     session: &mut wisedb_exec::Session,
-    text: &str,
+    mut ops: Vec<wisedb_lang::Op>,
     first_rows: u32,
     cfg: &StreamConfig,
 ) -> Result<CursorOutcome, CursorError> {
-    let mut ops = lang
-        .parse_script(text)
-        .map_err(|e| (e.to_string(), ErrorCode::Invalid))?;
     if ops.len() != 1 {
         return Err((
             "cursor ke liye theek ek statement chahiye".into(),

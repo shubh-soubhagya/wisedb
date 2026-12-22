@@ -9,4 +9,6 @@ rustyline.workspace = true
 tokio.workspace = true
 tonic.workspace = true
 wisedb-lang.workspace = true
+wisedb-model.workspace = true
+serde_json.workspace = true
 wisedb-server.workspace = true

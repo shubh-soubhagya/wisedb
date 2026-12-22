@@ -95,6 +95,7 @@ async fn run(c: &mut WiseDbClient<Channel>, session: &str, text: &str) {
             session_id: session.into(),
             text: text.into(),
             consistency: Consistency::Default as i32,
+            ..Default::default()
         })
         .await
         .unwrap()
@@ -139,6 +140,7 @@ async fn stream(
         session_id: session.into(),
         text: text.into(),
         consistency: Consistency::Default as i32,
+        ..Default::default()
     })
     .await
     .unwrap()
@@ -236,6 +238,7 @@ async fn unary_execute_keeps_max_rows_but_streaming_has_no_row_cap() {
             session_id: sess.clone(),
             text: "kw_get id kw_from t;".into(),
             consistency: 0,
+            ..Default::default()
         })
         .await
         .unwrap()
@@ -275,6 +278,7 @@ async fn errors_come_as_the_last_chunk_with_a_code() {
             session_id: "nahi-hai".into(),
             text: "kw_get id kw_from t;".into(),
             consistency: 0,
+            ..Default::default()
         })
         .await
         .unwrap_err();
@@ -405,6 +409,7 @@ async fn cursor_pages_through_a_snapshot_and_closes_itself_when_done() {
             text: "kw_get id kw_from t;".into(),
             consistency: 0,
             first_rows: 10,
+            ..Default::default()
         })
         .await
         .unwrap()
@@ -463,6 +468,7 @@ async fn cursor_rules_named_session_one_statement_limit_and_close() {
         text: text.into(),
         consistency: 0,
         first_rows: 0,
+        ..Default::default()
     };
     // bina session
     let r =
@@ -563,6 +569,7 @@ async fn idle_cursor_expires_and_releases_the_gc_watermark() {
             text: "kw_get id kw_from t;".into(),
             consistency: 0,
             first_rows: 5,
+            ..Default::default()
         })
         .await
         .unwrap()

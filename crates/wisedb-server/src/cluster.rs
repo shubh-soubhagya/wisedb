@@ -13,7 +13,7 @@
 use std::sync::Arc;
 
 use wisedb_exec::{ExecLimits, Executor, QueryResult, Session};
-use wisedb_lang::{Consistency, Language, Op};
+use wisedb_lang::{Consistency, Language, Op, Prepared, PreparedCache};
 use wisedb_model::Datum;
 use wisedb_raft::addr::client_of;
 use wisedb_raft::{ProposeError, RaftNode};
@@ -22,6 +22,7 @@ use crate::convert::{code_of, result_to_pb};
 use crate::gate::ServiceConfig;
 use crate::pb::{CursorResponse, ErrorCode, ExecuteResponse, ResultChunk};
 use crate::sessions::{Reapable, SessionTable};
+use crate::statement::{resolve, StmtInput};
 use crate::stream::{cursor_fetch, cursor_open, cursor_response, ChunkTx, Emitter, StreamConfig};
 
 #[derive(Default)]
@@ -34,6 +35,8 @@ struct ClusterSession {
     // Khule cursors: executor ka `Session` sirf cursor table ki tarah (uski apni txn use nahi hoti; cluster mein reads ke liye
     // session-txn nahi). Cursor snapshot isi node ke local state par hai.
     cursor_session: Session,
+    // Prepared statements (Day 37).
+    prepared: PreparedCache,
 }
 
 // Cluster mode mein buffer engine ki txn nahi pakadta (GC nahi rokta), par memory mein jama rehta hai: wahi seemayein.
@@ -137,24 +140,21 @@ impl ClusterBackend {
         self.sessions.get(id)
     }
 
-    /// `text` ke statements chalao (service ke `run_text` jaisa contract: pehle poora parse, phir ek-ek).
+    /// Prepared statement session mein rakho (`None` = session nahi mila).
+    pub async fn prepare(&self, session_id: &str, prepared: Prepared, max: usize) -> Option<u64> {
+        let session = self.sessions.get(session_id)?;
+        let mut s = session.lock().await;
+        Some(s.prepared.insert(prepared, max))
+    }
+
+    /// Statements chalao (service ke `run_text` jaisa contract: pehle poora parse/bind, phir ek-ek).
     pub async fn run_text(
         &self,
         session_id: &str,
-        text: &str,
+        input: &StmtInput,
         consistency: Option<Consistency>,
         admin: bool,
     ) -> ExecuteResponse {
-        let ops = match self.lang.parse_script(text) {
-            Ok(o) => o,
-            Err(e) => {
-                return ExecuteResponse {
-                    error: e.to_string(),
-                    code: ErrorCode::Invalid as i32,
-                    ..Default::default()
-                }
-            }
-        };
         let Some(session) = self.session(session_id) else {
             return ExecuteResponse {
                 error: "session nahi mila ya expire ho gaya".into(),
@@ -163,6 +163,16 @@ impl ClusterBackend {
             };
         };
         let mut s = session.lock().await;
+        let ops = match resolve(&self.lang, &mut s.prepared, input) {
+            Ok(o) => o,
+            Err((error, code)) => {
+                return ExecuteResponse {
+                    error,
+                    code: code as i32,
+                    ..Default::default()
+                }
+            }
+        };
         if consistency.is_some() {
             s.consistency = consistency;
         }
@@ -365,7 +375,7 @@ impl ClusterBackend {
     pub async fn stream_text(
         &self,
         session_id: &str,
-        text: &str,
+        input: &StmtInput,
         consistency: Option<Consistency>,
         admin: bool,
         tx: ChunkTx,
@@ -384,13 +394,6 @@ impl ClusterBackend {
                 ..Default::default()
             })
         };
-        let ops = match self.lang.parse_script(text) {
-            Ok(o) => o,
-            Err(e) => {
-                fail(0, e.to_string(), ErrorCode::Invalid, None).await;
-                return;
-            }
-        };
         let Some(session) = self.session(session_id) else {
             fail(
                 0,
@@ -402,6 +405,13 @@ impl ClusterBackend {
             return;
         };
         let mut s = session.lock().await;
+        let ops = match resolve(&self.lang, &mut s.prepared, input) {
+            Ok(o) => o,
+            Err((msg, code)) => {
+                fail(0, msg, code, None).await;
+                return;
+            }
+        };
         if consistency.is_some() {
             s.consistency = consistency;
         }
@@ -525,7 +535,7 @@ impl ClusterBackend {
     pub async fn open_cursor(
         &self,
         session_id: &str,
-        text: &str,
+        input: &StmtInput,
         consistency: Option<Consistency>,
         first_rows: u32,
     ) -> CursorResponse {
@@ -550,11 +560,14 @@ impl ClusterBackend {
         if let Err(stop) = self.read_gate(s.consistency).await {
             return Self::stop_to_cursor(stop);
         }
-        let (exec, lang, st) = (Arc::clone(&self.exec), Arc::clone(&self.lang), self.stream);
-        let text = text.to_string();
+        let ops = match resolve(&self.lang, &mut s.prepared, input) {
+            Ok(o) => o,
+            Err(e) => return cursor_response(Err(e)),
+        };
+        let (exec, st) = (Arc::clone(&self.exec), self.stream);
         match self
             .with_cursors(&mut s, move |cs| {
-                cursor_response(cursor_open(&exec, &lang, cs, &text, first_rows, &st))
+                cursor_response(cursor_open(&exec, cs, ops, first_rows, &st))
             })
             .await
         {

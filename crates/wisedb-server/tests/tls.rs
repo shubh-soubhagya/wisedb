@@ -40,6 +40,7 @@ fn req() -> ExecuteRequest {
         session_id: String::new(),
         text: "kw_kvput 'a' 'b'; kw_kvget 'a';".into(),
         consistency: 0,
+        ..Default::default()
     }
 }
 

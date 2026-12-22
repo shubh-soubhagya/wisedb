@@ -29,6 +29,8 @@ pub struct ServiceConfig {
     pub max_result_rows: usize,
     /// Ek saath chalte `Execute` ki adhiktam ginti.
     pub max_inflight: usize,
+    /// Ek session mein zyada se zyada itne prepared statements (isse zyada par sabse purana hatta hai).
+    pub max_prepared: usize,
     /// Streaming aur cursors ki seemayein.
     pub stream: StreamConfig,
 }
@@ -40,6 +42,7 @@ impl Default for ServiceConfig {
             request_timeout: Duration::from_secs(30),
             max_result_rows: 100_000,
             max_inflight: 256,
+            max_prepared: 256,
             stream: StreamConfig::default(),
         }
     }

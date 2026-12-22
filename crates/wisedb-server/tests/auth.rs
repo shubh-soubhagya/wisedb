@@ -46,6 +46,7 @@ fn exec_req(token: Option<&str>) -> Request<ExecuteRequest> {
         session_id: String::new(),
         text: "kw_kvput 'a' 'b'; kw_kvget 'a';".into(),
         consistency: 0,
+        ..Default::default()
     });
     attach(&mut r, token).unwrap();
     r
