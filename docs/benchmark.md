@@ -79,3 +79,16 @@
 
 - Vector: text 18,481 bytes, binary 6,144 bytes.
 - Fayda itna bada isliye bhi ki text path dheema hai (decision 0031). Network ke saath end-to-end farq chhota hoga; wo naapa nahi.
+
+## Day 38: admission control (`bench_admission`)
+`cargo run --release -p wisedb-server --example bench_admission <clients> <seconds>`: gRPC, 80% filtered scan (2,000 rows) + 20% insert, client aur server ek hi process, process 4 logical CPUs par pin (12 mein se), 15 s, ek run. "attempt" = safal koshish; "total" = BUSY retries samet.
+
+| inflight | clients | ok req/s | attempt p50 / p99 ms | total p50 / p99 ms | BUSY |
+|---|---|---|---|---|---|
+| 16 | 64 | 2251 | 25 / 98 | 25 / 98 | 0 |
+| 256 | 64 | 2454 | 17 / 177 | 17 / 177 | 0 |
+| 16 | 256 | 1896 | 56 / 177 | 88 / 656 | 25,087 |
+| 256 | 256 | 2371 | 92 / 400 | 92 / 400 | 0 |
+
+- 64 clients: chhota inflight p99 aadha karta hai, throughput ~8% kam.
+- 256 clients: queue (64) chhoti padti hai, bahut BUSY; retries samet p99 bade inflight se kharab aur throughput ~20% kam. Fayda sirf tab hai jab client doosre node par ja sake.
