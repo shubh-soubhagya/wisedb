@@ -17,6 +17,7 @@ use wisedb_lang::{Consistency, Language, Op, Prepared, PreparedCache};
 use wisedb_model::Datum;
 use wisedb_raft::addr::client_of;
 use wisedb_raft::{ProposeError, RaftNode};
+use wisedb_storage::{Component, Reservation};
 
 use crate::convert::{code_of, result_to_pb};
 use crate::gate::ServiceConfig;
@@ -31,6 +32,9 @@ struct ClusterSession {
     buffer: Option<Vec<Op>>,
     /// `Begin` kab hua (buffer ki umar).
     buffer_started: Option<std::time::Instant>,
+    // Buffer ke ops ke bytes (andaaza) aur unki memory ginti (Day 44).
+    buffer_bytes: usize,
+    buffer_mem: Option<Reservation>,
     consistency: Option<Consistency>,
     // Khule cursors: executor ka `Session` sirf cursor table ki tarah (uski apni txn use nahi hoti; cluster mein reads ke liye
     // session-txn nahi). Cursor snapshot isi node ke local state par hai.
@@ -46,6 +50,7 @@ impl Reapable for tokio::sync::Mutex<ClusterSession> {
             if s.buffer.is_some() && s.buffer_started.is_some_and(|t| t.elapsed() > max) {
                 s.buffer = None;
                 s.buffer_started = None;
+                s.buffer_mem = None;
             }
         }
     }
@@ -66,6 +71,9 @@ pub struct ClusterBackend {
     // Write (propose) aur read ka adhiktam waqt, aur nateeje ki adhiktam rows.
     request_timeout: std::time::Duration,
     max_rows: usize,
+    // Query buffers aur txn write set ki seemayein.
+    work_mem: usize,
+    max_txn_bytes: usize,
     // Streaming / cursor seemayein.
     stream: StreamConfig,
 }
@@ -84,6 +92,25 @@ fn is_write(op: &Op) -> bool {
             | Op::Modify { .. }
             | Op::PutKv { .. }
     )
+}
+
+// Buffer/propose hone wale write op ke data ka andaaza (bytes). `Remove`/`Modify` ka asli write set apply par banta
+// hai, leader ko pata nahi: unka sirf statement gina jaata hai.
+fn op_bytes(op: &Op) -> usize {
+    let row = |r: &[Datum]| Datum::row_mem_bytes(r);
+    std::mem::size_of::<Op>()
+        + match op {
+            Op::Insert { rows, .. } => rows.iter().map(|r| row(r)).sum(),
+            Op::PutKv { key, value } => key.len() + value.len(),
+            Op::Modify { set, .. } => set.iter().map(|(n, v)| n.len() + v.mem_bytes()).sum(),
+            _ => 0,
+        }
+}
+
+// Seema paar ka jawab (local mode ke `ExecError::TxnTooLarge` jaisa hi text aur code).
+fn too_large(used: usize, limit: usize) -> Stop {
+    let e = wisedb_exec::ExecError::TxnTooLarge { used, limit };
+    Stop::Error(e.to_string(), code_of(e.kind()))
 }
 
 // Ek statement ka nateeja ya rukne ki wajah.
@@ -107,6 +134,8 @@ impl ClusterBackend {
             sessions: SessionTable::new(cfg.session),
             request_timeout: cfg.request_timeout,
             max_rows: cfg.max_result_rows,
+            work_mem: cfg.work_mem,
+            max_txn_bytes: cfg.max_txn_bytes,
             stream: cfg.stream,
         }
     }
@@ -130,6 +159,13 @@ impl ClusterBackend {
     /// Raft node (RPC handler ke liye).
     pub fn node(&self) -> &Arc<RaftNode> {
         &self.node
+    }
+
+    /// Is session mein `Begin` wala buffer khula hai? (Lock busy ho to `false`.)
+    pub fn has_open_txn(&self, id: &str) -> bool {
+        self.sessions
+            .get(id)
+            .is_some_and(|s| s.try_lock().is_ok_and(|s| s.buffer.is_some()))
     }
 
     // Khaali id = ek-baar ka session; non-empty id table mein hona chahiye (client apna id nahi bana sakta).
@@ -436,12 +472,15 @@ impl ClusterBackend {
                             chunk_bytes: st.chunk_bytes,
                         };
                         let deadline = std::time::Instant::now() + st.timeout;
+                        let work_mem = self.work_mem;
                         let done = tokio::task::spawn_blocking(move || {
                             let em = Emitter::new(tx2, st.idle, total);
                             let mut session = Session::new();
                             session.limits = ExecLimits {
                                 deadline: Some(deadline),
                                 max_rows: None,
+                                work_mem: Some(work_mem),
+                                max_txn_bytes: None,
                             };
                             let mut keep = true;
                             let r = exec.execute_stream(&mut session, op, opts, &mut |c| {
@@ -565,6 +604,7 @@ impl ClusterBackend {
             Err(e) => return cursor_response(Err(e)),
         };
         let (exec, st) = (Arc::clone(&self.exec), self.stream);
+        s.cursor_session.limits.work_mem = Some(self.work_mem);
         match self
             .with_cursors(&mut s, move |cs| {
                 cursor_response(cursor_open(&exec, cs, ops, first_rows, &st))
@@ -626,6 +666,8 @@ impl ClusterBackend {
                     return Err(err("transaction pehle se khuli hai"));
                 }
                 s.buffer = Some(Vec::new());
+                s.buffer_bytes = 0;
+                s.buffer_mem = None;
                 s.buffer_started = Some(std::time::Instant::now());
                 Ok(vec![QueryResult::Ok])
             }
@@ -633,6 +675,7 @@ impl ClusterBackend {
                 s.buffer
                     .take()
                     .ok_or_else(|| err("koi transaction khuli nahi hai"))?;
+                s.buffer_mem = None;
                 Ok(vec![QueryResult::Ok])
             }
             Op::Commit => {
@@ -640,6 +683,8 @@ impl ClusterBackend {
                     .buffer
                     .take()
                     .ok_or_else(|| err("koi transaction khuli nahi hai"))?;
+                // Propose ke poora hone tak ops RAM mein hain: ginti uske baad chhoote.
+                let _held = s.buffer_mem.take();
                 if ops.is_empty() {
                     return Ok(vec![QueryResult::Ok]);
                 }
@@ -658,14 +703,41 @@ impl ClusterBackend {
                 }
                 self.admin_op(op, admin).await
             }
-            op if is_write(&op) => match s.buffer.as_mut() {
-                // Transaction ke andar: abhi sirf jama; asli nateeja Commit par.
-                Some(buf) => {
-                    buf.push(op);
-                    Ok(vec![QueryResult::Ok])
+            // Stats isi node ke hain: read-gate (leader/barrier) ki zaroorat nahi.
+            Op::ShowMemory => self
+                .exec
+                .execute(&mut Session::new(), Op::ShowMemory)
+                .map(|r| vec![r])
+                .map_err(|e| Stop::Error(e.to_string(), code_of(e.kind()))),
+            op if is_write(&op) => {
+                // Seema leader par, propose se PEHLE: Raft apply mein node-local seema lagana nodes ko alag kar deta.
+                let used = op_bytes(&op)
+                    + if s.buffer.is_some() {
+                        s.buffer_bytes
+                    } else {
+                        0
+                    };
+                if used > self.max_txn_bytes {
+                    // Poori transaction rollback.
+                    s.buffer = None;
+                    s.buffer_mem = None;
+                    return Err(too_large(used, self.max_txn_bytes));
                 }
-                None => self.propose(vec![op]).await,
-            },
+                match s.buffer.as_mut() {
+                    // Transaction ke andar: abhi sirf jama; asli nateeja Commit par.
+                    Some(buf) => {
+                        buf.push(op);
+                        s.buffer_bytes = used;
+                        s.buffer_mem
+                            .get_or_insert_with(|| {
+                                Reservation::new(self.exec.memory(), Component::TxnBuffers)
+                            })
+                            .resize(used);
+                        Ok(vec![QueryResult::Ok])
+                    }
+                    None => self.propose(vec![op]).await,
+                }
+            }
             op => {
                 if s.buffer.is_some() {
                     return Err(err(
@@ -677,12 +749,15 @@ impl ClusterBackend {
                 // Local, blocking executor: tokio worker ko rokne se bachane ke liye alag thread.
                 let exec = Arc::clone(&self.exec);
                 let (timeout, max_rows) = (self.request_timeout, self.max_rows);
+                let work_mem = self.work_mem;
                 tokio::task::spawn_blocking(move || {
                     // Har read ki apni deadline aur row-seema (writes yahan nahi: wo Raft apply mein, deterministic).
                     let mut session = Session::new();
                     session.limits = ExecLimits {
                         deadline: Some(std::time::Instant::now() + timeout),
                         max_rows: Some(max_rows),
+                        work_mem: Some(work_mem),
+                        max_txn_bytes: None,
                     };
                     exec.execute(&mut session, op)
                 })

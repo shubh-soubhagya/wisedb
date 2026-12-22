@@ -104,6 +104,20 @@ pub struct DbStats {
     pub group_syncs: u64,
 }
 
+/// Storage engine ki RAM ka andaaza (Day 44 ka memory budget isse padhta hai).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StorageMemory {
+    /// Block cache mein abhi ke bytes.
+    pub block_cache: usize,
+    /// Active + frozen MemTables.
+    pub memtables: usize,
+    /// Live SSTables ke index aur Bloom filter.
+    pub table_meta: usize,
+}
+
+// MemTable ki har entry ka skiplist node wala overhead (andaaza); `approx_size` sirf key+value ginta hai.
+const MEM_ENTRY_OVERHEAD: usize = 64;
+
 // Ek frozen MemTable aur wo WAL jisme uska data hai.
 #[derive(Debug)]
 struct ImmMem {
@@ -1098,6 +1112,35 @@ impl Db {
             inner,
             flusher: Some(flusher),
         })
+    }
+
+    /// Cache, memtables aur SSTable metadata ke RAM bytes (snapshot par; koi I/O nahi).
+    pub fn memory_usage(&self) -> StorageMemory {
+        let state = self.inner.snapshot();
+        let mem = |m: &MemTable| m.approx_size() + m.len() * MEM_ENTRY_OVERHEAD;
+        StorageMemory {
+            block_cache: self.inner.ctx.cache.as_ref().map_or(0, |c| c.size_bytes()),
+            memtables: mem(&state.memtable)
+                + state.immutables.iter().map(|i| mem(&i.mem)).sum::<usize>(),
+            table_meta: state
+                .l0
+                .iter()
+                .chain(&state.l1)
+                .map(|t| t.table.meta_bytes())
+                .sum(),
+        }
+    }
+
+    /// Block cache ki abhi ki capacity (bytes); cache band ho to 0.
+    pub fn block_cache_capacity(&self) -> usize {
+        self.inner.ctx.cache.as_ref().map_or(0, |c| c.capacity())
+    }
+
+    /// Block cache ki capacity badlo (memory dabav mein ghatao, baad mein wapas). Cache band ho to kuch nahi.
+    pub fn set_block_cache_capacity(&self, bytes: usize) {
+        if let Some(c) = &self.inner.ctx.cache {
+            c.set_capacity(bytes);
+        }
     }
 
     /// WAL ko abhi disk par pakka karta hai (`SyncMode::OsDecides` / `EveryN` mein haath se durability ke liye).

@@ -246,6 +246,8 @@ pub struct SsTable {
     entries: u64,
     // File ka size.
     file_size: u64,
+    // Index + Bloom ke RAM bytes ka andaaza (open par ek baar nikala; memory accounting, Day 44).
+    meta_bytes: usize,
     // Ab tak disk se kitne data blocks padhe gaye (bloom/range ka fayda naapne ke liye). Cache hit isme nahi ginta.
     block_reads: AtomicU64,
     // Shared block cache aur is table ki file id (cache key ke liye). `None` = cache nahi.
@@ -322,7 +324,16 @@ impl SsTable {
             ));
         }
 
+        // Har index entry: struct + key ke bytes; Bloom block ka decoded size file jitna hi.
+        let meta_bytes = index
+            .iter()
+            .map(|m| std::mem::size_of::<BlockMeta>() + m.first_key.len())
+            .sum::<usize>()
+            + last_key.len()
+            + (footer_start - bloom_offset) as usize;
+
         Ok(Self {
+            meta_bytes,
             file,
             index,
             last_key,
@@ -333,6 +344,11 @@ impl SsTable {
             cache,
             metrics: None,
         })
+    }
+
+    /// Is khuli table ka index aur Bloom filter RAM mein lagbhag kitne bytes leta hai.
+    pub fn meta_bytes(&self) -> usize {
+        self.meta_bytes
     }
 
     /// `key` ki entry lautata hai: `Some(Put)`, `Some(Delete)` (tombstone), ya `None` (is file mein nahi).

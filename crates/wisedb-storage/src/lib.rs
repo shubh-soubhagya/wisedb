@@ -12,6 +12,7 @@ mod error;
 mod filter;
 mod fsutil;
 mod manifest;
+mod memory;
 mod memtable;
 mod merge;
 mod metrics;
@@ -37,10 +38,12 @@ pub use batch::{BatchOp, WriteBatch};
 pub use bloom::Bloom;
 #[doc(hidden)]
 pub use cache::BlockCache;
-pub use db::{Db, DbOptions, DbStats};
+pub use db::{Db, DbOptions, DbStats, StorageMemory};
 pub use engine::{Engine, Key, ScanIter, Value};
 pub use error::{Result, StorageError};
 pub use filter::{CompactionFilter, CompactionSession};
+// Day 44: memory budget ka bahi-khata (upar ki layers register karti hain).
+pub use memory::{Component, MemoryAccountant, MemoryUsage, Reservation, WorkMem, WorkMemOverflow};
 pub use memtable::Entry;
 #[doc(hidden)]
 pub use memtable::{MemTable, MemTableCursor};

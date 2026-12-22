@@ -23,7 +23,36 @@ pub enum Datum {
     Vector(Vec<f32>),
 }
 
+// JSON tree ka andaaza: har node ek `Value` + strings ke bytes (serialize karke naapna mehnga hota).
+fn json_bytes(v: &serde_json::Value) -> usize {
+    use serde_json::Value;
+    std::mem::size_of::<Value>()
+        + match v {
+            Value::String(s) => s.len(),
+            Value::Array(a) => a.iter().map(json_bytes).sum(),
+            Value::Object(o) => o.iter().map(|(k, v)| k.len() + 32 + json_bytes(v)).sum(),
+            _ => 0,
+        }
+}
+
 impl Datum {
+    /// Ye value RAM mein lagbhag kitne bytes leti hai (enum + heap). `work_mem` isi se ginta hai.
+    pub fn mem_bytes(&self) -> usize {
+        std::mem::size_of::<Datum>()
+            + match self {
+                Datum::Text(s) => s.len(),
+                Datum::Bytes(b) => b.len(),
+                Datum::Json(j) => json_bytes(j),
+                Datum::Vector(v) => v.len() * std::mem::size_of::<f32>(),
+                _ => 0,
+            }
+    }
+
+    /// Ek row (datums ki `Vec`) ka andaaza.
+    pub fn row_mem_bytes(row: &[Datum]) -> usize {
+        std::mem::size_of::<Vec<Datum>>() + row.iter().map(Datum::mem_bytes).sum::<usize>()
+    }
+
     // Type ka rank: alag types ke beech ka order (encoding ke tag se wahi).
     pub(crate) fn rank(&self) -> u8 {
         match self {
