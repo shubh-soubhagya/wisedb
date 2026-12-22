@@ -49,3 +49,21 @@
 
 - `limit` ab scan rokta hai. Poora scan is ek run mein ~6% dheema; ye noise hai ya lazy pipeline (boxed iterators) ka kharch, maine alag se nahi naapa.
 - Streaming memory (release, alag processes, ~200 MB nateeja, client padhna band): server +15 MB tak, client 8-9 MB. Dekho decision 0029.
+
+## Day 36: async HNSW indexing (`bench_ann`)
+`cargo run --release -p wisedb-bench --bin bench_ann`: 100k vectors x 32d, 16 writers (1 row per commit), 4 searchers (har search ke baad 5 ms ruk kar). Windows 11 laptop, ek run har ek ka (aakhri jodi, dono ek ke baad ek). "Pehle" = commit `8d0ac76`.
+
+| naap | pehle | baad |
+|---|---|---|
+| ingest | 864 txn/s | 879 txn/s |
+| search p50, ingest ke dauran | 8.3 ms | 6.0 ms |
+| search p99, ingest ke dauran | 58.7 ms | 17.6 ms |
+| search max, ingest ke dauran | 122 ms | 200 ms |
+| recall@10 | 0.958 | 0.958 |
+| search p50, ingest ke turant baad | 3.0 ms | 4.8 ms |
+| search p50, full compaction ke baad | 3.7 ms | 3.0 ms |
+
+- Faayda search p99 ka hai. Ingest nahi badha: dono mein graph insert hi seema hai (baad mein backpressure se).
+- Run-to-run shor bada hai: "pehle" ke do aur runs mein ingest 901 txn/s, p99 39 ms, p50 5.9 ms, max 82 ms tha.
+- Max (outlier) behtar nahi hua; wajah pata nahi (decision 0030).
+- "Turant baad" wala dheemapan storage reads (verify) mein hai, compaction ke baad nahi rehta.

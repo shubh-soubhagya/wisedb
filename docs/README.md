@@ -37,7 +37,7 @@ Repo ki har file ka kaam [../FILES.md](../FILES.md) mein hai. Har din ke test co
 - [model-store.md](concepts/model-store.md): relational/wide/document ops, secondary index, `Txn::scan`.
 - [vector-search.md](concepts/vector-search.md): vector storage, distance metrics, top-k heap, brute-force ki raftaar.
 - [hnsw.md](concepts/hnsw.md): HNSW graph, levels, beam search, heuristic, soft delete, dials, recall ke naap.
-- [ann-integration.md](concepts/ann-integration.md): graph + transactions + storage, commit-ke-baad apply, snapshot verify, rebuild.
+- [ann-integration.md](concepts/ann-integration.md): graph + transactions + storage, snapshot verify, rebuild (apply ab async hai: decision 0030).
 - [hybrid-query.md](concepts/hybrid-query.md): filter + vector, PreFilter vs FilteredAnn, crossover naap.
 - [command-layer.md](concepts/command-layer.md): `Op`, language TOML, generic parser, template validate.
 - [executor.md](concepts/executor.md): `Executor`, `Session`, auto-commit, planner, `Nearest`.
@@ -79,6 +79,7 @@ Repo ki har file ka kaam [../FILES.md](../FILES.md) mein hai. Har din ke test co
 - [day-33-hardening.md](daily-log/day-33-hardening.md)
 - [day-34-peer-port-membership.md](daily-log/day-34-peer-port-membership.md)
 - [day-35-group-commit.md](daily-log/day-35-group-commit.md)
+- [day-36-async-hnsw.md](daily-log/day-36-async-hnsw.md)
 - [day-43-streaming-cursors.md](daily-log/day-43-streaming-cursors.md)
 - [production-gaps.md](production-gaps.md): production se pehle ki list aur har item ka status.
 - [benchmark.md](benchmark.md): Day 28 benchmark numbers aur unki vyakhya.
@@ -113,6 +114,7 @@ Repo ki har file ka kaam [../FILES.md](../FILES.md) mein hai. Har din ke test co
 - [0027-peer-port-membership.md](decisions/0027-peer-port-membership.md): peer port, mTLS, dynamic membership.
 - [0028-group-commit.md](decisions/0028-group-commit.md): group commit, Raft apply batching.
 - [0029-streaming-cursors.md](decisions/0029-streaming-cursors.md): lazy pipeline, streaming, cursors.
+- [0030-async-ann-indexing.md](decisions/0030-async-ann-indexing.md): index log, background indexer, delta search.
 
 ## Likhne ke niyam
 - Har naye kaam ke saath uska doc update karo (setup, daily-log, ya decision).
