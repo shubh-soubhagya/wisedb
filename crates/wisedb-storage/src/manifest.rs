@@ -648,6 +648,7 @@ mod tests {
         assert_eq!((again.min_log, again.next_file_id), (3, 10));
         // Legacy file ab stub hai: purana decoder ise khaali state nahi, error maanta hai.
         let stub = fs::read(dir.path().join("MANIFEST")).unwrap();
+        assert_eq!(stub, version_frame(), "MANIFEST stub nahi bana");
         assert!(VersionEdit::decode(&stub[HEADER_LEN..]).is_err());
     }
 

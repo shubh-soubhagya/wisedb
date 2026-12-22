@@ -1240,16 +1240,20 @@ fn drop_abandons_a_throttled_compaction() {
     };
     {
         let db = open(&dir, options);
-        load_two_tables(&db);
+        // Har value 100 KB: limiter ka ek hi intezaar ~100 s ka, merge loop ka apna shutdown check wahan nahi pahunchta.
+        for t in 0..2 {
+            db.put(b(&format!("bada{t}")), Bytes::from(vec![b'x'; 100_000]))
+                .unwrap();
+            db.flush().unwrap();
+        }
         wait_until("compaction shuru", || db.metrics().compaction_bytes > 0);
         let started = Instant::now();
         drop(db);
-        // Poori compaction ~200 s leti.
         assert!(started.elapsed() < Duration::from_secs(60));
     }
     assert_eq!(files(dir.path(), "sst").len(), 2);
     let db = open(&dir, no_flush());
-    assert_eq!(live_scan(&db).len(), 1000);
+    assert_eq!(live_scan(&db).len(), 2);
 }
 
 #[test]
@@ -1286,7 +1290,11 @@ fn unsafe_compaction_jobs_are_refused() {
             })
         }
     }
-    let newest_l0_only: fn(&PickInput<'_>) -> Vec<u64> = |i| vec![i.levels[0][0].id];
+    // Naya L0 + saari L1: L1 wali shart poori hai, sirf L0 ka kram galat hai.
+    let newest_l0_only: fn(&PickInput<'_>) -> Vec<u64> = |i| {
+        let l1 = i.levels[1].iter().map(|t| t.id);
+        std::iter::once(i.levels[0][0].id).chain(l1).collect()
+    };
     let l0_without_l1: fn(&PickInput<'_>) -> Vec<u64> =
         |i| i.levels[0].iter().map(|t| t.id).collect();
     for bad in [newest_l0_only, l0_without_l1] {
