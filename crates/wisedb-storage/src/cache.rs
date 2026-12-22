@@ -11,7 +11,7 @@
 //! - Capacity bytes mein. Ek block poori capacity se bada ho to cache nahi hota.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// Shards ki ginti (2 ki power; shard = hash ke neeche ke bits).
@@ -64,7 +64,11 @@ impl Shard {
                 tick: self.tick,
             },
         );
-        // Jagah kam ho to sabse purani entries nikaalo.
+        self.evict(capacity);
+    }
+
+    // Jagah kam ho to sabse purani entries nikaalo (insert aur capacity ghatane, dono par).
+    fn evict(&mut self, capacity: usize) {
         while self.bytes > capacity {
             let Some((_, oldest)) = self.order.pop_first() else {
                 break;
@@ -79,8 +83,8 @@ impl Shard {
 /// Sharded LRU block cache. `Arc` mein rakh kar saari SSTables ke beech baanto.
 pub struct BlockCache {
     shards: Vec<Mutex<Shard>>,
-    // Har shard ki capacity (bytes).
-    shard_capacity: usize,
+    // Har shard ki capacity (bytes). Atomic: memory dabav mein chalte-chalte ghatti/badhti hai (Day 44).
+    shard_capacity: AtomicUsize,
     hits: AtomicU64,
     misses: AtomicU64,
 }
@@ -99,7 +103,7 @@ impl BlockCache {
     pub fn new(capacity_bytes: usize) -> Self {
         Self {
             shards: (0..SHARDS).map(|_| Mutex::new(Shard::default())).collect(),
-            shard_capacity: capacity_bytes / SHARDS,
+            shard_capacity: AtomicUsize::new(capacity_bytes / SHARDS),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
         }
@@ -131,10 +135,30 @@ impl BlockCache {
 
     /// Block cache mein rakho (zaroorat par purane nikaal kar).
     pub fn insert(&self, table: u64, index: usize, data: Arc<Vec<u8>>) {
-        self.shard((table, index))
+        let mut shard = self
+            .shard((table, index))
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert((table, index), data, self.shard_capacity);
+            .unwrap_or_else(PoisonError::into_inner);
+        // Capacity lock ke ANDAR padho: warna shrink ke saath race mein purani badi capacity se bhar sakta tha.
+        let capacity = self.shard_capacity.load(Ordering::Relaxed);
+        shard.insert((table, index), data, capacity);
+    }
+
+    /// Capacity badlo (bytes). Ghatane par extra entries turant nikalti hain; 0 = kuch cache nahi.
+    pub fn set_capacity(&self, capacity_bytes: usize) {
+        let per_shard = capacity_bytes / SHARDS;
+        // Pehle naya number, phir har shard saaf: beech ke inserts bhi naya number hi dekhte hain.
+        self.shard_capacity.store(per_shard, Ordering::Relaxed);
+        for s in &self.shards {
+            s.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .evict(per_shard);
+        }
+    }
+
+    /// Abhi ki capacity (bytes).
+    pub fn capacity(&self) -> usize {
+        self.shard_capacity.load(Ordering::Relaxed) * SHARDS
     }
 
     /// Cache hits ki ginti.
@@ -213,6 +237,23 @@ mod tests {
         cache.insert(1, 0, block(1000, 0));
         assert!(cache.get(1, 0).is_none());
         assert_eq!(cache.size_bytes(), 0);
+    }
+
+    // Day 44: capacity ghatane par cache turant chhota; wapas badhane par phir bharta hai.
+    #[test]
+    fn shrinking_capacity_evicts_and_growing_restores() {
+        let cache = BlockCache::new(1 << 20);
+        for i in 0..64 {
+            cache.insert(1, i, block(1000, 0));
+        }
+        let full = cache.size_bytes();
+        cache.set_capacity(16 * 1000);
+        assert!(cache.size_bytes() <= 16 * 1000 && cache.size_bytes() < full);
+        cache.set_capacity(0);
+        assert_eq!(cache.size_bytes(), 0);
+        cache.set_capacity(1 << 20);
+        cache.insert(1, 0, block(1000, 0));
+        assert_eq!(cache.size_bytes(), 1000);
     }
 
     // Same key dobara insert: bytes double-count na hon.
