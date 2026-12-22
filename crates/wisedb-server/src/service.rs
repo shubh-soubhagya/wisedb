@@ -15,9 +15,10 @@ use crate::pb::wise_db_server::WiseDb;
 use crate::pb::{
     self, CloseCursorRequest, CloseCursorResponse, CursorResponse, ErrorCode, ExecuteRequest,
     ExecuteResponse, FetchMoreRequest, OpenCursorRequest, OpenSessionRequest, OpenSessionResponse,
-    ResultChunk,
+    PrepareRequest, PrepareResponse, ResultChunk,
 };
 use crate::sessions::{Reapable, SessionLimits, SessionTable};
+use crate::statement::{resolve, StmtInput};
 use crate::stream::{cursor_fetch, cursor_open, cursor_response, Emitter};
 
 // Local mode ka session: std Mutex ke andar exec `Session`.
@@ -201,12 +202,12 @@ fn run_text(
     lang: &Language,
     exec: &Executor,
     session: &mut Session,
-    text: &str,
+    input: &StmtInput,
     consistency: Option<Consistency>,
 ) -> ExecuteResponse {
-    let ops = match lang.parse_script(text) {
+    let ops = match resolve(lang, &mut session.prepared, input) {
         Ok(ops) => ops,
-        Err(e) => return error_response(vec![], e.to_string(), ErrorCode::Invalid),
+        Err((msg, code)) => return error_response(vec![], msg, code),
     };
     let mut results = Vec::with_capacity(ops.len() + 1);
     let mut all = Vec::with_capacity(ops.len() + 1);
@@ -276,7 +277,16 @@ impl WiseDb for WiseDbService {
         };
         if let Some(cluster) = &self.cluster {
             let resp = cluster
-                .run_text(&req.session_id, &req.text, consistency, admin)
+                .run_text(
+                    &req.session_id,
+                    &StmtInput {
+                        text: req.text,
+                        statement_id: req.statement_id,
+                        params: req.params,
+                    },
+                    consistency,
+                    admin,
+                )
                 .await;
             drop(admission);
             return Ok(Response::new(resp));
@@ -291,6 +301,11 @@ impl WiseDb for WiseDbService {
                 .ok_or_else(|| Status::not_found("session nahi mila ya expire ho gaya"))?
         };
         let (lang, exec) = (Arc::clone(&self.lang), Arc::clone(&self.exec));
+        let input = StmtInput {
+            text: req.text,
+            statement_id: req.statement_id,
+            params: req.params,
+        };
         let timeout = self.cfg.request_timeout;
         let max_rows = self.cfg.max_result_rows;
         // Executor sync aur blocking (disk) hai: tokio worker ko na rokne ke liye alag thread.
@@ -302,7 +317,7 @@ impl WiseDb for WiseDbService {
                 deadline: Some(Instant::now() + timeout),
                 max_rows: Some(max_rows),
             };
-            let resp = run_text(&lang, &exec, &mut s, &req.text, consistency);
+            let resp = run_text(&lang, &exec, &mut s, &input, consistency);
             s.limits = ExecLimits::default();
             resp
         });
@@ -317,6 +332,50 @@ impl WiseDb for WiseDbService {
                 "request ka waqt nikal gaya (kaam peeche poora ho sakta hai)",
             )),
         }
+    }
+
+    async fn prepare(
+        &self,
+        request: Request<PrepareRequest>,
+    ) -> Result<Response<PrepareResponse>, Status> {
+        let req = request.into_inner();
+        let admission = self.gate.admit()?;
+        if let Some(why) = self.fatal() {
+            return Err(Status::unavailable(format!(
+                "node fail-stop mein hai: {why}"
+            )));
+        }
+        if req.session_id.is_empty() {
+            return Err(Status::invalid_argument(
+                "Prepare ke liye named session chahiye (OpenSession)",
+            ));
+        }
+        let max = self.cfg.max_prepared;
+        let gone = || Status::not_found("session nahi mila ya expire ho gaya");
+        // Parse pehle, lock baad mein: galat text session ko nahi rokta.
+        let prepared = self
+            .lang
+            .prepare(&req.text)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let param_count = u32::try_from(prepared.param_count())
+            .map_err(|_| Status::invalid_argument("bahut params"))?;
+        let statement_id = match &self.cluster {
+            Some(c) => c
+                .prepare(&req.session_id, prepared, max)
+                .await
+                .ok_or_else(gone)?,
+            None => {
+                let session = self.sessions.get(&req.session_id).ok_or_else(gone)?;
+                tokio::task::spawn_blocking(move || lock(&session).prepared.insert(prepared, max))
+                    .await
+                    .map_err(|e| Status::internal(format!("worker fail: {e}")))?
+            }
+        };
+        drop(admission);
+        Ok(Response::new(PrepareResponse {
+            statement_id,
+            param_count,
+        }))
     }
 
     async fn open_session(
@@ -365,7 +424,17 @@ impl WiseDb for WiseDbService {
             tokio::spawn(async move {
                 let _admission = admission;
                 cluster
-                    .stream_text(&req.session_id, &req.text, consistency, admin, tx)
+                    .stream_text(
+                        &req.session_id,
+                        &StmtInput {
+                            text: req.text,
+                            statement_id: req.statement_id,
+                            params: req.params,
+                        },
+                        consistency,
+                        admin,
+                        tx,
+                    )
                     .await;
             });
             return Ok(Response::new(out));
@@ -381,15 +450,20 @@ impl WiseDb for WiseDbService {
         // Executor sync aur blocking hai: scan alag thread par, chunks channel se.
         tokio::task::spawn_blocking(move || {
             let _admission = admission;
-            let ops = match lang.parse_script(&req.text) {
+            let input = StmtInput {
+                text: req.text,
+                statement_id: req.statement_id,
+                params: req.params,
+            };
+            let mut s = lock(&session);
+            let ops = match resolve(&lang, &mut s.prepared, &input) {
                 Ok(o) => o,
-                Err(e) => {
-                    Emitter::new(tx, st.idle, 0).error(0, e.to_string(), ErrorCode::Invalid, None);
+                Err((msg, code)) => {
+                    Emitter::new(tx, st.idle, 0).error(0, msg, code, None);
                     return;
                 }
             };
             let em = Emitter::new(tx, st.idle, ops.len());
-            let mut s = lock(&session);
             // Streaming mein max_rows nahi (bade nateeje hi iska maqsad hain); poore stream par deadline.
             s.limits = ExecLimits {
                 deadline: Some(Instant::now() + st.timeout),
@@ -444,9 +518,14 @@ impl WiseDb for WiseDbService {
                 ErrorCode::Invalid,
             )));
         }
+        let input = StmtInput {
+            text: req.text,
+            statement_id: req.statement_id,
+            params: req.params,
+        };
         if let Some(cluster) = &self.cluster {
             let resp = cluster
-                .open_cursor(&req.session_id, &req.text, consistency, req.first_rows)
+                .open_cursor(&req.session_id, &input, consistency, req.first_rows)
                 .await;
             drop(admission);
             return Ok(Response::new(resp));
@@ -460,17 +539,14 @@ impl WiseDb for WiseDbService {
             Arc::clone(&self.exec),
             self.cfg.stream,
         );
+        let first_rows = req.first_rows;
         let resp = tokio::task::spawn_blocking(move || {
             let _admission = admission;
             let mut s = lock(&session);
-            cursor_response(cursor_open(
-                &exec,
-                &lang,
-                &mut s,
-                &req.text,
-                req.first_rows,
-                &st,
-            ))
+            cursor_response(
+                resolve(&lang, &mut s.prepared, &input)
+                    .and_then(|ops| cursor_open(&exec, &mut s, ops, first_rows, &st)),
+            )
         })
         .await
         .map_err(|e| Status::internal(format!("worker fail: {e}")))?;

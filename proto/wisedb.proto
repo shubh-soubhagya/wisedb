@@ -16,6 +16,9 @@ service WiseDb {
   rpc OpenCursor (OpenCursorRequest) returns (CursorResponse);
   rpc FetchMore (FetchMoreRequest) returns (CursorResponse);
   rpc CloseCursor (CloseCursorRequest) returns (CloseCursorResponse);
+  // Statement ek baar tayyar karo (sirf named session): baad mein `statement_id` + `params` bhejo. Values binary jaati hain,
+  // text mein jodi nahi jaati, isliye injection mumkin nahi.
+  rpc Prepare (PrepareRequest) returns (PrepareResponse);
 }
 
 // Alag peer port par chalne wali service: nodes ke beech Raft aur cluster admin. Client port par ye RPC hain hi nahi.
@@ -124,6 +127,20 @@ message ExecuteRequest {
   string text = 2;
   // DEFAULT = session ka jo level ho, wahi.
   Consistency consistency = 3;
+  // `Prepare` se mila id (tab `text` khaali). 0 = `text` chalao.
+  uint64 statement_id = 4;
+  // Param values, markers ke order mein. `statement_id` ke bina bhi chalte hain (text + params ek saath).
+  repeated Value params = 5;
+}
+
+message PrepareRequest {
+  string session_id = 1;
+  string text = 2;
+}
+
+message PrepareResponse {
+  uint64 statement_id = 1;
+  uint32 param_count = 2;
 }
 
 message ExecuteResponse {
@@ -194,6 +211,9 @@ message OpenCursorRequest {
   Consistency consistency = 3;
   // 0 = sirf kholo; > 0 = pehle itni rows bhi lautao.
   uint32 first_rows = 4;
+  // `ExecuteRequest` jaise.
+  uint64 statement_id = 5;
+  repeated Value params = 6;
 }
 
 message FetchMoreRequest {

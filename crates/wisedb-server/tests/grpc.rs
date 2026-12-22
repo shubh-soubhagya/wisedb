@@ -58,6 +58,7 @@ async fn exec(c: &mut WiseDbClient<Channel>, session: &str, text: &str) -> Execu
         session_id: session.into(),
         text: text.into(),
         consistency: Consistency::Default as i32,
+        ..Default::default()
     })
     .await
     .unwrap()
@@ -83,6 +84,7 @@ async fn try_exec(
         session_id: session.into(),
         text: text.into(),
         consistency: Consistency::Default as i32,
+        ..Default::default()
     })
     .await
     .map(|r| r.into_inner())
@@ -225,6 +227,7 @@ async fn consistency_field_is_accepted_and_hidden() {
             session_id: String::new(),
             text: "kw_kvput 'k' 'v';".into(),
             consistency: Consistency::Eventual as i32,
+            ..Default::default()
         })
         .await
         .unwrap()
@@ -237,6 +240,7 @@ async fn consistency_field_is_accepted_and_hidden() {
             session_id: String::new(),
             text: String::new(),
             consistency: 99,
+            ..Default::default()
         })
         .await;
     assert!(bad.is_err());

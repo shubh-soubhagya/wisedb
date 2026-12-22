@@ -1,6 +1,6 @@
 //! Session: ek client ka halat (khuli transaction, consistency level) aur `QueryResult`.
 
-use wisedb_lang::Consistency;
+use wisedb_lang::{Consistency, PreparedCache};
 use wisedb_model::{Datum, ModelTxn};
 
 use crate::stream::Cursor;
@@ -16,6 +16,8 @@ pub struct Session {
     pub(crate) txn_started: Option<std::time::Instant>,
     /// Is session ke statements par seemayein (server har request par lagata hai).
     pub limits: ExecLimits,
+    /// Is session ke prepared statements (`Prepare` RPC). Session girne par saath girte hain.
+    pub prepared: PreparedCache,
     // Khule cursors (id -> cursor). Session girne (idle TTL) par saare cursors saath girte hain: snapshot chhoot jaate hain.
     cursors: std::collections::HashMap<u64, Cursor>,
     // Agla cursor id (is session ke andar unique).

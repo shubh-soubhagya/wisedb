@@ -260,6 +260,7 @@ async fn exec_as(
             session_id: session.into(),
             text: text.into(),
             consistency: 0,
+            ..Default::default()
         });
         attach(&mut req, c.token.as_deref()).unwrap();
         attach_admin(&mut req, admin).unwrap();
@@ -303,6 +304,7 @@ async fn find_leader(c: &Cluster) -> String {
                         session_id: String::new(),
                         text: "kw_get id kw_from t;".into(),
                         consistency: 0,
+                        ..Default::default()
                     },
                 ))
                 .await;
@@ -368,6 +370,7 @@ async fn writes_go_through_raft_and_reads_follow_the_rules() {
                     session_id: "".into(),
                     text: "kw_get id kw_from t;".into(),
                     consistency: wisedb_server::pb::Consistency::Eventual as i32,
+                    ..Default::default()
                 })
                 .await
                 .unwrap()
@@ -393,6 +396,7 @@ async fn writes_go_through_raft_and_reads_follow_the_rules() {
                 session_id: "".into(),
                 text: "kw_get id kw_from t;".into(),
                 consistency: 0,
+                ..Default::default()
             })
             .await
             .unwrap()
@@ -422,6 +426,7 @@ async fn transaction_is_one_atomic_replicated_command() {
                 session_id: tx.clone(),
                 text: "kw_begin;".into(),
                 consistency: 0,
+                ..Default::default()
             },
         ))
         .await
@@ -437,6 +442,7 @@ async fn transaction_is_one_atomic_replicated_command() {
                 session_id: tx.clone(),
                 text: text.into(),
                 consistency: 0,
+                ..Default::default()
             },
         )
     };
@@ -491,6 +497,7 @@ async fn cluster_with_auth_forms_and_serves_only_authenticated_clients() {
                 session_id: String::new(),
                 text: "kw_get id kw_from t;".into(),
                 consistency: 0,
+                ..Default::default()
             })
             .await
             .unwrap_err();
@@ -540,6 +547,7 @@ async fn local_ids(c: &Cluster, addr: &str) -> Vec<i64> {
         session_id: String::new(),
         text: "kw_get id kw_from t;".into(),
         consistency: wisedb_server::pb::Consistency::Eventual as i32,
+        ..Default::default()
     });
     attach(&mut req, c.token.as_deref()).unwrap();
     let r = connect(addr, c.ca_pem.as_deref())
@@ -803,6 +811,7 @@ async fn stream_from(
                 session_id: session.into(),
                 text: text.into(),
                 consistency: level,
+                ..Default::default()
             },
         ))
         .await
@@ -882,6 +891,7 @@ async fn streaming_and_cursors_follow_the_cluster_read_rules() {
         text: "kw_get id kw_from t;".into(),
         consistency: 0,
         first_rows: 10,
+        ..Default::default()
     };
     let first = client
         .open_cursor(open(&session))
@@ -920,4 +930,41 @@ async fn streaming_and_cursors_follow_the_cluster_read_rules() {
         .into_inner();
     assert_eq!(r.code, ErrorCode::NotLeader as i32, "{}", r.error);
     assert_eq!(r.leader_addr, leader);
+}
+
+// Prepared statement cluster mein: write Raft se (bound `Op` propose hota hai), follower redirect deta hai.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn prepared_statements_replicate_through_raft() {
+    let c = start(3).await;
+    let r = exec(&c, 0, "", "kw_make kw_tbl t ( id t_int ) kw_key ( id );").await;
+    assert!(r.error.is_empty(), "{}", r.error);
+    let leader = find_leader(&c).await;
+    let follower = c.addrs.iter().find(|a| **a != leader).unwrap().clone();
+    for (addr, want) in [(&leader, ErrorCode::Ok), (&follower, ErrorCode::NotLeader)] {
+        let session = open_session_on(&c, addr).await;
+        let mut client = connect(addr, c.ca_pem.as_deref()).await;
+        let id = client
+            .prepare(wisedb_server::pb::PrepareRequest {
+                session_id: session.clone(),
+                text: "kw_put t ( id ) kw_rows (kw_arg)".into(),
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .statement_id;
+        let resp = client
+            .execute(ExecuteRequest {
+                session_id: session,
+                statement_id: id,
+                params: vec![wisedb_server::convert::datum_to_pb(
+                    &wisedb_model::Datum::Int(7),
+                )],
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.code, want as i32, "{}", resp.error);
+    }
+    assert_eq!(rows(&exec(&c, 0, "", "kw_get id kw_from t;").await), 1);
 }

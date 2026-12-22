@@ -24,7 +24,7 @@ use wisedb_server::{
 use wisedb_storage::MvccDb;
 use wisedb_txn::TxnManager;
 
-const USAGE: &str = "use: wisedb-server --data <dir> [--addr 127.0.0.1:7878] [--lang <file.lang.toml>] [--id N --peer-addr host:port (--peers 1=peer#client,2=peer#client,... | --join <leader-peer-addr>)] [--peer-tls-cert <pem> --peer-tls-key <pem> --peer-tls-ca <pem>] [--apply-sync batch|every] [--session-idle-secs 300] [--txn-max-secs 300] [--auth-token-file <file>] [--admin-token-file <file>] [--insecure] [--tls-cert <pem> --tls-key <pem>] [--request-timeout-secs 30] [--max-result-rows 100000] [--max-inflight 256] [--drain-secs 10] [--ann-max-delta 1000]";
+const USAGE: &str = "use: wisedb-server --data <dir> [--addr 127.0.0.1:7878] [--lang <file.lang.toml>] [--id N --peer-addr host:port (--peers 1=peer#client,2=peer#client,... | --join <leader-peer-addr>)] [--peer-tls-cert <pem> --peer-tls-key <pem> --peer-tls-ca <pem>] [--apply-sync batch|every] [--session-idle-secs 300] [--txn-max-secs 300] [--auth-token-file <file>] [--admin-token-file <file>] [--insecure] [--tls-cert <pem> --tls-key <pem>] [--request-timeout-secs 30] [--max-result-rows 100000] [--max-inflight 256] [--max-prepared 256] [--drain-secs 10] [--ann-max-delta 1000]";
 
 // Chhota flag parser (bahari crate ki zaroorat nahi): `--naam value` jodiyan.
 fn arg(args: &[String], name: &str) -> Option<String> {
@@ -285,6 +285,7 @@ fn run() -> Result<(), String> {
         request_timeout: secs("--request-timeout-secs", 30)?,
         max_result_rows: count("--max-result-rows", 100_000)?,
         // Ek saath chalte Execute: isse zyada par turant RESOURCE_EXHAUSTED.
+        max_prepared: count("--max-prepared", 256)?,
         max_inflight: count("--max-inflight", 256)?,
         // Streaming: chunk ka size, channel ki gehrai (backpressure), poore stream ka waqt, dheema client ka sabr, cursors.
         stream: StreamConfig {

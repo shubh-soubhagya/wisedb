@@ -159,6 +159,7 @@ async fn try_exec(
         session_id: session.into(),
         text: text.into(),
         consistency: consistency as i32,
+        ..Default::default()
     })
     .await
     .map(|r| r.into_inner())
