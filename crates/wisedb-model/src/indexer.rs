@@ -105,6 +105,8 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 pub(crate) struct Slot {
     dim: OnceLock<usize>,
     pub(crate) graph: OnceLock<RwLock<AnnIndex>>,
+    // Graph ki RAM ka aakhri andaaza: memory accounting ko graph lock na lena pade (Day 44).
+    bytes: AtomicUsize,
     // Build, apply aur trim ek waqt mein ek.
     maint: Mutex<Maint>,
     backlog: Mutex<Backlog>,
@@ -132,6 +134,7 @@ impl Slot {
         Self {
             dim: OnceLock::new(),
             graph: OnceLock::new(),
+            bytes: AtomicUsize::new(0),
             maint: Mutex::new(Maint::default()),
             backlog: Mutex::new(Backlog::default()),
         }
@@ -237,6 +240,7 @@ impl Indexer {
                 let ix = self.build(vc)?;
                 // `maint` lock ke andar aur abhi khaali tha: set fail nahi ho sakta.
                 let _ = slot.dim.set(usize::from(vc.dim));
+                slot.bytes.store(ix.memory_bytes(), Ordering::Relaxed);
                 let _ = slot.graph.set(RwLock::new(ix));
             }
         }
@@ -282,6 +286,14 @@ impl Indexer {
     pub(crate) fn len(&self, id: u32) -> Option<usize> {
         let slot = rd(&self.indexes).get(&id).cloned()?;
         slot.graph.get().map(|g| rd(g).len())
+    }
+
+    // Saare graphs ke bytes ka jod (drop hue index ka slot map se nikal chuka hota hai).
+    pub(crate) fn memory_bytes(&self) -> usize {
+        rd(&self.indexes)
+            .values()
+            .map(|s| s.bytes.load(Ordering::Relaxed))
+            .sum()
     }
 
     pub(crate) fn note_search_wait(&self, waited: Duration) {
@@ -470,6 +482,8 @@ impl Indexer {
         {
             let mut g = wr(graph);
             g.indexed_ts = g.indexed_ts.max(indexed);
+            // Is batch ke naye nodes memory ginti mein.
+            slot.bytes.store(g.memory_bytes(), Ordering::Relaxed);
         }
         slot.drain_backlog(indexed);
         maint.untrimmed += batch.len();

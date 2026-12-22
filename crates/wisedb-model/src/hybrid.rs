@@ -11,6 +11,8 @@
 
 use std::collections::HashSet;
 
+use wisedb_storage::WorkMem;
+
 use crate::ann::{vector_col, ModelTxn};
 use crate::datum::Datum;
 use crate::encoding::{decode_key, encode_key};
@@ -88,6 +90,11 @@ pub struct HybridResult {
     pub matched: Option<usize>,
 }
 
+// Ek candidate key ki RAM: bytes + `Vec` header (+ score).
+fn key_bytes(k: &[u8]) -> usize {
+    k.len() + std::mem::size_of::<Vec<u8>>() + std::mem::size_of::<f32>()
+}
+
 impl ModelTxn {
     /// Filter + vector search. `column` vector column hai, `k` kitne nateeje. Dekho module docs.
     pub fn hybrid_search(
@@ -98,6 +105,29 @@ impl ModelTxn {
         k: usize,
         filter: &Filter,
         opts: &HybridOptions,
+    ) -> Result<HybridResult> {
+        self.hybrid_search_bounded(
+            schema,
+            column,
+            query,
+            k,
+            filter,
+            opts,
+            &mut WorkMem::unlimited(),
+        )
+    }
+
+    /// `hybrid_search`, par candidate buffers `work` mein gine jaate hain (seema paar par `ModelError::WorkMem`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn hybrid_search_bounded(
+        &self,
+        schema: &TableSchema,
+        column: &str,
+        query: &[f32],
+        k: usize,
+        filter: &Filter,
+        opts: &HybridOptions,
+        work: &mut WorkMem,
     ) -> Result<HybridResult> {
         let vc = vector_col(schema, column, query)?;
         // Matching pks (encoded, dedupe, sorted).
@@ -122,6 +152,10 @@ impl ModelTxn {
             v.dedup();
             v
         });
+        // Matching set (dedupe ke baad) work_mem mein.
+        for pk in matching.iter().flatten() {
+            work.charge(key_bytes(pk))?;
+        }
         let matched = matching.as_ref().map(Vec::len);
         let strategy = match (opts.strategy, &matching) {
             (HybridStrategy::Auto, Some(m)) if m.len() <= opts.prefilter_threshold => {
@@ -190,6 +224,10 @@ impl ModelTxn {
         };
         cand.sort();
         cand.dedup();
+        // Candidates aur unke scores (sort isi buffer par hota hai).
+        for pk in &cand {
+            work.charge(key_bytes(pk))?;
+        }
         // Verify + exact distance, snapshot se.
         let mut scored: Vec<(f32, Vec<u8>)> = Vec::with_capacity(cand.len());
         for pk in cand {
@@ -206,6 +244,7 @@ impl ModelTxn {
         for (d, pk) in scored {
             let pk = decode_key(&pk)?;
             if let Some(row) = ModelStore::get_row(&self.txn, schema, &pk)? {
+                work.charge(Datum::row_mem_bytes(&row))?;
                 hits.push(HybridHit { row, distance: d });
             }
         }
