@@ -4,7 +4,10 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use wisedb_storage::{MvccDb, Ts};
-use wisedb_txn::{Snapshot, SnapshotScan, Txn, TxnError, TxnManager, TxnResult, TxnStats};
+use wisedb_txn::{
+    CommitHandle, CommitMetrics, Snapshot, SnapshotScan, Txn, TxnError, TxnManager, TxnResult,
+    TxnStats,
+};
 
 #[test]
 fn txn_signatures_are_frozen() {
@@ -22,6 +25,12 @@ fn txn_signatures_are_frozen() {
     let _: fn(&mut Txn, &[u8]) -> TxnResult<()> = Txn::delete;
     let _: fn(Txn) -> TxnResult<Ts> = Txn::commit;
     let _: fn(Txn) = Txn::rollback;
+    // Day 39: pipelined commit (sirf naye items, purane signatures wahi).
+    let _: fn(Txn) -> TxnResult<CommitHandle> = Txn::commit_async;
+    let _: fn(&CommitHandle) -> Ts = CommitHandle::ts;
+    let _: fn(CommitHandle) -> TxnResult<Ts> = CommitHandle::wait;
+    let _: fn(&Arc<TxnManager>, Ts) -> Txn = TxnManager::begin_after;
+    let _: fn(&TxnManager) -> CommitMetrics = TxnManager::commit_metrics;
 
     let _: fn(&Snapshot) -> Ts = Snapshot::read_ts;
     let _: fn(&Snapshot, &[u8]) -> TxnResult<Option<Bytes>> = Snapshot::get;

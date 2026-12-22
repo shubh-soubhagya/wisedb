@@ -382,8 +382,18 @@ impl Inner {
         Ok(guard)
     }
 
-    // Ek record likho: backpressure -> WAL -> MemTable -> (bhar gaya to) rotate.
+    // Ek record likho aur (EveryWrite mein) durable hone tak ruko.
     fn write(&self, record: &WalRecord) -> Result<()> {
+        let seq = self.append(record)?;
+        if self.options.sync_mode == SyncMode::EveryWrite {
+            self.wait_durable(seq)?;
+        }
+        Ok(())
+    }
+
+    // Append hissa: backpressure -> WAL -> MemTable -> (bhar gaya to) rotate. EveryWrite mein fsync ka intezaar NAHI:
+    // lautaya hua `seq` `wait_durable` ko do (commit pipeline isi se kai commits ek fsync mein daalta hai).
+    fn append(&self, record: &WalRecord) -> Result<u64> {
         let mut ws = self.lock_write()?;
         // Flush bahut peeche ho to yahin ruko, warna memory badhti jaayegi.
         loop {
@@ -421,12 +431,9 @@ impl Inner {
                 self.set_error(&e);
             }
         }
-        // Lock chhodo (doosre writers likh sakein) aur phir durable hone ka intezaar.
+        // Lock chhodo (doosre writers likh sakein); durable hone ka intezaar caller ka kaam hai.
         drop(ws);
-        if group_commit {
-            self.wait_durable(seq)?;
-        }
-        Ok(())
+        Ok(seq)
     }
 
     fn lock_group(&self) -> MutexGuard<'_, Group> {
@@ -1097,6 +1104,37 @@ impl Db {
     pub fn sync(&self) -> Result<()> {
         let mut ws = self.inner.lock_write()?;
         self.inner.drain(&mut ws)
+    }
+
+    /// `write_batch` jaisa, par `SyncMode::EveryWrite` mein fsync ka intezaar kiye bina lautta hai. Lautaya hua ticket
+    /// [`Db::wait_durable`] ko do. Tab tak data MemTable mein (padha ja sakta hai) hai par disk par pakka NAHI: caller use
+    /// ack na kare. Khaali batch par ticket `0` (hamesha durable).
+    pub fn write_batch_deferred(&self, batch: WriteBatch) -> Result<u64> {
+        // Khaali batch: kuch likhna nahi, to intezaar bhi nahi.
+        if batch.is_empty() {
+            return Ok(0);
+        }
+        Metrics::inc(&self.inner.ctx.metrics.batches);
+        Metrics::add(&self.inner.ctx.metrics.batch_ops, batch.len() as u64);
+        self.inner.append(&WalRecord::Batch(batch))
+    }
+
+    /// `ticket` tak ke saare records disk par pakke hone tak ruko (zaroorat ho to khud fsync leader bano; ek fsync tab
+    /// tak ke saare pending records le jaata hai). `EveryWrite` ke alawa modes mein turant lautta hai.
+    pub fn wait_durable(&self, ticket: u64) -> Result<()> {
+        // EveryN / OsDecides mein ack ka wada fsync par nahi tika.
+        if self.inner.options.sync_mode != SyncMode::EveryWrite {
+            return Ok(());
+        }
+        self.inner.wait_durable(ticket)
+    }
+
+    /// Is ticket tak ke records durable hain. `EveryWrite` ke alawa modes mein `u64::MAX` (intezaar ki cheez nahi).
+    pub fn durable_ticket(&self) -> u64 {
+        if self.inner.options.sync_mode != SyncMode::EveryWrite {
+            return u64::MAX;
+        }
+        self.inner.lock_group().synced
     }
 
     /// Active MemTable ko freeze karke SSTable mein flush karta hai aur flush hone tak ruka rehta hai.

@@ -5,11 +5,14 @@
 //! - `put` / `delete` sirf local buffer mein jaate hain; disk par kuch nahi.
 //! - `commit`: agar kisi aur transaction ne **meri likhi hui kisi key** ko mere `read_ts` ke baad commit kiya,
 //!   to [`TxnError::Conflict`] (client retry kare). Warna saari writes ek hi atomic batch mein, ek naye `commit_ts` par.
-//! - **Group commit (Day 35):** lock ke andar sirf conflict check, `commit_ts` baantna aur conflict history mein keys
-//!   daalna hota hai. Disk write (`write_batch_at`, fsync) lock ke **bahar** hoti hai, isliye kai threads ke commits storage
-//!   ke group commit mein ek fsync baant sakte hain. `last_committed` (naye readers ka `read_ts`) tab hi aage badhta hai jab
-//!   us ts tak ke **saare** commits durable ho chuke hon; aur `commit` tab tak nahi lautta jab tak uska ts `last_committed`
-//!   mein na aa jaye. Isse: commit order = ts order, koi reader aadha/chhed wala snapshot nahi dekhta.
+//! - **Sharded conflict check (Day 39):** conflict history 64 shards mein bati hai (key ke hash se). Commit sirf apni keys
+//!   ke shards (sorted order mein, deadlock nahi) lock karta hai; `commit_ts` un locks ke **andar** allot hota hai, isliye
+//!   ek hi key ke do commits ka order = unke ts ka order. Alag keys wale commits ek doosre ko nahi rokte.
+//! - **Pipelined commit (Day 35 + 39):** disk write locks ke **bahar** hoti hai. [`Txn::commit_async`] WAL mein append karke
+//!   turant [`CommitHandle`] deta hai; `wait()` durable hone par poora hota hai. Ek fsync tab tak ke saare pending commits
+//!   le jaata hai. `last_committed` (naye readers ka `read_ts`) tab hi aage badhta hai jab us ts tak ke **saare** commits
+//!   durable ho chuke hon (ring buffer + atomic, `pipeline` module); ack usse pehle nahi. Isse: commit order = ts order,
+//!   koi reader aadha/chhed wala snapshot nahi dekhta.
 //! - **Write fail ho to manager poisoned (fail-stop):** ek ts ka write fail hua to uske baad ke ts durable hokar bhi
 //!   `last_committed` us ts se aage nahi badh sakte (chhed). Isliye sab aage ke `commit` `Poisoned` dete hain; process restart par
 //!   storage se sahi state aati hai (dekho `docs/decisions/0028-group-commit.md`).
@@ -25,14 +28,22 @@
 //! # Seema
 //! Ek `MvccDb` par ek hi `TxnManager` banao (dusra manager ts aur conflicts ek doosre ke nahi dekhega).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::BTreeMap;
 use std::iter::Peekable;
 use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::Instant;
 
 use bytes::Bytes;
 use wisedb_storage::{MvccDb, MvccEngine, StorageError, Ts, WriteBatch};
+
+mod metrics;
+mod pipeline;
+
+pub use metrics::CommitMetrics;
+use metrics::Meters;
+use pipeline::{Prefix, Shards, DEFAULT_WINDOW};
 
 /// Is prefix wali keys WiseDB ke andar ki hain; user inhe nahi likh sakta.
 const RESERVED_PREFIX: &[u8] = b"\0wisedb\0";
@@ -66,64 +77,6 @@ pub type TxnResult<T> = std::result::Result<T, TxnError>;
 
 /// `Snapshot::scan` ka iterator.
 pub type SnapshotScan<'a> = Box<dyn Iterator<Item = TxnResult<(Bytes, Bytes)>> + 'a>;
-
-// Manager ki shared state (ek Mutex ke andar).
-#[derive(Debug)]
-struct State {
-    // Aakhri ts jo kisi commit ko baanta gaya (durable ho ya na ho).
-    last_allotted: u64,
-    // Aakhri ts jahan tak ke SAARE commits durable hain: naye readers ka `read_ts` yahi hai.
-    last_committed: u64,
-    // `last_committed` se aage ke ts jo durable ho chuke par beech mein koi chhota ts abhi pending hai.
-    durable: BTreeSet<u64>,
-    // `Some` = kisi commit ka write fail hua; ab koi commit nahi.
-    poisoned: Option<String>,
-    // Key -> uska aakhri commit ts (sirf wo jo kisi chalte transaction ke liye maayne rakh sakte hain).
-    recent: HashMap<Bytes, u64>,
-    // Commits ka log, ts ke order mein: pruning ke liye (key-by-key `recent` scan na karna pade).
-    log: VecDeque<(u64, Vec<Bytes>)>,
-    // Chalte transactions ke `read_ts` aur har ts par kitne.
-    active: BTreeMap<u64, usize>,
-}
-
-impl State {
-    // GC watermark: chalte transactions mein sabse purana read_ts; koi nahi to aakhri commit.
-    // Compaction isse purane (aur har key ke latest ke alawa) versions hata sakti hai, kyunki koi unhe dekhta nahi.
-    fn watermark(&self) -> u64 {
-        self.active
-            .keys()
-            .next()
-            .copied()
-            .unwrap_or(self.last_committed)
-    }
-
-    // Transaction khatam: active se hatao aur jo conflict history ab kisi ke kaam ki nahi use saaf karo.
-    fn finish(&mut self, read_ts: u64) {
-        if let Some(count) = self.active.get_mut(&read_ts) {
-            *count -= 1;
-            if *count == 0 {
-                self.active.remove(&read_ts);
-            }
-        }
-        // Commit sirf tab conflict banata hai jab uska ts kisi chalte transaction ke read_ts se bada ho.
-        // Isliye `<= sabse purana read_ts` wali history bekaar hai. Koi chalta nahi to saari.
-        let oldest = self.active.keys().next().copied().unwrap_or(u64::MAX);
-        while let Some((ts, _)) = self.log.front() {
-            if *ts > oldest {
-                break;
-            }
-            let Some((ts, keys)) = self.log.pop_front() else {
-                break;
-            };
-            for key in keys {
-                // Key kisi nayi commit se overwrite ho chuki ho to wo entry rehne do.
-                if self.recent.get(&key) == Some(&ts) {
-                    self.recent.remove(&key);
-                }
-            }
-        }
-    }
-}
 
 /// Transactions ke counters ki tasveer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -170,10 +123,26 @@ impl std::fmt::Debug for Hook {
 #[derive(Debug)]
 pub struct TxnManager {
     engine: Arc<MvccDb>,
-    state: Mutex<State>,
-    // `last_committed` aage badhne ya manager poison hone par jagao (commit apne ts ke durable-prefix mein aane ka intezaar karte hain).
-    durable_cv: Condvar,
+    // Chalte transactions ke `read_ts` aur har ts par kitne. Sirf begin/finish ise lete hain; conflict check nahi.
+    active: Mutex<BTreeMap<u64, usize>>,
+    // Conflict history, key-hash ke shards mein.
+    shards: Shards,
+    // Aakhri baanta hua ts (durable ho ya na ho).
+    last_allotted: AtomicU64,
+    // `upto` tak ke saare commits WAL + MemTable mein hain (fsync shayad baaki): pipelined client ka snapshot yahan tak.
+    applied: Prefix,
+    // `upto` tak ke saare commits durable hain: naye readers ka `read_ts` (= `last_committed`) yahi hai.
+    durable: Prefix,
+    // WAL ticket -> commit ts: append ho chuke par durable mark hona baaki. Yahi Mutex `progress` condvar ka bhi hai.
+    pending: Mutex<BTreeMap<u64, u64>>,
+    // Append hua, durable prefix aage badha, ya manager poison hua: intezaar karne walon ko jagao.
+    progress: Condvar,
+    // `Some` = kisi commit ka write fail hua; ab koi commit nahi.
+    poisoned: OnceLock<String>,
+    // Is ts tak ki conflict history kisi ke kaam ki nahi (monotonic): shards apni baari par isse saaf karte hain.
+    horizon: AtomicU64,
     counters: Counters,
+    meters: Meters,
     // Sirf tests: agla disk write fail karo / har write se pehle (ts ke saath) ek hook chalao (jaise ek ts ko rok kar
     // doosre ko aage nikalne dena).
     fail_next_write: AtomicBool,
@@ -182,9 +151,20 @@ pub struct TxnManager {
     before_write_hook: Mutex<Option<Hook>>,
 }
 
+// Poisoned Mutex se bhi andar ka data lo: har critical section data ko poori haalat mein chhodta hai.
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 impl TxnManager {
     /// `engine` par manager banata hai. Pichhla aakhri ts storage se padhta hai, isliye restart ke baad ts aage badhte hain.
     pub fn open(engine: Arc<MvccDb>) -> TxnResult<Arc<Self>> {
+        Self::open_with_window(engine, DEFAULT_WINDOW)
+    }
+
+    /// **Sirf tests:** `open`, par in-flight (allot hue, durable nahi) commits ki seema `window`. Stable API nahi.
+    #[doc(hidden)]
+    pub fn open_with_window(engine: Arc<MvccDb>, window: usize) -> TxnResult<Arc<Self>> {
         let last = match engine.get_at(LAST_TS_KEY, Ts(u64::MAX))? {
             None => 0,
             Some(bytes) => {
@@ -196,36 +176,58 @@ impl TxnManager {
         };
         Ok(Arc::new(Self {
             engine,
+            active: Mutex::new(BTreeMap::new()),
+            shards: Shards::new(),
+            last_allotted: AtomicU64::new(last),
+            applied: Prefix::new(last, window),
+            durable: Prefix::new(last, window),
+            pending: Mutex::new(BTreeMap::new()),
+            progress: Condvar::new(),
+            poisoned: OnceLock::new(),
+            horizon: AtomicU64::new(last),
             counters: Counters::default(),
-            durable_cv: Condvar::new(),
+            meters: Meters::default(),
             fail_next_write: AtomicBool::new(false),
             waiting: AtomicU64::new(0),
             before_write_hook: Mutex::new(None),
-            state: Mutex::new(State {
-                last_allotted: last,
-                durable: BTreeSet::new(),
-                poisoned: None,
-                last_committed: last,
-                recent: HashMap::new(),
-                log: VecDeque::new(),
-                active: BTreeMap::new(),
-            }),
         }))
-    }
-
-    // Poisoned lock se bhi state lete hain: state sirf write ke baad (jo fail nahi hota) badalti hai.
-    fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Naya transaction shuru karta hai. Snapshot = ab tak ke saare committed writes.
     pub fn begin(self: &Arc<Self>) -> Txn {
-        let mut state = self.lock();
+        self.begin_at(0)
+    }
+
+    /// Pipeline ke andar ka transaction: snapshot mein `after` ts tak ke commits bhi shaamil, chahe unka fsync abhi baaki
+    /// ho (apne hi `commit_async` ke writes dikhne chahiye). `after` = isi client ke pichhle [`CommitHandle::ts`].
+    ///
+    /// **Zimmedari caller ki:** is snapshot se padhi koi cheez client ko tab tak na do jab tak `after` wale handle ka
+    /// `wait()` safal na ho jaye. Commit ke liye ye khud safe hai: naye commit ka ack prefix rule se `after` ke baad hi
+    /// aata hai.
+    pub fn begin_after(self: &Arc<Self>, after: Ts) -> Txn {
+        // `after` se chhote kisi doosre thread ke commit abhi append ho rahe hon to unka intezaar (fsync ka nahi).
+        if self.applied.upto() < after.0 {
+            let mut pending = lock(&self.pending);
+            while self.applied.upto() < after.0 && self.poisoned.get().is_none() {
+                self.waiting.fetch_add(1, Ordering::SeqCst);
+                pending = self
+                    .progress
+                    .wait(pending)
+                    .unwrap_or_else(PoisonError::into_inner);
+                self.waiting.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        self.begin_at(after.0)
+    }
+
+    // `read_ts` = max(durable prefix, `after`); `after` sirf wahin tak jahan tak applied (poison par kam ho sakta hai).
+    fn begin_at(self: &Arc<Self>, after: u64) -> Txn {
         Counters::inc(&self.counters.begun);
-        let read_ts = state.last_committed;
-        *state.active.entry(read_ts).or_insert(0) += 1;
-        // Naya read_ts hamesha >= purana watermark (last_committed peeche nahi jaata), isliye watermark monotonic rehta hai.
-        self.engine.set_gc_watermark(Ts(state.watermark()));
+        let mut active = lock(&self.active);
+        let read_ts = self.durable.upto().max(after.min(self.applied.upto()));
+        *active.entry(read_ts).or_insert(0) += 1;
+        self.publish_horizon(&active);
+        drop(active);
         Txn {
             manager: Arc::clone(self),
             read_ts: Ts(read_ts),
@@ -233,6 +235,146 @@ impl TxnManager {
             logs: BTreeMap::new(),
             finished: false,
             deadline: None,
+        }
+    }
+
+    // GC watermark aur history horizon = min(sabse purana chalta read_ts, durable prefix). `durable` se upar kabhi nahi:
+    // warna `begin_after` wala akela txn watermark aage le jaata aur agle aam `begin` ke versions mit jaate.
+    // Caller `active` lock pakde hai, isliye watermark monotonic rehta hai.
+    fn publish_horizon(&self, active: &BTreeMap<u64, usize>) {
+        let durable = self.durable.upto();
+        let oldest = active.keys().next().map_or(durable, |&ts| ts.min(durable));
+        self.horizon.fetch_max(oldest, Ordering::SeqCst);
+        self.engine.set_gc_watermark(Ts(oldest));
+    }
+
+    // Transaction khatam: active se hatao aur watermark/horizon aage badhao.
+    fn finish(&self, read_ts: u64) {
+        let mut active = lock(&self.active);
+        if let Some(count) = active.get_mut(&read_ts) {
+            *count -= 1;
+            if *count == 0 {
+                active.remove(&read_ts);
+            }
+        }
+        self.publish_horizon(&active);
+    }
+
+    // Agla commit ts, ya `None` agar in-flight commits ki seema bhari hai (ring mein jagah nahi). Caller shard locks ke
+    // andar bulata hai; fail par ts kharch nahi hota, isliye chhed nahi banta. (`fetch_add` ka bounded roop.)
+    fn allot_ts(&self) -> Option<u64> {
+        let mut last = self.last_allotted.load(Ordering::SeqCst);
+        loop {
+            if last.saturating_sub(self.durable.upto()) >= self.durable.window() {
+                return None;
+            }
+            // CAS: beech mein kisi aur shard wale commit ne ts le liya ho to naye `last` se dobara.
+            match self.last_allotted.compare_exchange(
+                last,
+                last + 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return Some(last + 1),
+                Err(now) => last = now,
+            }
+        }
+    }
+
+    // Manager poison karo aur sab intezaar karne walon ko jagao.
+    fn poison(&self, why: &str) {
+        let _ = self.poisoned.set(why.to_string());
+        let _pending = lock(&self.pending);
+        self.progress.notify_all();
+    }
+
+    fn poisoned_error(&self) -> TxnError {
+        TxnError::Poisoned(self.poisoned.get().cloned().unwrap_or_default())
+    }
+
+    // Commit `ts` ka batch WAL mein `ticket` par pahunch gaya: applied mark karo aur durable hone ki line mein daalo.
+    fn register(&self, ticket: u64, ts: u64) {
+        self.applied.mark(ts);
+        let mut pending = lock(&self.pending);
+        pending.insert(ticket, ts);
+        self.progress.notify_all();
+        drop(pending);
+        // Fsync is beech kisi aur ne kar diya ho (ya mode fsync wala hai hi nahi) to abhi mark kar do.
+        self.advance();
+    }
+
+    // Jin tickets tak disk pakki ho chuki unke ts durable mark karo, chahe unke handle par abhi koi `wait` na kar raha
+    // ho: warna ek client jo 1000 handles lekar aakhri wale par ruke, khud hi atak jaata.
+    fn advance(&self) {
+        let synced = self.engine.inner().durable_ticket();
+        let mut ready = Vec::new();
+        {
+            let mut pending = lock(&self.pending);
+            while let Some(entry) = pending.first_entry() {
+                if *entry.key() > synced {
+                    break;
+                }
+                ready.push(entry.remove());
+            }
+        }
+        if ready.is_empty() {
+            return;
+        }
+        for ts in ready {
+            self.durable.mark(ts);
+        }
+        // Lock lekar notify: waiter ke "prefix dekho, phir wait" ke beech wakeup na khoye.
+        let _pending = lock(&self.pending);
+        self.progress.notify_all();
+    }
+
+    // `target` tak ke saare commits durable hone tak ruko. Zaroorat ho to khud fsync chalao (jis bhi handle ka ho).
+    fn await_durable(&self, target: u64) -> TxnResult<()> {
+        loop {
+            self.advance();
+            if self.durable.upto() >= target {
+                return Ok(());
+            }
+            let pending = lock(&self.pending);
+            if self.durable.upto() >= target {
+                continue;
+            }
+            // `target` tak ka koi commit append ho chuka par fsync baaki? Sabse bada ticket (chhote sab saath le jaata hai).
+            let need = pending
+                .iter()
+                .rev()
+                .find(|(_, &ts)| ts <= target)
+                .map(|(&ticket, &ts)| (ticket, ts));
+            match need {
+                Some((ticket, ts)) => {
+                    drop(pending);
+                    let started = Instant::now();
+                    let synced = self.engine.inner().wait_durable(ticket);
+                    self.meters.sync_wait(started.elapsed());
+                    if let Err(e) = synced {
+                        self.poison(&e.to_string());
+                        // Apna hi record tha to asli storage error, warna "poisoned".
+                        return Err(if ts == target {
+                            TxnError::Storage(e)
+                        } else {
+                            self.poisoned_error()
+                        });
+                    }
+                }
+                // Drive karne ko kuch nahi aur poisoned: `target` tak ka chhed kabhi nahi bharega.
+                // (Poison ki jaanch drive ke BAAD: fail hue ts se chhote, likhe ja chuke commits ab bhi ack hote hain.)
+                None if self.poisoned.get().is_some() => return Err(self.poisoned_error()),
+                None => {
+                    // Chhota ts abhi append (ya mark) ho raha hai: jagane ka intezaar.
+                    self.waiting.fetch_add(1, Ordering::SeqCst);
+                    let guard = self
+                        .progress
+                        .wait(pending)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    self.waiting.fetch_sub(1, Ordering::SeqCst);
+                    drop(guard);
+                }
+            }
         }
     }
 
@@ -259,9 +401,14 @@ impl TxnManager {
         }
     }
 
+    /// Commit pipeline ke counters: phase 1 latency, fsync wait, shard lock contention.
+    pub fn commit_metrics(&self) -> CommitMetrics {
+        self.meters.snapshot()
+    }
+
     /// Aakhri committed ts.
     pub fn last_committed(&self) -> Ts {
-        Ts(self.lock().last_committed)
+        Ts(self.durable.upto())
     }
 
     /// **Sirf tests:** agla disk write fail hoga (manager poisoned ho jayega). Stable API nahi.
@@ -273,13 +420,10 @@ impl TxnManager {
     /// **Sirf tests:** har commit ke disk write se pehle `hook(commit_ts)` chalta hai (ek ts ko rokne ke liye). Stable API nahi.
     #[doc(hidden)]
     pub fn set_before_write_hook(&self, hook: Option<Arc<dyn Fn(u64) + Send + Sync>>) {
-        *self
-            .before_write_hook
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = hook.map(Hook);
+        *lock(&self.before_write_hook) = hook.map(Hook);
     }
 
-    /// **Sirf tests:** abhi kitne commit apne se chhote ts ke durable hone ka intezaar kar rahe hain. Stable API nahi.
+    /// **Sirf tests:** abhi kitne commit (ya `begin_after`) apne se chhote ts ka intezaar kar rahe hain. Stable API nahi.
     #[doc(hidden)]
     pub fn waiting_commits(&self) -> u64 {
         self.waiting.load(Ordering::SeqCst)
@@ -287,13 +431,59 @@ impl TxnManager {
 
     /// `Some(wajah)` agar koi commit ka write fail ho chuka (manager ab commit nahi leta).
     pub fn poisoned(&self) -> Option<String> {
-        self.lock().poisoned.clone()
+        self.poisoned.get().cloned()
     }
 
-    /// Conflict history mein abhi kitni keys hain (testing/monitoring ke liye; stable API nahi).
+    /// Conflict history mein abhi kitni keys hain, saare shards saaf karne ke baad (testing/monitoring; stable API nahi).
     #[doc(hidden)]
     pub fn tracked_keys(&self) -> usize {
-        self.lock().recent.len()
+        self.publish_horizon(&lock(&self.active));
+        self.shards.prune_all(self.horizon.load(Ordering::SeqCst))
+    }
+}
+
+/// [`Txn::commit_async`] ka nateeja: commit ka faisla ho chuka (conflict nahi), durable hona baaki ho sakta hai.
+///
+/// `wait()` safal hone se pehle commit ko **ack mat samjho**. Handle drop karne par bhi durable hone tak ruka jaata hai
+/// (nateeja phenk diya jaata hai), taaki koi commit adhar mein na rahe.
+#[derive(Debug)]
+#[must_use = "wait() ke bina commit ka nateeja pata nahi chalta"]
+pub struct CommitHandle {
+    manager: Arc<TxnManager>,
+    ts: Ts,
+    // `false` = read-only (intezaar ki cheez nahi) ya `wait` ho chuka.
+    pending: bool,
+}
+
+impl CommitHandle {
+    /// Commit ka ts (read-only transaction ka `read_ts`).
+    pub fn ts(&self) -> Ts {
+        self.ts
+    }
+
+    /// Durable hone (aur saare chhote ts ke durable hone) tak ruko. `Err` = commit ack nahi hua (nateeja anjaan).
+    pub fn wait(mut self) -> TxnResult<Ts> {
+        self.complete()?;
+        Ok(self.ts)
+    }
+
+    // Ek hi baar: durable prefix mere ts tak pahunchne ka intezaar.
+    fn complete(&mut self) -> TxnResult<()> {
+        if !std::mem::take(&mut self.pending) {
+            return Ok(());
+        }
+        self.manager.await_durable(self.ts.0)?;
+        // Durable prefix aage badha: GC watermark bhi (warna agle begin/finish tak purana hi rehta).
+        self.manager.publish_horizon(&lock(&self.manager.active));
+        Counters::inc(&self.manager.counters.commits);
+        Ok(())
+    }
+}
+
+impl Drop for CommitHandle {
+    fn drop(&mut self) {
+        // `wait` na bulaya ho to bhi commit ko anjaam tak pahunchao; error manager ke poison mein yaad rehta hai.
+        let _ = self.complete();
     }
 }
 
@@ -433,57 +623,76 @@ impl Txn {
         Ok(())
     }
 
-    /// Commit: conflict check, phir ek atomic batch. Safal hone par `commit_ts`.
-    ///
-    /// Teen charan: (1) lock ke andar: conflict check, ts baantna, conflict history; (2) lock ke **bahar**: disk write
-    /// (fsync; storage ka group commit kai threads ke batch ek fsync mein le leta hai); (3) lock mein: durable mark karo,
-    /// `last_committed` ko aage badhao jab tak sab chhote ts durable hain, aur apne ts ke `last_committed` mein aane tak ruko.
+    /// Commit: conflict check, phir ek atomic batch. Safal hone par `commit_ts`. (= `commit_async()?.wait()`.)
     ///
     /// Sirf padhne wala (koi write nahi) transaction kuch nahi likhta aur apna `read_ts` lautata hai.
-    pub fn commit(mut self) -> TxnResult<Ts> {
+    pub fn commit(self) -> TxnResult<Ts> {
+        self.commit_async()?.wait()
+    }
+
+    /// Commit ka pehla hissa: conflict check + ts + WAL append, fsync ka intezaar **nahi**. Conflict yahin pata chalta hai.
+    /// Lautaye [`CommitHandle`] ka `wait()` durable hone par poora hota hai; kai handles ek hi fsync baant sakte hain.
+    ///
+    /// Is commit ke writes naye `begin` ko tab tak nahi dikhte jab tak wo (aur saare chhote ts) durable na hon.
+    /// Apne hi agle transaction mein dikhane ke liye [`TxnManager::begin_after`].
+    pub fn commit_async(mut self) -> TxnResult<CommitHandle> {
+        let started = Instant::now();
         let manager = Arc::clone(&self.manager);
         let read_ts = self.read_ts.0;
+        // Ab `Drop` dobara finish na kare; neeche har raaste par `finish` khud bulate hain.
         self.finished = true;
 
-        // ---- Charan 1 (lock ke andar): faisla.
-        let mut state = manager.lock();
-        let early: Option<TxnResult<Ts>> = if let Some(why) = &state.poisoned {
-            // Pehle ek write fail ho chuka: koi naya commit nahi (fail-stop).
-            Some(Err(TxnError::Poisoned(why.clone())))
-        } else if self.writes.is_empty() && self.logs.is_empty() {
+        // Pehle ek write fail ho chuka: koi naya commit nahi (fail-stop).
+        if manager.poisoned.get().is_some() {
+            manager.finish(read_ts);
+            return Err(manager.poisoned_error());
+        }
+        if self.writes.is_empty() && self.logs.is_empty() {
             Counters::inc(&manager.counters.read_only_commits);
-            Some(Ok(self.read_ts))
-        } else if self
-            .writes
-            .keys()
-            .any(|key| state.recent.get(key).is_some_and(|&ts| ts > read_ts))
-        {
-            Counters::inc(&manager.counters.conflicts);
-            tracing::debug!(
-                read_ts,
-                "commit conflict: kisi aur ne likhi key commit kar di"
-            );
-            Some(Err(TxnError::Conflict))
-        } else {
-            None
-        };
-        if let Some(result) = early {
-            state.finish(read_ts);
-            manager.engine.set_gc_watermark(Ts(state.watermark()));
-            return result;
+            manager.finish(read_ts);
+            return Ok(CommitHandle {
+                manager,
+                ts: self.read_ts,
+                pending: false,
+            });
         }
-        // Ts baanto aur keys ko abhi se `recent` mein daalo (pending): ab koi aur transaction jo in keys ko mere `read_ts`
-        // ke baad se likhna chahta hai, conflict dekhega, chahe mera write abhi disk par na pahuncha ho.
-        let commit_ts = state.last_allotted + 1;
-        state.last_allotted = commit_ts;
-        let keys: Vec<Bytes> = self.writes.keys().cloned().collect();
-        for key in &keys {
-            state.recent.insert(key.clone(), commit_ts);
-        }
-        state.log.push_back((commit_ts, keys));
-        drop(state);
 
-        // ---- Charan 2 (lock ke bahar): batch banana aur disk write. Yahi slow hissa hai, isliye lock chhoda.
+        // ---- Charan 1: sirf apni keys ke shards lock karke faisla.
+        let plan = manager.shards.plan(self.writes.keys());
+        let commit_ts = loop {
+            let mut locked = manager.shards.lock(&plan, &manager.meters);
+            let horizon = manager.horizon.load(Ordering::SeqCst);
+            if locked.conflicts(&plan, read_ts, horizon) {
+                drop(locked);
+                Counters::inc(&manager.counters.conflicts);
+                tracing::debug!(
+                    read_ts,
+                    "commit conflict: kisi aur ne likhi key commit kar di"
+                );
+                manager.finish(read_ts);
+                return Err(TxnError::Conflict);
+            }
+            // Ts shard locks ke ANDAR: same key ka agla commit ye locks baad mein payega, to uska ts bhi bada hoga.
+            if let Some(ts) = manager.allot_ts() {
+                // Keys abhi se history mein (pending): baad wala writer conflict dekhega, chahe mera write disk par na ho.
+                locked.record(&plan, ts);
+                break ts;
+            }
+            // In-flight seema bhari: locks chhodo, sabse purane ko durable karwao, phir dobara (check bhi dobara).
+            drop(locked);
+            manager.meters.window_stall();
+            if let Err(e) = manager.await_durable(manager.durable.upto() + 1) {
+                manager.finish(read_ts);
+                return Err(e);
+            }
+        };
+        manager.finish(read_ts);
+        manager
+            .shards
+            .prune_one(manager.horizon.load(Ordering::SeqCst));
+        manager.meters.phase1(started.elapsed());
+
+        // ---- Charan 2 (bina shard locks): batch banana aur WAL append (fsync yahan nahi).
         let mut batch = WriteBatch::new();
         for (key, value) in &self.writes {
             match value {
@@ -504,11 +713,7 @@ impl Txn {
             Bytes::from_static(LAST_TS_KEY),
             Bytes::copy_from_slice(&commit_ts.to_le_bytes()),
         );
-        let hook = manager
-            .before_write_hook
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
+        let hook = lock(&manager.before_write_hook).clone();
         if let Some(Hook(h)) = hook {
             h(commit_ts);
         }
@@ -517,54 +722,23 @@ impl Txn {
                 "nakli write failure (test)",
             )))
         } else {
-            manager.engine.write_batch_at(batch, Ts(commit_ts))
+            manager.engine.write_batch_at_deferred(batch, Ts(commit_ts))
         };
-
-        // ---- Charan 3 (lock mein): durable mark, prefix aage badhao, apne ts ka intezaar.
-        let mut state = manager.lock();
-        let result = match wrote {
+        match wrote {
+            Ok(ticket) => {
+                manager.register(ticket, commit_ts);
+                Ok(CommitHandle {
+                    manager,
+                    ts: Ts(commit_ts),
+                    pending: true,
+                })
+            }
             Err(e) => {
                 // Is ts mein chhed: aage ke ts `last_committed` tak kabhi nahi pahunchenge. Fail-stop: sab ko jagao.
-                state.poisoned.get_or_insert_with(|| e.to_string());
-                manager.durable_cv.notify_all();
+                manager.poison(&e.to_string());
                 Err(TxnError::Storage(e))
             }
-            Ok(()) => {
-                state.durable.insert(commit_ts);
-                // Jab tak agla ts durable hai, `last_committed` aage badhao (order mein, koi chhed nahi).
-                loop {
-                    let next = state.last_committed + 1;
-                    if !state.durable.remove(&next) {
-                        break;
-                    }
-                    state.last_committed = next;
-                }
-                manager.durable_cv.notify_all();
-                // Mere se chhote ts abhi pending hon to unke durable hone ya manager poison hone tak ruko.
-                if state.last_committed < commit_ts && state.poisoned.is_none() {
-                    manager.waiting.fetch_add(1, Ordering::SeqCst);
-                    while state.last_committed < commit_ts && state.poisoned.is_none() {
-                        state = manager
-                            .durable_cv
-                            .wait(state)
-                            .unwrap_or_else(PoisonError::into_inner);
-                    }
-                    manager.waiting.fetch_sub(1, Ordering::SeqCst);
-                }
-                if state.last_committed >= commit_ts {
-                    Counters::inc(&manager.counters.commits);
-                    Ok(Ts(commit_ts))
-                } else {
-                    // Mera data durable hai par ek chhota ts fail hua: ack nahi de sakte (nateeja anjaan).
-                    Err(TxnError::Poisoned(
-                        state.poisoned.clone().unwrap_or_default(),
-                    ))
-                }
-            }
-        };
-        state.finish(read_ts);
-        manager.engine.set_gc_watermark(Ts(state.watermark()));
-        result
+        }
     }
 
     /// Transaction chhod do; kuch likha nahi jaata. (Drop se bhi wahi hota hai.)
@@ -653,9 +827,7 @@ impl Drop for Txn {
     fn drop(&mut self) {
         if !self.finished {
             Counters::inc(&self.manager.counters.rollbacks);
-            let mut state = self.manager.lock();
-            state.finish(self.read_ts.0);
-            self.manager.engine.set_gc_watermark(Ts(state.watermark()));
+            self.manager.finish(self.read_ts.0);
         }
     }
 }
