@@ -37,3 +37,15 @@
 
 - Concurrency par txn ~8x (16 threads): fsync ab lock ke bahar hai aur ek fsync kai commits ko cover karta hai. 1 thread par koi fayda nahi (~8% kam, run-to-run noise ke andar ya thoda overhead; maine alag se nahi naapa).
 - Raft 1-node par sirf ~1.4x: Raft log ka fsync alag hai aur proposal par hi lagta hai; apply batching sirf state-machine wala fsync bachata hai. 3-node cluster ka writes/s alag naapa nahi gaya.
+
+## Day 43: lazy pipeline (`bench_scan`)
+`cargo run --release -p wisedb-bench --bin bench_scan`: 200k rows, `Executor::execute`, ek hi machine, median. "Pehle" = commit `8f60e19`.
+
+| query | pehle | baad |
+|---|---|---|
+| `limit 10` | 607 ms | 0.14 ms |
+| filter + `limit 10` | 638 ms | 0.41 ms |
+| poora scan | 645 ms | 682 ms |
+
+- `limit` ab scan rokta hai. Poora scan is ek run mein ~6% dheema; ye noise hai ya lazy pipeline (boxed iterators) ka kharch, maine alag se nahi naapa.
+- Streaming memory (release, alag processes, ~200 MB nateeja, client padhna band): server +15 MB tak, client 8-9 MB. Dekho decision 0029.

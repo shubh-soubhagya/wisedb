@@ -41,7 +41,7 @@ Note: list ke claims code padh kar the; P0 ke teeno maine pehle verify/reproduce
 - [ ] MVCC ts = Raft log index nahi.
 
 ## P2: Query aur vector
-- [ ] `limit` poore scan ke baad (lazy pipeline).
+- [x] **Lazy pipeline, streaming, cursors** (Day 43): `limit` scan rokta hai (200k rows: 607 ms -> 0.14 ms), `ExecuteStream` bounded channel ke saath, `OpenCursor/FetchMore/CloseCursor` TTL ke saath. Decision 0029. Tests: `wisedb-exec/tests/stream.rs`, `wisedb-server/tests/streaming.rs`, `cluster.rs::streaming_and_cursors_follow_the_cluster_read_rules`. Baaki: `Remove`/`Modify`/hybrid filter abhi bhi sab RAM mein; in-process test mein scan window se bahut aage nikalne ki wajah samajh nahi aayi.
 - [ ] Index sirf `==`; ORDER BY, OFFSET, aggregates, `<=`/`>=`/`!=` nahi.
 - [ ] Schema change nahi; online index build.
 - [ ] HNSW persist nahi; deleted nodes kabhi nahi hatte; ek index par ek RwLock.

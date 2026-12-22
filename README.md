@@ -47,6 +47,8 @@ cargo run --release -p wisedb-cli -- --lang lang/test.lang.toml            # REP
 cargo run --release -p wisedb-server -- --data d1 --lang lang/test.lang.toml --id 1 --addr 127.0.0.1:7801 --peer-addr 127.0.0.1:7901 --peers 1=127.0.0.1:7901#127.0.0.1:7801,2=127.0.0.1:7902#127.0.0.1:7802,3=127.0.0.1:7903#127.0.0.1:7803
 # naya node: khaali --data ke saath --id 4 --addr .. --peer-addr .. --join <kisi node ka peer addr>
 # optional: --apply-sync batch|every (default batch), peer mTLS: --peer-tls-cert/--peer-tls-key/--peer-tls-ca
+# streaming/cursors: --stream-chunk-rows 1000 --stream-chunk-bytes 1048576 --stream-buffer-chunks 4 --stream-timeout-secs 600
+#   --stream-idle-secs 30 --cursor-idle-secs 60 --max-cursors 8 --max-fetch-rows 100000 (CLI khud streaming use karta hai)
 ```
 
 Phir REPL mein, jaise: `kw_make kw_tbl users ( id t_int, name t_text ) kw_key ( id );`
