@@ -16,7 +16,7 @@ pub mod schema;
 pub mod store;
 pub mod vector;
 
-pub use ann::{ModelDb, ModelTxn};
+pub use ann::{ModelCommitHandle, ModelDb, ModelTxn};
 pub use catalog::Catalog;
 pub use datum::Datum;
 pub use encoding::{
