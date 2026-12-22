@@ -49,6 +49,7 @@ cargo run --release -p wisedb-server -- --data d1 --lang lang/test.lang.toml --i
 # optional: --apply-sync batch|every (default batch), peer mTLS: --peer-tls-cert/--peer-tls-key/--peer-tls-ca
 # streaming/cursors: --stream-chunk-rows 1000 --stream-chunk-bytes 1048576 --stream-buffer-chunks 4 --stream-timeout-secs 600
 #   --stream-idle-secs 30 --cursor-idle-secs 60 --max-cursors 8 --max-fetch-rows 100000 (CLI khud streaming use karta hai)
+# prepared statements: language file mein [meta] param set karo; CLI: --param int:5 --param text:abc (script mode); --max-prepared 256
 # vector indexer: --ann-max-delta 1000 (isse zyada badlav graph mein lagne baaki hon to vector commits dheere)
 ```
 

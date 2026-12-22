@@ -158,6 +158,8 @@ Docs intent ke hisaab se folders mein baante gaye hain. Index: [docs/README.md](
 | [docs/decisions/0028-group-commit.md](docs/decisions/0028-group-commit.md) | Group commit + apply batching faisle. | Docs. |
 | [docs/daily-log/day-36-async-hnsw.md](docs/daily-log/day-36-async-hnsw.md) | Day 36 record. | Roz ka record. |
 | [docs/decisions/0030-async-ann-indexing.md](docs/decisions/0030-async-ann-indexing.md) | Async ANN indexing faisle. | Docs. |
+| [docs/daily-log/day-37-prepared-statements.md](docs/daily-log/day-37-prepared-statements.md) | Day 37 record. | Roz ka record. |
+| [docs/decisions/0031-prepared-statements.md](docs/decisions/0031-prepared-statements.md) | Prepared statement faisle. | Docs. |
 | [docs/daily-log/day-43-streaming-cursors.md](docs/daily-log/day-43-streaming-cursors.md) | Day 43 record. | Roz ka record. |
 | [docs/decisions/0029-streaming-cursors.md](docs/decisions/0029-streaming-cursors.md) | Streaming/cursor faisle. | Docs. |
 | [crates/wisedb-exec/src/stream.rs](crates/wisedb-exec/src/stream.rs) | `execute_stream` aur `Cursor`. | Bade nateeje chunks mein. |
