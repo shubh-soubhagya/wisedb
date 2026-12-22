@@ -27,4 +27,4 @@ pub use hybrid::{Filter, HybridHit, HybridOptions, HybridResult, HybridStrategy}
 pub use schema::{
     ColType, ColumnDef, DataModel, HnswSettings, IndexDef, Metric, TableSchema, VectorColDef,
 };
-pub use store::{ModelStore, VectorHit, WideRow};
+pub use store::{Keyed, ModelStore, VectorHit, WideRow};
