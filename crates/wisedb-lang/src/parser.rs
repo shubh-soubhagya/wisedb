@@ -714,6 +714,7 @@ impl Language {
                 id: node_id(c, "id")?,
             },
             OpKind::AdminStatus => Op::AdminStatus,
+            OpKind::ShowMemory => Op::ShowMemory,
         })
     }
 

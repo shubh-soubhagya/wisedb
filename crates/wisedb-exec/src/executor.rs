@@ -13,6 +13,7 @@ use wisedb_model::{
     ColType, ColumnDef, DataModel, Datum, Filter, HnswSettings, HybridOptions, HybridStrategy,
     Metric, ModelDb, ModelTxn, TableSchema, VectorColDef,
 };
+use wisedb_storage::{Component, MemoryAccountant, MemoryUsage, Reservation, WorkMem};
 
 use crate::applier::{Applier, LocalApplier};
 use crate::error::{ExecError, Result};
@@ -30,6 +31,10 @@ pub struct Executor {
     default_metric: Metric,
     /// Scan source se ab tak kitni rows nikli (filter/limit se PEHLE). Lazy pipeline ka saboot: `limit 10` par ~10.
     rows_scanned: std::sync::atomic::AtomicU64,
+    /// Memory ka bahi-khata (default: budget 0 = koi seema nahi).
+    memory: Arc<MemoryAccountant>,
+    /// Block cache ki asli capacity: dabav mein ghatate hain, hatne par isi tak wapas.
+    cache_capacity: usize,
 }
 
 /// Select ka source: kuch padhe bina tay hota hai ki rows kahan se aayengi.
@@ -60,7 +65,10 @@ impl Executor {
 
     /// Apne `Applier` ke saath (jaise Raft).
     pub fn with_applier(db: Arc<ModelDb>, applier: Box<dyn Applier>) -> Self {
+        let cache_capacity = db.manager().engine().inner().block_cache_capacity();
         Self {
+            memory: Arc::new(MemoryAccountant::new(0)),
+            cache_capacity,
             db,
             applier,
             default_metric: Metric::Cosine,
@@ -71,6 +79,80 @@ impl Executor {
     /// Scan sources se ab tak nikli rows (filter/limit se pehle). Monitoring aur lazy-pipeline tests ke liye.
     pub fn rows_scanned(&self) -> u64 {
         self.rows_scanned.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Global memory accountant (budget ke saath) lagao.
+    pub fn with_memory(mut self, memory: Arc<MemoryAccountant>) -> Self {
+        self.memory = memory;
+        self
+    }
+
+    /// Memory accountant ka handle (cluster mode ke txn buffers yahin gine jaate hain).
+    pub fn memory(&self) -> Arc<MemoryAccountant> {
+        Arc::clone(&self.memory)
+    }
+
+    /// Har hisse ki abhi ki RAM. Cache/memtable/index/HNSW ke numbers yahin taaza hote hain.
+    pub fn memory_usage(&self) -> MemoryUsage {
+        let storage = self.db.manager().engine().inner().memory_usage();
+        self.memory.set(Component::BlockCache, storage.block_cache);
+        self.memory.set(Component::Memtables, storage.memtables);
+        self.memory.set(Component::TableMeta, storage.table_meta);
+        self.memory.set(Component::Hnsw, self.db.ann_memory_bytes());
+        self.memory.usage()
+    }
+
+    /// Budget ke paas hain? Pehle block cache ko `budget` ke 80% mein samane jitna ghatao (dabav hate to wapas badhta
+    /// hai); phir bhi 90% ya upar ho to `Some(wajah)`: server naye requests mana kare.
+    pub fn memory_pressure(&self) -> Option<String> {
+        let budget = self.memory.budget();
+        if budget == 0 {
+            return None;
+        }
+        let usage = self.memory_usage();
+        let soft = budget / 10 * 8;
+        let others = usage.total() - usage.get(Component::BlockCache);
+        let storage = self.db.manager().engine().inner();
+        // Cache ko sirf utni jagah jo baaki sab ke baad soft seema tak bachti hai.
+        let target = soft.saturating_sub(others).min(self.cache_capacity);
+        if target != storage.block_cache_capacity() {
+            storage.set_block_cache_capacity(target);
+        }
+        let total = self.memory_usage().total();
+        (total >= budget / 10 * 9)
+            .then(|| format!("memory budget ke paas: {total} / {budget} bytes"))
+    }
+
+    // Ek statement ka `work_mem` tracker (global ginti mein bhi).
+    pub(crate) fn work_mem(&self, limit: Option<usize>) -> WorkMem {
+        WorkMem::new(
+            limit,
+            Some(Reservation::new(
+                Arc::clone(&self.memory),
+                Component::QueryBuffers,
+            )),
+        )
+    }
+
+    // Stats statement ka nateeja: har hissa ek row, phir total aur budget.
+    fn memory_rows(&self) -> QueryResult {
+        let usage = self.memory_usage();
+        let row = |name: &str, n: usize| {
+            vec![
+                Datum::Text(name.to_string()),
+                Datum::Int(i64::try_from(n).unwrap_or(i64::MAX)),
+            ]
+        };
+        let mut rows: Vec<Vec<Datum>> = Component::ALL
+            .iter()
+            .map(|&c| row(c.name(), usage.get(c)))
+            .collect();
+        rows.push(row("total", usage.total()));
+        rows.push(row("budget", usage.budget));
+        QueryResult::Rows {
+            cols: vec!["component".into(), "bytes".into()],
+            rows,
+        }
     }
 
     /// Naye vector columns ka metric badlo.
@@ -91,11 +173,15 @@ impl Executor {
                 }
                 session.txn = Some(self.db.begin());
                 session.txn_started = Some(std::time::Instant::now());
+                session.txn_mem = None;
                 Ok(QueryResult::Ok)
             }
             Op::Commit => {
                 let txn = session.txn.take().ok_or(ExecError::NoTransaction)?;
+                // Write set commit ke poora hone tak RAM mein hai: reservation uske baad chhodo.
+                let held = session.txn_mem.take();
                 self.applier.commit(txn)?;
+                drop(held);
                 Ok(QueryResult::Ok)
             }
             Op::Rollback => {
@@ -104,6 +190,7 @@ impl Executor {
                     .take()
                     .ok_or(ExecError::NoTransaction)?
                     .rollback();
+                session.txn_mem = None;
                 Ok(QueryResult::Ok)
             }
             Op::SetConsistency(level) => {
@@ -113,18 +200,40 @@ impl Executor {
             op => {
                 // Server ki per-request seemayein (deadline: scan beech mein rukta hai; max_rows: bada nateeja error).
                 let limits = session.limits;
+                // Stats: kisi txn/snapshot ki zaroorat nahi.
+                if matches!(op, Op::ShowMemory) {
+                    return Ok(self.memory_rows());
+                }
+                let mut work = self.work_mem(limits.work_mem);
                 if let Some(txn) = session.txn.as_mut() {
                     txn.set_deadline(limits.deadline);
-                    let out = self.run(txn, op)?;
+                    txn.set_max_write_bytes(limits.max_txn_bytes);
+                    let out = self.run(txn, op, &mut work);
+                    let bytes = txn.write_bytes();
+                    // Write set seema paar: adhoora statement commit na ho sake, poori txn rollback.
+                    if matches!(out, Err(ExecError::TxnTooLarge { .. })) {
+                        session.abort_transaction();
+                        return out;
+                    }
+                    session
+                        .txn_mem
+                        .get_or_insert_with(|| {
+                            Reservation::new(Arc::clone(&self.memory), Component::TxnBuffers)
+                        })
+                        .resize(bytes);
+                    let out = out?;
                     check_rows(&out, limits.max_rows)?;
                     return Ok(out);
                 }
                 // Auto-commit: error par txn drop = rollback.
                 let mut txn = self.db.begin();
                 txn.set_deadline(limits.deadline);
-                let out = self.run(&mut txn, op)?;
+                txn.set_max_write_bytes(limits.max_txn_bytes);
+                let out = self.run(&mut txn, op, &mut work)?;
                 // Commit se PEHLE: bade nateeje wala statement kuch likhta bhi nahi.
                 check_rows(&out, limits.max_rows)?;
+                let mut held = Reservation::new(Arc::clone(&self.memory), Component::TxnBuffers);
+                held.grow(txn.write_bytes());
                 self.applier.commit(txn)?;
                 Ok(out)
             }
@@ -161,7 +270,8 @@ impl Executor {
                     "atomic batch mein control op nahi chalta".into(),
                 ));
             }
-            out.push(self.run(&mut txn, op)?);
+            // Raft apply / embedded batch: koi node-local seema nahi (har node par nateeja ek jaisa hona chahiye).
+            out.push(self.run(&mut txn, op, &mut WorkMem::unlimited())?);
         }
         for (k, v) in meta {
             txn.meta_put(k, v)?;
@@ -190,7 +300,7 @@ impl Executor {
             .ok_or_else(|| ExecError::NoSuchTable(name.to_string()))
     }
 
-    fn run(&self, txn: &mut ModelTxn, op: Op) -> Result<QueryResult> {
+    fn run(&self, txn: &mut ModelTxn, op: Op, work: &mut WorkMem) -> Result<QueryResult> {
         match op {
             Op::CreateTable {
                 name,
@@ -234,14 +344,14 @@ impl Executor {
                 limit,
             } => {
                 let schema = self.table(txn, &table)?;
-                let rows = self.select(txn, &schema, filter.as_ref(), limit)?;
+                let rows = self.select(txn, &schema, filter.as_ref(), limit, work)?;
                 let names = out_columns(&schema);
                 let (cols, rows) = project(&schema, &names, rows, &cols)?;
                 Ok(QueryResult::Rows { cols, rows })
             }
             Op::Remove { table, filter } => {
                 let schema = self.table(txn, &table)?;
-                let rows = self.select(txn, &schema, Some(&filter), None)?;
+                let rows = self.select(txn, &schema, Some(&filter), None, work)?;
                 for row in &rows {
                     self.delete(txn, &schema, row)?;
                 }
@@ -249,7 +359,7 @@ impl Executor {
             }
             Op::Modify { table, set, filter } => {
                 let schema = self.table(txn, &table)?;
-                self.modify(txn, &schema, &set, &filter)
+                self.modify(txn, &schema, &set, &filter, work)
             }
             Op::Nearest {
                 table,
@@ -259,13 +369,15 @@ impl Executor {
                 filter,
             } => {
                 let schema = self.table(txn, &table)?;
-                self.nearest(txn, &schema, &col, &query, k, filter.as_ref())
+                self.nearest(txn, &schema, &col, &query, k, filter.as_ref(), work)
             }
             Op::PutKv { key, value } => {
                 txn.kv_put(&key, &value)?;
                 Ok(QueryResult::Ok)
             }
             Op::GetKv { key } => Ok(QueryResult::Value(txn.kv_get(&key)?)),
+            // Atomic batch ke andar bhi chal sakta hai (sirf padhta hai).
+            Op::ShowMemory => Ok(self.memory_rows()),
             // Ye chaaron `execute` mein pehle hi sambhal liye jaate hain.
             Op::Begin | Op::Commit | Op::Rollback | Op::SetConsistency(_) => {
                 Err(ExecError::Unsupported("control op run() mein".into()))
@@ -601,6 +713,7 @@ impl Executor {
         schema: &TableSchema,
         filter: Option<&Expr>,
         limit: Option<usize>,
+        work: &mut WorkMem,
     ) -> Result<Vec<Vec<Datum>>> {
         let plan = self.plan_select(schema, filter)?;
         let rows = self.pipeline(txn, schema, &plan, filter, None)?;
@@ -609,7 +722,13 @@ impl Executor {
             Some(l) => Box::new(rows.take(l)),
             None => rows,
         };
-        rows.map(|r| r.map(|(_, row)| row)).collect()
+        // Har row buffer mein judne se PEHLE ginti: seema paar hote hi scan ruk jaata hai.
+        rows.map(|r| {
+            let (_, row) = r?;
+            work.charge(Datum::row_mem_bytes(&row))?;
+            Ok(row)
+        })
+        .collect()
     }
 
     fn delete(&self, txn: &mut ModelTxn, schema: &TableSchema, row: &[Datum]) -> Result<()> {
@@ -637,6 +756,7 @@ impl Executor {
         schema: &TableSchema,
         set: &[(String, Datum)],
         filter: &Expr,
+        work: &mut WorkMem,
     ) -> Result<QueryResult> {
         if schema.model == DataModel::Document {
             return Err(ExecError::Unsupported(
@@ -663,7 +783,7 @@ impl Executor {
             }
             changes.push((i, coerce(&schema.columns[i], v.clone())?));
         }
-        let rows = self.select(txn, schema, Some(filter), None)?;
+        let rows = self.select(txn, schema, Some(filter), None, work)?;
         let n = rows.len();
         for mut row in rows {
             for (i, v) in &changes {
@@ -688,6 +808,7 @@ impl Executor {
     }
 
     // ---- Nearest: ANN (agar index bana) ya exact; filter ho to hybrid.
+    #[allow(clippy::too_many_arguments)]
     fn nearest(
         &self,
         txn: &ModelTxn,
@@ -696,6 +817,7 @@ impl Executor {
         query: &[f32],
         k: usize,
         filter: Option<&Expr>,
+        work: &mut WorkMem,
     ) -> Result<QueryResult> {
         if schema.model != DataModel::Relational {
             return Err(ExecError::Unsupported(
@@ -722,6 +844,7 @@ impl Executor {
                 let mut out = Vec::new();
                 for h in txn.vector_search_ann(schema, col, query, k, ef)? {
                     if let Some(r) = txn.get_row(schema, &h.pk)? {
+                        work.charge(Datum::row_mem_bytes(&r))?;
                         out.push((r, h.distance));
                     }
                 }
@@ -731,13 +854,14 @@ impl Executor {
                 let mut out = Vec::new();
                 for h in txn.vector_search(schema, col, query, k)? {
                     if let Some(r) = txn.get_row(schema, &h.pk)? {
+                        work.charge(Datum::row_mem_bytes(&r))?;
                         out.push((r, h.distance));
                     }
                 }
                 out
             }
             Some(f) => {
-                let plan = self.plan_filter(txn, schema, f)?;
+                let plan = self.plan_filter(txn, schema, f, work)?;
                 let opts = HybridOptions {
                     ef,
                     // Index na ho to exact (matching rows par), warna Auto.
@@ -748,7 +872,7 @@ impl Executor {
                     },
                     ..HybridOptions::default()
                 };
-                txn.hybrid_search(schema, col, query, k, &plan, &opts)?
+                txn.hybrid_search_bounded(schema, col, query, k, &plan, &opts, work)?
                     .hits
                     .into_iter()
                     .map(|h| (h.row, h.distance))
@@ -759,7 +883,13 @@ impl Executor {
     }
 
     // Expr -> model ka `Filter`: ek indexed `==` seedha index se, baaki sab ke liye matching pks scan se.
-    fn plan_filter(&self, txn: &ModelTxn, schema: &TableSchema, f: &Expr) -> Result<Filter> {
+    fn plan_filter(
+        &self,
+        txn: &ModelTxn,
+        schema: &TableSchema,
+        f: &Expr,
+        work: &mut WorkMem,
+    ) -> Result<Filter> {
         if let Expr::Cmp {
             col,
             op: wisedb_lang::CmpOp::Eq,
@@ -777,7 +907,7 @@ impl Executor {
                 });
             }
         }
-        let rows = self.select(txn, schema, Some(f), None)?;
+        let rows = self.select(txn, schema, Some(f), None, work)?;
         Ok(Filter::PkIn(
             rows.iter().map(|r| pick(r, &schema.primary_key)).collect(),
         ))

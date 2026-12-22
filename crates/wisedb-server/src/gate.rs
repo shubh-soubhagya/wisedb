@@ -11,7 +11,7 @@
 //! - Raft RPC is gate se NAHI guzarte: consensus ko client load se bhookha nahi rakhna.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
@@ -40,6 +40,10 @@ pub struct ServiceConfig {
     pub max_inflight_writes: Option<usize>,
     /// Har class mein permit ke intezaar mein kitni requests (`None` = us class ki seema x 4).
     pub max_queued: Option<usize>,
+    /// Ek statement ke buffers ki seema (`--work-mem`); paar ho to `RESOURCE_EXHAUSTED`.
+    pub work_mem: usize,
+    /// Ek transaction ke write set ki seema (`--max-txn-bytes`); paar ho to rollback.
+    pub max_txn_bytes: usize,
     /// Queue mein zyada se zyada intezaar; iske baad BUSY.
     pub queue_timeout: Duration,
     /// Ek session mein zyada se zyada itne prepared statements (isse zyada par sabse purana hatta hai).
@@ -58,12 +62,20 @@ impl Default for ServiceConfig {
             max_inflight_reads: None,
             max_inflight_writes: None,
             max_queued: None,
+            work_mem: DEFAULT_WORK_MEM,
+            max_txn_bytes: DEFAULT_MAX_TXN_BYTES,
             queue_timeout: Duration::from_millis(50),
             max_prepared: 256,
             stream: StreamConfig::default(),
         }
     }
 }
+
+/// `--work-mem` ka default: 64 MiB.
+pub const DEFAULT_WORK_MEM: usize = 64 << 20;
+
+/// `--max-txn-bytes` ka default: 64 MiB.
+pub const DEFAULT_MAX_TXN_BYTES: usize = 64 << 20;
 
 /// CPU cores x 4, kam se kam 8 (DB ka kaam CPU aur disk par tika hai; sainkdon saath chalane se sab dheeme hote hain).
 pub fn default_max_inflight() -> usize {
@@ -115,6 +127,8 @@ pub struct GateStats {
     pub queued: usize,
     /// Ab tak BUSY diye gaye.
     pub rejected_busy: u64,
+    /// Memory budget ke paas hone ki wajah se mana kiye gaye.
+    pub rejected_memory: u64,
     /// Andar aaye requests ka queue wait, p50 (bucket ki upari seema, microsecond).
     pub queue_wait_p50_us: u64,
     /// Wahi p99.
@@ -158,8 +172,14 @@ pub struct Gate {
     write: Lane,
     queue_timeout: Duration,
     rejected: AtomicU64,
+    rejected_memory: AtomicU64,
+    // Memory dabav ka sawaal (service lagata hai); `Some(wajah)` = naya kaam mat lo.
+    pressure: OnceLock<Pressure>,
     waits: [AtomicU64; BUCKETS],
 }
+
+/// Memory dabav check: `Some(wajah)` = naye requests mana karo.
+pub type Pressure = Box<dyn Fn() -> Option<String> + Send + Sync>;
 
 /// Request ke zinda rehne tak ka haq: semaphore permit + inflight ginti. Drop par dono wapas.
 /// Blocking kaam ke closure mein move karo, taaki timeout ke baad bhi kaam khatam hone tak ginti rahe.
@@ -195,6 +215,8 @@ impl Gate {
             write: Lane::new(cfg.limits(Class::Write)),
             queue_timeout: cfg.queue_timeout,
             rejected: AtomicU64::new(0),
+            rejected_memory: AtomicU64::new(0),
+            pressure: OnceLock::new(),
             waits: std::array::from_fn(|_| AtomicU64::new(0)),
         })
     }
@@ -206,15 +228,36 @@ impl Gate {
         }
     }
 
-    /// Request ko andar aane do, zaroorat ho to queue mein ruk kar. Drain mein `UNAVAILABLE`, queue bhari / timeout par
-    /// BUSY (dekho module docs).
+    /// Memory dabav check lagao (ek hi baar; doosri baar ignore).
+    pub fn set_pressure_check(&self, check: Pressure) {
+        let _ = self.pressure.set(check);
+    }
+
+    /// Request ko andar aane do, zaroorat ho to queue mein ruk kar. Drain mein `UNAVAILABLE`, memory budget ke paas
+    /// `RESOURCE_EXHAUSTED`, queue bhari / timeout par BUSY (dekho module docs).
     pub async fn admit(self: &Arc<Self>, class: Class) -> Result<Admission, Status> {
+        self.enter(class, true).await
+    }
+
+    /// Pehle se khuli transaction wali request: memory dabav se NAHI rokte, warna Commit/Rollback (jo memory chhodte
+    /// hain) bhi atak jaate. Baaki niyam (drain, queue) wahi.
+    pub async fn admit_existing(self: &Arc<Self>, class: Class) -> Result<Admission, Status> {
+        self.enter(class, false).await
+    }
+
+    async fn enter(self: &Arc<Self>, class: Class, shed: bool) -> Result<Admission, Status> {
         // Pehle ginti badhao, PHIR drain dekho: warna `start_drain` + `wait_idle` ke beech ek request ginti se bahar
         // phisal kar andar aa sakti thi.
         self.inflight.fetch_add(1, Ordering::SeqCst);
         let guard = InflightGuard(Arc::clone(self));
         if self.draining.load(Ordering::SeqCst) {
             return Err(Status::unavailable("server band ho raha hai (drain)"));
+        }
+        // Load shedding: queue mein lagne se PEHLE, taaki mana hone wali request jagah bhi na ghere.
+        if shed {
+            if let Some(why) = self.pressure.get().and_then(|check| check()) {
+                return Err(self.out_of_memory(&why));
+            }
         }
         let lane = self.lane(class);
         let asked = Instant::now();
@@ -254,6 +297,19 @@ impl Gate {
         status
     }
 
+    // BUSY jaisa hi (retry-after), par code `RESOURCE_EXHAUSTED`: wajah memory hai, queue nahi.
+    fn out_of_memory(&self, why: &str) -> Status {
+        self.rejected_memory.fetch_add(1, Ordering::Relaxed);
+        let mut status = Status::resource_exhausted(format!("resource_exhausted: {why}"));
+        let meta = status.metadata_mut();
+        meta.insert("retry-after-ms", MetadataValue::from(1000_u64));
+        meta.insert(
+            "wisedb-code",
+            MetadataValue::from(ErrorCode::ResourceExhausted as i32),
+        );
+        status
+    }
+
     fn record_wait(&self, waited: Duration) {
         let us = u64::try_from(waited.as_micros()).unwrap_or(u64::MAX);
         let bucket = (u64::BITS - us.leading_zeros()) as usize;
@@ -283,6 +339,7 @@ impl Gate {
     pub fn stats(&self) -> GateStats {
         let mut out = GateStats {
             rejected_busy: self.rejected.load(Ordering::Relaxed),
+            rejected_memory: self.rejected_memory.load(Ordering::Relaxed),
             queue_wait_p50_us: self.percentile(0.50),
             queue_wait_p99_us: self.percentile(0.99),
             ..GateStats::default()

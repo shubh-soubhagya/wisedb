@@ -188,4 +188,6 @@ pub enum Op {
     },
     /// Cluster ka haal: har node ka role, last log index, applied index, lag.
     AdminStatus,
+    /// Is node ki memory ka hisaab: har hisse ke bytes, total aur budget.
+    ShowMemory,
 }

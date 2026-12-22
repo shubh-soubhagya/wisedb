@@ -8,10 +8,21 @@ use thiserror::Error;
 pub enum ExecError {
     /// Model layer ka error (schema, type, table pehle se hai, ...).
     #[error(transparent)]
-    Model(#[from] wisedb_model::ModelError),
+    Model(wisedb_model::ModelError),
     /// Transaction / storage ka error (conflict samet).
     #[error(transparent)]
-    Txn(#[from] wisedb_txn::TxnError),
+    Txn(wisedb_txn::TxnError),
+    /// Query ke buffers (result, sort, hybrid candidates) `work_mem` se bade. Disk spill abhi nahi.
+    #[error(transparent)]
+    WorkMemExceeded(wisedb_storage::WorkMemOverflow),
+    /// Transaction ka write set `max_txn_bytes` se bada: transaction rollback ho chuki.
+    #[error("transaction bahut badi: {used} bytes, seema {limit} (rollback ho gayi)")]
+    TxnTooLarge {
+        /// Itne bytes hote.
+        used: usize,
+        /// Seema.
+        limit: usize,
+    },
     /// Text parse nahi hua.
     #[error(transparent)]
     Lang(#[from] wisedb_lang::LangError),
@@ -41,6 +52,37 @@ pub enum ExecError {
     /// Nateeja `max_rows` se bada: chupchap kaatne ke bajaye error (client ko pata chale ki nateeja adhura hota).
     #[error("nateeja bahut bada: {0} rows se zyada (seema {1})")]
     TooManyRows(usize, usize),
+}
+
+// `#[from]` ki jagah haath se: neeche ke layers ke "seema paar" errors ko ek hi jagah apne variants mein badlo,
+// chahe wo statement se aayein ya commit (index log append) se.
+impl From<wisedb_txn::TxnError> for ExecError {
+    fn from(e: wisedb_txn::TxnError) -> Self {
+        match e {
+            wisedb_txn::TxnError::TooLarge { used, limit } => Self::TxnTooLarge { used, limit },
+            other => Self::Txn(other),
+        }
+    }
+}
+
+impl From<wisedb_model::ModelError> for ExecError {
+    fn from(e: wisedb_model::ModelError) -> Self {
+        match e {
+            wisedb_model::ModelError::Txn(t) => match Self::from(t) {
+                // Model ke andar se aaya txn error pehle jaisa `Model(Txn)` hi rahe.
+                Self::Txn(t) => Self::Model(wisedb_model::ModelError::Txn(t)),
+                mapped => mapped,
+            },
+            wisedb_model::ModelError::WorkMem(w) => Self::WorkMemExceeded(w),
+            other => Self::Model(other),
+        }
+    }
+}
+
+impl From<wisedb_storage::WorkMemOverflow> for ExecError {
+    fn from(e: wisedb_storage::WorkMemOverflow) -> Self {
+        Self::WorkMemExceeded(e)
+    }
 }
 
 /// Error ki **kism**: client ke liye "ab kya karun" (dobara try / query badlo / server ki galti). Server isse wire ke
@@ -99,7 +141,9 @@ impl ExecError {
             | Self::NoTransaction
             | Self::TransactionOpen => ErrKind::Invalid,
             Self::NoSuchTable(_) => ErrKind::NotFound,
-            Self::TooManyRows(..) => ErrKind::ResourceExhausted,
+            Self::TooManyRows(..) | Self::WorkMemExceeded(_) | Self::TxnTooLarge { .. } => {
+                ErrKind::ResourceExhausted
+            }
         }
     }
 }

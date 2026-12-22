@@ -16,15 +16,17 @@ use wisedb_model::ModelDb;
 use wisedb_raft::addr::join_addr;
 use wisedb_raft::{NodeOptions, RaftNode, Transport};
 use wisedb_server::auth::read_token_file;
+use wisedb_server::memory::{default_budget, parse_bytes, storage_options};
 use wisedb_server::tls;
 use wisedb_server::{
     default_max_inflight, join_cluster, serve, GrpcTransport, PeerListener, ServeConfig, ServeExit,
-    ServiceConfig, SessionLimits, StreamConfig, WiseDbService,
+    ServiceConfig, SessionLimits, StreamConfig, WiseDbService, DEFAULT_MAX_TXN_BYTES,
+    DEFAULT_WORK_MEM,
 };
-use wisedb_storage::MvccDb;
+use wisedb_storage::{Db, MemoryAccountant, MvccDb};
 use wisedb_txn::TxnManager;
 
-const USAGE: &str = "use: wisedb-server --data <dir> [--addr 127.0.0.1:7878] [--lang <file.lang.toml>] [--id N --peer-addr host:port (--peers 1=peer#client,2=peer#client,... | --join <leader-peer-addr>)] [--peer-tls-cert <pem> --peer-tls-key <pem> --peer-tls-ca <pem>] [--apply-sync batch|every] [--session-idle-secs 300] [--txn-max-secs 300] [--auth-token-file <file>] [--admin-token-file <file>] [--insecure] [--tls-cert <pem> --tls-key <pem>] [--request-timeout-secs 30] [--max-result-rows 100000] [--max-inflight cores*4] [--max-inflight-reads N] [--max-inflight-writes N] [--max-queued inflight*4] [--queue-timeout-ms 50] [--max-prepared 256] [--drain-secs 10] [--ann-max-delta 1000]";
+const USAGE: &str = "use: wisedb-server --data <dir> [--addr 127.0.0.1:7878] [--lang <file.lang.toml>] [--id N --peer-addr host:port (--peers 1=peer#client,2=peer#client,... | --join <leader-peer-addr>)] [--peer-tls-cert <pem> --peer-tls-key <pem> --peer-tls-ca <pem>] [--apply-sync batch|every] [--session-idle-secs 300] [--txn-max-secs 300] [--auth-token-file <file>] [--admin-token-file <file>] [--insecure] [--tls-cert <pem> --tls-key <pem>] [--request-timeout-secs 30] [--max-result-rows 100000] [--max-inflight cores*4] [--max-inflight-reads N] [--max-inflight-writes N] [--max-queued inflight*4] [--queue-timeout-ms 50] [--max-prepared 256] [--drain-secs 10] [--ann-max-delta 1000] [--memory-budget <RAM ka 50%>] [--work-mem 64M] [--max-txn-bytes 64M]";
 
 // Chhota flag parser (bahari crate ki zaroorat nahi): `--naam value` jodiyan.
 fn arg(args: &[String], name: &str) -> Option<String> {
@@ -196,12 +198,28 @@ fn run() -> Result<(), String> {
             ))
         }
     };
-    let engine = if cluster_mode {
-        MvccDb::open_with(&db_dir, apply_sync)
+    // Bytes wale flags: `64M`, `2G`, ya seedha number.
+    let bytes = |name: &str, default: usize| -> Result<usize, String> {
+        match arg(&args, name) {
+            None => Ok(default),
+            Some(v) => parse_bytes(&v).map_err(|e| format!("{name}: {e}")),
+        }
+    };
+    let budget = match arg(&args, "--memory-budget") {
+        None => default_budget(),
+        Some(v) => parse_bytes(&v).map_err(|e| format!("--memory-budget: {e}"))?,
+    };
+    let work_mem = bytes("--work-mem", DEFAULT_WORK_MEM)?;
+    let max_txn_bytes = bytes("--max-txn-bytes", DEFAULT_MAX_TXN_BYTES)?;
+    // Block cache aur memtable budget ke hisaab se (dekho `memory::storage_options`).
+    let mode = if cluster_mode {
+        apply_sync
     } else {
-        MvccDb::open(&db_dir)
-    }
-    .map_err(|e| format!("data dir {}: {e}", db_dir.display()))?;
+        wisedb_storage::SyncMode::EveryWrite
+    };
+    let engine = Db::open_with_options(&db_dir, storage_options(budget, mode))
+        .map(MvccDb::new)
+        .map_err(|e| format!("data dir {}: {e}", db_dir.display()))?;
     let mgr = TxnManager::open(Arc::new(engine)).map_err(|e| e.to_string())?;
     let db = ModelDb::new(mgr);
     // Async vector indexer ka backlog limit: isse upar naye vector commits dheere hote hain.
@@ -212,7 +230,9 @@ fn run() -> Result<(), String> {
         db.set_ann_max_delta(max);
     }
     watch_ann_lag(Arc::downgrade(&db));
-    let exec = Arc::new(Executor::new(db));
+    let memory = Arc::new(MemoryAccountant::new(budget));
+    println!("memory budget: {budget} bytes, work_mem: {work_mem}, max_txn_bytes: {max_txn_bytes}");
+    let exec = Arc::new(Executor::new(db).with_memory(memory));
     let addr: std::net::SocketAddr = addr.parse().map_err(|e| format!("addr: {e}"))?;
     // Auth: token file se. Bina token ke sirf loopback par chalne dete hain (network par khula DB nahi), jab tak
     // `--insecure` na ho.
@@ -297,6 +317,8 @@ fn run() -> Result<(), String> {
         max_inflight_reads: opt_count("--max-inflight-reads")?,
         max_inflight_writes: opt_count("--max-inflight-writes")?,
         max_queued: opt_count("--max-queued")?,
+        work_mem,
+        max_txn_bytes,
         queue_timeout: std::time::Duration::from_millis(count("--queue-timeout-ms", 50)? as u64),
         // Streaming: chunk ka size, channel ki gehrai (backpressure), poore stream ka waqt, dheema client ka sabr, cursors.
         stream: StreamConfig {

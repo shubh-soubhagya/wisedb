@@ -407,6 +407,7 @@ fn too_many_rows_is_an_error_not_a_silent_cut() {
     e.s.limits = wisedb_exec::ExecLimits {
         deadline: None,
         max_rows: Some(10),
+        ..Default::default()
     };
     let err = e.run("kw_get id kw_from big").unwrap_err();
     assert!(matches!(err, ExecError::TooManyRows(50, 10)), "{err:?}");
@@ -431,6 +432,7 @@ fn passed_deadline_stops_a_scan_midway() {
     e.s.limits = wisedb_exec::ExecLimits {
         deadline: Some(std::time::Instant::now()),
         max_rows: None,
+        ..Default::default()
     };
     let err = e.run("kw_get id kw_from big").unwrap_err();
     assert_eq!(err.kind(), wisedb_exec::ErrKind::Timeout, "{err:?}");

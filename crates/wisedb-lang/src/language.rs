@@ -116,6 +116,8 @@ pub enum OpKind {
     AdminRemoveNode,
     /// `Op::AdminStatus`.
     AdminStatus,
+    /// `Op::ShowMemory`.
+    ShowMemory,
 }
 
 impl OpKind {
@@ -138,6 +140,7 @@ impl OpKind {
             "AdminAddNode" => Self::AdminAddNode,
             "AdminRemoveNode" => Self::AdminRemoveNode,
             "AdminStatus" => Self::AdminStatus,
+            "ShowMemory" => Self::ShowMemory,
             _ => return None,
         })
     }
@@ -191,7 +194,7 @@ impl OpKind {
             // Node jodna: id (number) + address (string literal, jaise "10.0.0.5:7001").
             Self::AdminAddNode => &[("id", Int, true), ("addr", Literal, true)],
             Self::AdminRemoveNode => &[("id", Int, true)],
-            Self::AdminStatus => &[],
+            Self::AdminStatus | Self::ShowMemory => &[],
         }
     }
 }
