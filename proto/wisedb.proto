@@ -7,6 +7,15 @@ service WiseDb {
   rpc Execute (ExecuteRequest) returns (ExecuteResponse);
   // Naya session: server 128-bit random id deta hai. Client ab apna id nahi bana sakta (doosre ka session guess nahi kar sakta).
   rpc OpenSession (OpenSessionRequest) returns (OpenSessionResponse);
+  // Execute ka streaming roop: bade `Fetch` ki rows chunk-chunk aati hain (server poora nateeja RAM mein nahi banata).
+  // Server ka channel bounded hai: client dheema ho to server ka scan ruk jaata hai. Client stream band kare to scan aur
+  // snapshot turant chhoot jaate hain. Galti aaye to aakhri chunk mein `error` hota hai.
+  rpc ExecuteStream (ExecuteRequest) returns (stream ResultChunk);
+  // Cursor: snapshot par tika khula scan. Sirf named session mein (OpenSession). Cursor session ke idle TTL / txn max age /
+  // cursor idle TTL ke andar rehta hai, warna NOT_FOUND.
+  rpc OpenCursor (OpenCursorRequest) returns (CursorResponse);
+  rpc FetchMore (FetchMoreRequest) returns (CursorResponse);
+  rpc CloseCursor (CloseCursorRequest) returns (CloseCursorResponse);
 }
 
 // Alag peer port par chalne wali service: nodes ke beech Raft aur cluster admin. Client port par ye RPC hain hi nahi.
@@ -158,4 +167,59 @@ message ResultSet {
   // VALUE ke liye: `has_value` false = key nahi mili.
   bool has_value = 5;
   bytes value = 6;
+}
+
+// ExecuteStream ka ek tukda.
+message ResultChunk {
+  // Script ka kaun sa statement (0 se).
+  uint32 statement = 1;
+  // Rows chunk: `columns` sirf statement ke pehle chunk mein. Baaki statements (insert wagairah) ka poora nateeja ek chunk mein.
+  ResultSet result = 2;
+  // Is statement ka aakhri chunk?
+  bool end_of_statement = 3;
+  // Khaali = theek. Warna stream ka AAKHRI chunk (galti): statement `statement` par ruka.
+  string error = 4;
+  string leader_addr = 5;
+  ErrorCode code = 6;
+  // Poori script ka aakhri chunk (safal). Stream isse pehle (error chunk ke bina) khatam ho to wo kata hua hai: client use
+  // galti maane (server ka client ke dheema hone par chhodna, ya connection toot-na).
+  bool end_of_stream = 7;
+}
+
+message OpenCursorRequest {
+  // Named session zaroori.
+  string session_id = 1;
+  // Ek `Fetch` statement.
+  string text = 2;
+  Consistency consistency = 3;
+  // 0 = sirf kholo; > 0 = pehle itni rows bhi lautao.
+  uint32 first_rows = 4;
+}
+
+message FetchMoreRequest {
+  string session_id = 1;
+  uint64 cursor_id = 2;
+  // 0 = server ka default chunk size. Server ki seema se zyada maango to seema tak milti hain.
+  uint32 rows = 3;
+}
+
+message CloseCursorRequest {
+  string session_id = 1;
+  uint64 cursor_id = 2;
+}
+
+message CloseCursorResponse {
+  // false = cursor tha hi nahi (band / expire).
+  bool closed = 1;
+}
+
+message CursorResponse {
+  uint64 cursor_id = 1;
+  // ROWS (columns har response mein) .
+  ResultSet result = 2;
+  // Ab aur rows nahi.
+  bool done = 3;
+  string error = 4;
+  string leader_addr = 5;
+  ErrorCode code = 6;
 }

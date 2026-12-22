@@ -19,7 +19,7 @@ use wisedb_server::auth::read_token_file;
 use wisedb_server::tls;
 use wisedb_server::{
     join_cluster, serve, GrpcTransport, PeerListener, ServeConfig, ServeExit, ServiceConfig,
-    SessionLimits, WiseDbService,
+    SessionLimits, StreamConfig, WiseDbService,
 };
 use wisedb_storage::MvccDb;
 use wisedb_txn::TxnManager;
@@ -254,12 +254,24 @@ fn run() -> Result<(), String> {
         session: SessionLimits {
             idle_ttl: secs("--session-idle-secs", 300)?,
             max_txn_age: secs("--txn-max-secs", 300)?,
+            // Bhula hua cursor itni der baad hat jaata hai (snapshot GC watermark rokta hai).
+            cursor_idle_ttl: secs("--cursor-idle-secs", 60)?,
         },
         // Ek request ka adhiktam waqt (scan beech mein ruk jaata hai) aur nateeje ki adhiktam rows.
         request_timeout: secs("--request-timeout-secs", 30)?,
         max_result_rows: count("--max-result-rows", 100_000)?,
         // Ek saath chalte Execute: isse zyada par turant RESOURCE_EXHAUSTED.
         max_inflight: count("--max-inflight", 256)?,
+        // Streaming: chunk ka size, channel ki gehrai (backpressure), poore stream ka waqt, dheema client ka sabr, cursors.
+        stream: StreamConfig {
+            chunk_rows: count("--stream-chunk-rows", 1000)?,
+            chunk_bytes: count("--stream-chunk-bytes", 1 << 20)?,
+            buffer_chunks: count("--stream-buffer-chunks", 4)?,
+            timeout: secs("--stream-timeout-secs", 600)?,
+            idle: secs("--stream-idle-secs", 30)?,
+            max_cursors: count("--max-cursors", 8)?,
+            max_fetch_rows: count("--max-fetch-rows", 100_000)?,
+        },
     };
     // Band hote waqt chalte requests ko itna waqt.
     let drain = secs("--drain-secs", 10)?;

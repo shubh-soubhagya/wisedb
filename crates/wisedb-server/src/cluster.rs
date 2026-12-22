@@ -20,8 +20,9 @@ use wisedb_raft::{ProposeError, RaftNode};
 
 use crate::convert::{code_of, result_to_pb};
 use crate::gate::ServiceConfig;
-use crate::pb::{ErrorCode, ExecuteResponse};
+use crate::pb::{CursorResponse, ErrorCode, ExecuteResponse, ResultChunk};
 use crate::sessions::{Reapable, SessionTable};
+use crate::stream::{cursor_fetch, cursor_open, cursor_response, ChunkTx, Emitter, StreamConfig};
 
 #[derive(Default)]
 struct ClusterSession {
@@ -30,6 +31,9 @@ struct ClusterSession {
     /// `Begin` kab hua (buffer ki umar).
     buffer_started: Option<std::time::Instant>,
     consistency: Option<Consistency>,
+    // Khule cursors: executor ka `Session` sirf cursor table ki tarah (uski apni txn use nahi hoti; cluster mein reads ke liye
+    // session-txn nahi). Cursor snapshot isi node ke local state par hai.
+    cursor_session: Session,
 }
 
 // Cluster mode mein buffer engine ki txn nahi pakadta (GC nahi rokta), par memory mein jama rehta hai: wahi seemayein.
@@ -40,6 +44,12 @@ impl Reapable for tokio::sync::Mutex<ClusterSession> {
                 s.buffer = None;
                 s.buffer_started = None;
             }
+        }
+    }
+
+    fn reap_cursors(&self, idle: std::time::Duration, max_age: std::time::Duration) {
+        if let Ok(mut s) = self.try_lock() {
+            s.cursor_session.reap_cursors(idle, max_age);
         }
     }
 }
@@ -53,6 +63,8 @@ pub struct ClusterBackend {
     // Write (propose) aur read ka adhiktam waqt, aur nateeje ki adhiktam rows.
     request_timeout: std::time::Duration,
     max_rows: usize,
+    // Streaming / cursor seemayein.
+    stream: StreamConfig,
 }
 
 // Admin kaam (catch-up samet) ka adhiktam waqt.
@@ -92,6 +104,7 @@ impl ClusterBackend {
             sessions: SessionTable::new(cfg.session),
             request_timeout: cfg.request_timeout,
             max_rows: cfg.max_result_rows,
+            stream: cfg.stream,
         }
     }
 
@@ -315,6 +328,271 @@ impl ClusterBackend {
         }
     }
 
+    // Read se pehle ka darwaza. Level na diya ho to STRONG (surakshit default): sirf leader, aur pehle majority se
+    // leadership confirm + apply barrier (linearizable). EVENTUAL: kisi bhi node par local read, bina barrier (purana
+    // data ho sakta hai).
+    async fn read_gate(&self, level: Option<Consistency>) -> Result<(), Stop> {
+        if level.unwrap_or(Consistency::Strong) != Consistency::Strong {
+            return Ok(());
+        }
+        if !self.node.is_leader() {
+            return Err(Stop::Redirect {
+                msg: "STRONG read ke liye leader chahiye (ya level EVENTUAL karo)".into(),
+                leader: self.node.leader().map(|l| client_of(&l.1).to_string()),
+            });
+        }
+        match self.node.read_barrier().await {
+            Ok(()) => Ok(()),
+            Err(ProposeError::NotLeader {
+                leader_id,
+                leader_addr,
+            }) => Err(Stop::Redirect {
+                msg: format!("ab ye node leader nahi raha (leader: {leader_id:?})"),
+                leader: leader_addr.map(|a| client_of(&a).to_string()),
+            }),
+            // Majority nahi mili: stale data nahi dete, client baad mein dobara try kare.
+            Err(e) => Err(Stop::Error(
+                format!("STRONG read nahi ho saka: {e}"),
+                ErrorCode::Unavailable,
+            )),
+        }
+    }
+
+    // ---- streaming aur cursors
+
+    /// `text` ke statements stream karo (service ke `execute_stream` ka cluster roop). `Fetch` lazy chunks mein
+    /// (read-gate ke baad local snapshot se); baaki statements `run_op` se, nateeja ek chunk mein. Galti aaye to aakhri chunk.
+    pub async fn stream_text(
+        &self,
+        session_id: &str,
+        text: &str,
+        consistency: Option<Consistency>,
+        admin: bool,
+        tx: ChunkTx,
+    ) {
+        let st = self.stream;
+        let send = |c: ResultChunk| {
+            let tx = tx.clone();
+            async move { tx.send_timeout(Ok(c), st.idle).await.is_ok() }
+        };
+        let fail = |statement: usize, msg: String, code: ErrorCode, leader: Option<String>| {
+            send(ResultChunk {
+                statement: statement as u32,
+                error: msg,
+                leader_addr: leader.unwrap_or_default(),
+                code: code as i32,
+                ..Default::default()
+            })
+        };
+        let ops = match self.lang.parse_script(text) {
+            Ok(o) => o,
+            Err(e) => {
+                fail(0, e.to_string(), ErrorCode::Invalid, None).await;
+                return;
+            }
+        };
+        let Some(session) = self.session(session_id) else {
+            fail(
+                0,
+                "session nahi mila ya expire ho gaya".into(),
+                ErrorCode::NotFound,
+                None,
+            )
+            .await;
+            return;
+        };
+        let mut s = session.lock().await;
+        if consistency.is_some() {
+            s.consistency = consistency;
+        }
+        let total = ops.len();
+        if total == 0 {
+            send(ResultChunk {
+                end_of_stream: true,
+                ..Default::default()
+            })
+            .await;
+        }
+        for (n, op) in ops.into_iter().enumerate() {
+            let stop = match op {
+                Op::Fetch { .. } if s.buffer.is_none() => {
+                    if let Err(stop) = self.read_gate(s.consistency).await {
+                        Some(stop)
+                    } else {
+                        let exec = Arc::clone(&self.exec);
+                        let tx2 = tx.clone();
+                        let opts = wisedb_exec::StreamOpts {
+                            chunk_rows: st.chunk_rows,
+                            chunk_bytes: st.chunk_bytes,
+                        };
+                        let deadline = std::time::Instant::now() + st.timeout;
+                        let done = tokio::task::spawn_blocking(move || {
+                            let em = Emitter::new(tx2, st.idle, total);
+                            let mut session = Session::new();
+                            session.limits = ExecLimits {
+                                deadline: Some(deadline),
+                                max_rows: None,
+                            };
+                            let mut keep = true;
+                            let r = exec.execute_stream(&mut session, op, opts, &mut |c| {
+                                keep = em.chunk(n, &c);
+                                keep
+                            });
+                            (r, keep)
+                        })
+                        .await;
+                        match done {
+                            Ok((Ok(()), true)) => None,
+                            // Receiver gaya / padh nahi raha: ruk jao.
+                            Ok((Ok(()), false)) => return,
+                            Ok((Err(e), _)) => Some(Stop::Error(e.to_string(), code_of(e.kind()))),
+                            Err(e) => Some(Stop::Error(e.to_string(), ErrorCode::Internal)),
+                        }
+                    }
+                }
+                other => match self.run_op(&mut s, other, admin).await {
+                    Ok(results) => {
+                        let k = results.len();
+                        for (i, r) in results.iter().enumerate() {
+                            let ok = send(ResultChunk {
+                                statement: n as u32,
+                                result: Some(result_to_pb(r)),
+                                end_of_statement: true,
+                                end_of_stream: n + 1 == total && i + 1 == k,
+                                ..Default::default()
+                            })
+                            .await;
+                            if !ok {
+                                return;
+                            }
+                        }
+                        None
+                    }
+                    Err(stop) => Some(stop),
+                },
+            };
+            if let Some(stop) = stop {
+                match stop {
+                    Stop::Error(m, c) => fail(n, m, c, None).await,
+                    Stop::Redirect { msg, leader } => {
+                        fail(n, msg, ErrorCode::NotLeader, leader).await
+                    }
+                };
+                return;
+            }
+        }
+    }
+
+    // Stop ko cursor response mein.
+    fn stop_to_cursor(stop: Stop) -> CursorResponse {
+        match stop {
+            Stop::Error(e, code) => CursorResponse {
+                error: e,
+                code: code as i32,
+                ..Default::default()
+            },
+            Stop::Redirect { msg, leader } => CursorResponse {
+                error: msg,
+                leader_addr: leader.unwrap_or_default(),
+                code: ErrorCode::NotLeader as i32,
+                ..Default::default()
+            },
+        }
+    }
+
+    // Cursor table (`cursor_session`) par blocking kaam: table ko bahar nikal kar thread ko do, wapas rakh do.
+    async fn with_cursors<R: Send + 'static>(
+        &self,
+        s: &mut ClusterSession,
+        f: impl FnOnce(&mut Session) -> R + Send + 'static,
+    ) -> Result<R, Stop> {
+        let mut cs = std::mem::take(&mut s.cursor_session);
+        let joined = tokio::task::spawn_blocking(move || {
+            let r = f(&mut cs);
+            (cs, r)
+        })
+        .await;
+        match joined {
+            Ok((cs, r)) => {
+                s.cursor_session = cs;
+                Ok(r)
+            }
+            Err(e) => Err(Stop::Error(e.to_string(), ErrorCode::Internal)),
+        }
+    }
+
+    /// Cursor kholo (read-gate ke baad, isi node ke local snapshot par).
+    pub async fn open_cursor(
+        &self,
+        session_id: &str,
+        text: &str,
+        consistency: Option<Consistency>,
+        first_rows: u32,
+    ) -> CursorResponse {
+        let Some(session) = self.sessions.get(session_id) else {
+            return CursorResponse {
+                error: "session nahi mila ya expire ho gaya".into(),
+                code: ErrorCode::NotFound as i32,
+                ..Default::default()
+            };
+        };
+        let mut s = session.lock().await;
+        if consistency.is_some() {
+            s.consistency = consistency;
+        }
+        if s.buffer.is_some() {
+            return CursorResponse {
+                error: "transaction ke andar cursor nahi chalta".into(),
+                code: ErrorCode::Invalid as i32,
+                ..Default::default()
+            };
+        }
+        if let Err(stop) = self.read_gate(s.consistency).await {
+            return Self::stop_to_cursor(stop);
+        }
+        let (exec, lang, st) = (Arc::clone(&self.exec), Arc::clone(&self.lang), self.stream);
+        let text = text.to_string();
+        match self
+            .with_cursors(&mut s, move |cs| {
+                cursor_response(cursor_open(&exec, &lang, cs, &text, first_rows, &st))
+            })
+            .await
+        {
+            Ok(r) => r,
+            Err(stop) => Self::stop_to_cursor(stop),
+        }
+    }
+
+    /// Cursor se agla page.
+    pub async fn fetch_more(&self, session_id: &str, cursor_id: u64, rows: u32) -> CursorResponse {
+        let Some(session) = self.sessions.get(session_id) else {
+            return CursorResponse {
+                error: "session nahi mila ya expire ho gaya".into(),
+                code: ErrorCode::NotFound as i32,
+                ..Default::default()
+            };
+        };
+        let mut s = session.lock().await;
+        let (exec, st) = (Arc::clone(&self.exec), self.stream);
+        match self
+            .with_cursors(&mut s, move |cs| {
+                cursor_response(cursor_fetch(&exec, cs, cursor_id, rows, &st))
+            })
+            .await
+        {
+            Ok(r) => r,
+            Err(stop) => Self::stop_to_cursor(stop),
+        }
+    }
+
+    /// Cursor band karo; tha to `true`.
+    pub async fn close_cursor(&self, session_id: &str, cursor_id: u64) -> bool {
+        match self.sessions.get(session_id) {
+            Some(session) => session.lock().await.cursor_session.close_cursor(cursor_id),
+            None => false,
+        }
+    }
+
     async fn run_op(
         &self,
         s: &mut ClusterSession,
@@ -381,36 +659,7 @@ impl ClusterBackend {
                         "cluster mode mein transaction ke andar read nahi chalta (Commit ke baad padho)",
                     ));
                 }
-                // Level na diya ho to STRONG (surakshit default).
-                if s.consistency.unwrap_or(Consistency::Strong) == Consistency::Strong {
-                    // STRONG: sirf leader, aur pehle majority se leadership confirm + apply barrier (linearizable).
-                    if !self.node.is_leader() {
-                        return Err(Stop::Redirect {
-                            msg: "STRONG read ke liye leader chahiye (ya level EVENTUAL karo)"
-                                .into(),
-                            leader: self.node.leader().map(|l| client_of(&l.1).to_string()),
-                        });
-                    }
-                    match self.node.read_barrier().await {
-                        Ok(()) => {}
-                        Err(ProposeError::NotLeader {
-                            leader_id,
-                            leader_addr,
-                        }) => {
-                            return Err(Stop::Redirect {
-                                msg: format!("ab ye node leader nahi raha (leader: {leader_id:?})"),
-                                leader: leader_addr.map(|a| client_of(&a).to_string()),
-                            })
-                        }
-                        // Majority nahi mili: stale data nahi dete, client baad mein dobara try kare.
-                        Err(e) => {
-                            return Err(Stop::Error(
-                                format!("STRONG read nahi ho saka: {e}"),
-                                ErrorCode::Unavailable,
-                            ))
-                        }
-                    }
-                }
+                self.read_gate(s.consistency).await?;
                 // EVENTUAL: kisi bhi node par local read, bina barrier ke (purana data ho sakta hai).
                 // Local, blocking executor: tokio worker ko rokne se bachane ke liye alag thread.
                 let exec = Arc::clone(&self.exec);

@@ -19,7 +19,10 @@ use wisedb_raft::addr::join_addr;
 use wisedb_raft::{NodeOptions, RaftNode, Transport};
 use wisedb_server::auth::{attach, attach_admin};
 use wisedb_server::pb::wise_db_client::WiseDbClient;
-use wisedb_server::pb::{ExecuteRequest, ExecuteResponse, OpenSessionRequest};
+use wisedb_server::pb::{
+    Consistency, ErrorCode, ExecuteRequest, ExecuteResponse, FetchMoreRequest, OpenCursorRequest,
+    OpenSessionRequest, ResultChunk,
+};
 use wisedb_server::{serve, GrpcTransport, PeerListener, ServeConfig, ServeExit, WiseDbService};
 use wisedb_storage::MvccDb;
 use wisedb_txn::TxnManager;
@@ -780,4 +783,141 @@ async fn peer_port_demands_a_client_certificate() {
         call(wrong, peer).await.is_err(),
         "galat CA ka cert chal gaya"
     );
+}
+
+// ---------------- Day 43: cluster mode mein streaming aur cursors ----------------
+
+// Ek node se stream karke saare chunks.
+async fn stream_from(
+    c: &Cluster,
+    addr: &str,
+    session: &str,
+    text: &str,
+    level: i32,
+) -> Vec<ResultChunk> {
+    let mut st = connect(addr, c.ca_pem.as_deref())
+        .await
+        .execute_stream(with_token(
+            c,
+            ExecuteRequest {
+                session_id: session.into(),
+                text: text.into(),
+                consistency: level,
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let mut out = Vec::new();
+    while let Some(chunk) = st.message().await.unwrap() {
+        out.push(chunk);
+    }
+    out
+}
+
+fn streamed_rows(chunks: &[ResultChunk]) -> usize {
+    chunks
+        .iter()
+        .filter_map(|c| c.result.as_ref())
+        .map(|r| r.rows.len())
+        .sum()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn streaming_and_cursors_follow_the_cluster_read_rules() {
+    let c = start(3).await;
+    let r = exec(&c, 0, "", "kw_make kw_tbl t ( id t_int ) kw_key ( id );").await;
+    assert!(r.error.is_empty(), "{}", r.error);
+    fill(&c, 0, 30).await; // inclusive: 31 rows
+    let leader = find_leader(&c).await;
+    let follower = c.addrs.iter().find(|a| **a != leader).unwrap().clone();
+
+    // Leader par STRONG stream: saari rows aur ek hi `end_of_stream`.
+    let got = stream_from(&c, &leader, "", "kw_get id kw_from t;", 0).await;
+    assert_eq!(streamed_rows(&got), 31);
+    assert!(got.last().unwrap().end_of_stream, "{got:?}");
+
+    // Follower par STRONG stream: redirect (leader ka client address), koi row nahi.
+    let got = stream_from(&c, &follower, "", "kw_get id kw_from t;", 0).await;
+    assert_eq!(streamed_rows(&got), 0);
+    let last = got.last().unwrap();
+    assert_eq!(last.code, ErrorCode::NotLeader as i32, "{}", last.error);
+    assert_eq!(last.leader_addr, leader);
+
+    // Follower par EVENTUAL stream: local data (apply hone tak poll).
+    let end = Instant::now() + Duration::from_secs(20);
+    loop {
+        let got = stream_from(
+            &c,
+            &follower,
+            "",
+            "kw_get id kw_from t;",
+            Consistency::Eventual as i32,
+        )
+        .await;
+        if streamed_rows(&got) == 31 && got.last().unwrap().end_of_stream {
+            break;
+        }
+        assert!(Instant::now() < end, "follower par rows nahi aayi: {got:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Stream ke andar write statement bhi Raft se jaata hai.
+    let got = stream_from(
+        &c,
+        &leader,
+        "",
+        "kw_put t ( id ) kw_rows (100); kw_get id kw_from t;",
+        0,
+    )
+    .await;
+    assert!(got.iter().all(|x| x.error.is_empty()), "{got:?}");
+    assert_eq!(streamed_rows(&got), 32);
+
+    // Cursor: leader par khulta hai, snapshot par tika rehta hai.
+    let session = open_session_on(&c, &leader).await;
+    let mut client = connect(&leader, c.ca_pem.as_deref()).await;
+    let open = |session: &str| OpenCursorRequest {
+        session_id: session.into(),
+        text: "kw_get id kw_from t;".into(),
+        consistency: 0,
+        first_rows: 10,
+    };
+    let first = client
+        .open_cursor(open(&session))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(first.error.is_empty(), "{}", first.error);
+    let mut n = first.result.as_ref().unwrap().rows.len();
+    assert_eq!(n, 10);
+    fill(&c, 200, 210).await; // cursor ke baad ki likhaai uske snapshot mein nahi
+    loop {
+        let r = client
+            .fetch_more(FetchMoreRequest {
+                session_id: session.clone(),
+                cursor_id: first.cursor_id,
+                rows: 8,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(r.error.is_empty(), "{}", r.error);
+        n += r.result.as_ref().unwrap().rows.len();
+        if r.done {
+            break;
+        }
+    }
+    assert_eq!(n, 32);
+
+    // Follower par STRONG cursor: redirect.
+    let fs = open_session_on(&c, &follower).await;
+    let r = connect(&follower, c.ca_pem.as_deref())
+        .await
+        .open_cursor(open(&fs))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(r.code, ErrorCode::NotLeader as i32, "{}", r.error);
+    assert_eq!(r.leader_addr, leader);
 }

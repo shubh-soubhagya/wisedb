@@ -18,8 +18,10 @@ use std::time::{Duration, Instant};
 pub struct SessionLimits {
     /// Itni der koi request nahi to session hata do.
     pub idle_ttl: Duration,
-    /// Khuli transaction ki adhiktam umar.
+    /// Khuli transaction ki adhiktam umar. Cursor ki adhiktam umar bhi yahi (cursor bhi snapshot pakadta hai).
     pub max_txn_age: Duration,
+    /// Cursor itni der use na hua to hata do (snapshot GC watermark rokta hai, isliye bhule hue cursor ko jaldi chhodo).
+    pub cursor_idle_ttl: Duration,
 }
 
 impl Default for SessionLimits {
@@ -27,6 +29,7 @@ impl Default for SessionLimits {
         Self {
             idle_ttl: Duration::from_secs(300),
             max_txn_age: Duration::from_secs(300),
+            cursor_idle_ttl: Duration::from_secs(60),
         }
     }
 }
@@ -36,6 +39,9 @@ pub trait Reapable: Send + Sync + 'static {
     /// Agar is session ki khuli transaction `max` se purani hai to use rollback karo. Session abhi kisi request ke
     /// paas (lock hua) ho to chhod do (agli sweep mein dekhenge).
     fn enforce_txn_age(&self, max: Duration);
+
+    /// Jo cursor `idle` se zyada der se use nahi hua ya `max_age` se purana hai use hatao. Default: is type mein cursor nahi.
+    fn reap_cursors(&self, _idle: Duration, _max_age: Duration) {}
 }
 
 struct Entry<T> {
@@ -58,8 +64,12 @@ impl<T: Reapable> SessionTable<T> {
     pub fn new(limits: SessionLimits) -> Self {
         let map: Arc<Mutex<HashMap<String, Entry<T>>>> = Arc::default();
         let weak = Arc::downgrade(&map);
-        let every = (limits.idle_ttl.min(limits.max_txn_age) / 2)
-            .clamp(Duration::from_millis(50), Duration::from_secs(5));
+        let every = (limits
+            .idle_ttl
+            .min(limits.max_txn_age)
+            .min(limits.cursor_idle_ttl)
+            / 2)
+        .clamp(Duration::from_millis(50), Duration::from_secs(5));
         // Thread band hone ka tareeka: table gira (Weak upgrade fail) to loop khatam.
         let _ = std::thread::Builder::new()
             .name("wisedb-session-reaper".into())
@@ -83,6 +93,8 @@ impl<T: Reapable> SessionTable<T> {
         });
         for e in m.values() {
             e.value.enforce_txn_age(limits.max_txn_age);
+            e.value
+                .reap_cursors(limits.cursor_idle_ttl, limits.max_txn_age);
         }
     }
 

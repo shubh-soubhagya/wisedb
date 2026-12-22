@@ -11,8 +11,8 @@ use wisedb_lang::Language;
 use wisedb_server::pb::value::Kind;
 use wisedb_server::pb::wise_db_client::WiseDbClient;
 use wisedb_server::pb::{
-    result_set::Kind as K, ErrorCode, ExecuteRequest, ExecuteResponse, OpenSessionRequest,
-    ResultSet, Value,
+    result_set::Kind as K, ErrorCode, ExecuteRequest, OpenSessionRequest, ResultChunk, ResultSet,
+    Value,
 };
 
 fn arg(args: &[String], name: &str) -> Option<String> {
@@ -95,15 +95,109 @@ fn show(r: &ResultSet) -> String {
     }
 }
 
-fn print_response(resp: &ExecuteResponse) {
-    for r in &resp.results {
-        println!("{}", show(r));
+// Error ko aur (agar ho to) uski salah ko stderr par.
+fn print_error(msg: &str, code: i32) {
+    eprintln!("error: {msg}");
+    // Error code ke hisaab se agla kadam batao (string parse nahi karte).
+    if let Some(h) = code_hint(code) {
+        eprintln!("{h}");
     }
-    if !resp.error.is_empty() {
-        eprintln!("error: {}", resp.error);
-        // Error code ke hisaab se agla kadam batao (string parse nahi karte).
-        if let Some(h) = code_hint(resp.code) {
-            eprintln!("{h}");
+}
+
+// Ek stream ke chunks ko screen par laata hai. Chhota nateeja (ek hi chunk mein poora) pehle jaisa seedhi-lakeer table
+// hota hai. Bada nateeja chunk aate hi chhapta hai: pehle chunk se column chaudai tay hoti hai, aage ki rows usi chaudai
+// mein (lambi cell bas bahar nikal jaati hai), aur ant mein ginti. Poori table RAM mein nahi rakhte.
+#[derive(Default)]
+struct Printer {
+    // Abhi kaun sa statement chhap rahe hain.
+    statement: Option<u32>,
+    cols: Vec<String>,
+    widths: Vec<usize>,
+    // Header chhap chuke (bada nateeja)?
+    streaming: bool,
+    count: usize,
+    // Kuch bhi chhapa gaya (redirect sirf tab jab kuch nahi chhapa)?
+    printed: bool,
+}
+
+// Column-chaudai ki seema (pehle chunk se): ek bahut lambi cell poori table ko chauda na kar de.
+const MAX_COL_WIDTH: usize = 60;
+
+fn row_line(cells: &[String], w: &[usize]) -> String {
+    let parts: Vec<String> = cells
+        .iter()
+        .zip(w)
+        .map(|(c, w)| format!("{c:<w$}"))
+        .collect();
+    format!("| {} |", parts.join(" | "))
+}
+
+fn rule(w: &[usize]) -> String {
+    format!(
+        "+-{}-+",
+        w.iter()
+            .map(|w| "-".repeat(*w))
+            .collect::<Vec<_>>()
+            .join("-+-")
+    )
+}
+
+impl Printer {
+    // Ek chunk chhapo. Galti wale chunk ko caller sambhalta hai.
+    fn chunk(&mut self, c: &ResultChunk) {
+        let Some(r) = &c.result else { return };
+        self.printed = true;
+        if K::try_from(r.kind).unwrap_or(K::Ok) != K::Rows {
+            println!("{}", show(r));
+            return;
+        }
+        // Naya statement: ginti aur header reset.
+        if self.statement != Some(c.statement) {
+            *self = Printer {
+                statement: Some(c.statement),
+                printed: true,
+                ..Printer::default()
+            };
+        }
+        if !r.columns.is_empty() {
+            self.cols = r.columns.clone();
+        }
+        let rows: Vec<Vec<String>> = r
+            .rows
+            .iter()
+            .map(|row| row.values.iter().map(cell).collect())
+            .collect();
+        self.count += rows.len();
+        // Poora nateeja ek hi chunk mein: purana aligned table.
+        if !self.streaming && c.end_of_statement {
+            println!("{}\n({} row(s))", table(&self.cols, &rows), rows.len());
+            return;
+        }
+        if !self.streaming {
+            self.widths = self
+                .cols
+                .iter()
+                .enumerate()
+                .map(|(i, name)| {
+                    rows.iter()
+                        .filter_map(|r| r.get(i))
+                        .map(|c| c.chars().count())
+                        .chain([name.chars().count()])
+                        .max()
+                        .unwrap_or(0)
+                        .min(MAX_COL_WIDTH)
+                })
+                .collect();
+            println!("{}", rule(&self.widths));
+            println!("{}", row_line(&self.cols, &self.widths));
+            println!("{}", rule(&self.widths));
+            self.streaming = true;
+        }
+        for row in &rows {
+            println!("{}", row_line(row, &self.widths));
+        }
+        if c.end_of_statement {
+            println!("{}\n({} row(s))", rule(&self.widths), self.count);
         }
     }
 }
@@ -171,9 +265,12 @@ impl Conn {
         Ok(())
     }
 
-    async fn send(&mut self, text: String) -> Result<ExecuteResponse, String> {
+    // Script ko ExecuteStream se chalao aur nateeja aate hi chhapo. `Ok(true)` = sab theek, `Ok(false)` = server ne galti
+    // batayi (chhapi ja chuki). `leader_addr` aaye (follower ne mana kiya) to leader se judkar wahi text dobara bhejta hai,
+    // par sirf jab kuch chhapa hi nahi tha (warna adha script do baar chal jaata).
+    async fn send(&mut self, text: String) -> Result<bool, String> {
         let mut redirects = 0;
-        loop {
+        'again: loop {
             let req = ExecuteRequest {
                 session_id: self.session_id.clone(),
                 text: text.clone(),
@@ -182,8 +279,7 @@ impl Conn {
             let mut request = tonic::Request::new(req);
             wisedb_server::auth::attach(&mut request, self.token.as_deref())?;
             wisedb_server::auth::attach_admin(&mut request, self.admin_token.as_deref())?;
-            let resp = self.client.execute(request).await;
-            let resp = match resp {
+            let mut stream = match self.client.execute_stream(request).await {
                 Ok(r) => r.into_inner(),
                 // Session server par nahi mila (expire/restart/doosra node): naya session lo, par purani transaction gayi.
                 Err(st) if st.code() == tonic::Code::NotFound => {
@@ -195,20 +291,39 @@ impl Conn {
                 }
                 Err(st) => return Err(st.message().to_string()),
             };
-            if !resp.leader_addr.is_empty() && resp.results.is_empty() && redirects < 3 {
-                redirects += 1;
-                eprintln!("(leader {} par dobara bhej raha hoon)", resp.leader_addr);
-                self.client = connect(&resp.leader_addr, &self.tls)
-                    .await
-                    .map_err(|e| format!("leader {} se connect nahi hua: {e}", resp.leader_addr))?;
-                // Session node-local hai: leader par naya session chahiye (pichla follower par reh gaya). Redirect tab
-                // hi hota hai jab kuch chala nahi, isliye koi adhura kaam nahi khota; khuli transaction (agar thi) follower par
-                // thi, wo ab yahan nahi hai: batao.
-                self.open_session().await?;
-                eprintln!("(leader par naya session; pichli khuli transaction, agar thi, rollback maani jaaye)");
-                continue;
+            let mut printer = Printer::default();
+            let mut finished = false;
+            loop {
+                let chunk = match stream.message().await {
+                    Ok(Some(c)) => c,
+                    Ok(None) => break,
+                    Err(st) => return Err(st.message().to_string()),
+                };
+                if !chunk.error.is_empty() {
+                    if !chunk.leader_addr.is_empty() && !printer.printed && redirects < 3 {
+                        redirects += 1;
+                        eprintln!("(leader {} par dobara bhej raha hoon)", chunk.leader_addr);
+                        self.client =
+                            connect(&chunk.leader_addr, &self.tls).await.map_err(|e| {
+                                format!("leader {} se connect nahi hua: {e}", chunk.leader_addr)
+                            })?;
+                        // Session node-local hai: leader par naya session chahiye. Redirect tab hi hota hai jab kuch
+                        // chala nahi, isliye koi adhura kaam nahi khota; khuli transaction (agar thi) follower par thi.
+                        self.open_session().await?;
+                        eprintln!("(leader par naya session; pichli khuli transaction, agar thi, rollback maani jaaye)");
+                        continue 'again;
+                    }
+                    print_error(&chunk.error, chunk.code);
+                    return Ok(false);
+                }
+                printer.chunk(&chunk);
+                finished |= chunk.end_of_stream;
             }
-            return Ok(resp);
+            // Server ne na error bheji na "poora hua": stream beech mein toota (dheema client chhoda gaya ya connection).
+            if !finished {
+                return Err("stream beech mein toot gaya: nateeja adhura ho sakta hai".into());
+            }
+            return Ok(true);
         }
     }
 }
@@ -262,9 +377,7 @@ async fn run() -> Result<(), String> {
         None => None,
     };
     if let Some(script) = script {
-        let resp = conn.send(script).await?;
-        print_response(&resp);
-        return if resp.error.is_empty() {
+        return if conn.send(script).await? {
             Ok(())
         } else {
             Err("script fail hui".into())
@@ -292,9 +405,8 @@ async fn run() -> Result<(), String> {
                 buf.push('\n');
                 // Statement poora hua to bhejo, nahi to agli line ka intezaar.
                 if lang.is_complete(&buf) {
-                    match conn.send(std::mem::take(&mut buf)).await {
-                        Ok(resp) => print_response(&resp),
-                        Err(e) => eprintln!("rpc error: {e}"),
+                    if let Err(e) = conn.send(std::mem::take(&mut buf)).await {
+                        eprintln!("rpc error: {e}");
                     }
                 }
             }

@@ -284,6 +284,7 @@ async fn idle_session_with_open_txn_is_expired_and_rolled_back() {
     let mut s = start_with(SessionLimits {
         idle_ttl: Duration::from_millis(200),
         max_txn_age: Duration::from_secs(60),
+        ..SessionLimits::default()
     })
     .await;
     exec(
@@ -324,6 +325,7 @@ async fn active_client_cannot_hold_a_transaction_open_forever() {
     let mut s = start_with(SessionLimits {
         idle_ttl: Duration::from_secs(60),
         max_txn_age: Duration::from_millis(300),
+        ..SessionLimits::default()
     })
     .await;
     exec(
@@ -361,6 +363,7 @@ async fn quick_transaction_within_limits_still_commits() {
     let mut s = start_with(SessionLimits {
         idle_ttl: Duration::from_millis(500),
         max_txn_age: Duration::from_secs(60),
+        ..SessionLimits::default()
     })
     .await;
     exec(
