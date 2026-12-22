@@ -96,6 +96,8 @@ pub struct Hnsw {
     entry: Option<(u32, usize)>,    // (node, top layer)
     live: usize,
     rng_state: u64,
+    // Graph ki RAM ka andaaza, har insert par badhta hai (soft delete se ghat-ta nahi: node RAM mein rehta hai).
+    bytes: usize,
 }
 
 impl Hnsw {
@@ -118,6 +120,7 @@ impl Hnsw {
             by_id: HashMap::new(),
             entry: None,
             live: 0,
+            bytes: 0,
         })
     }
 
@@ -129,6 +132,11 @@ impl Hnsw {
     /// Koi live vector nahi?
     pub fn is_empty(&self) -> bool {
         self.live == 0
+    }
+
+    /// Graph RAM mein lagbhag kitne bytes leta hai (soft-deleted nodes samet).
+    pub fn memory_bytes(&self) -> usize {
+        self.bytes
     }
 
     /// Is id ka live vector hai?
@@ -288,6 +296,12 @@ impl Hnsw {
         let level = self.random_level();
         let idx = u32::try_from(self.ids.len())
             .map_err(|_| ModelError::InvalidSchema("hnsw: 2^32 nodes se zyada".into()))?;
+        // Node ka andaaza: vector, har layer ki neighbour list (layer 0 par 2m, upar m), aur maps/flags ka overhead.
+        let m = self.params.m;
+        self.bytes += vector.len() * std::mem::size_of::<f32>()
+            + (2 * m + level * m) * std::mem::size_of::<u32>()
+            + (level + 1) * std::mem::size_of::<Vec<u32>>()
+            + 64;
         self.ids.push(id);
         self.vectors.push(vector);
         self.deleted.push(false);

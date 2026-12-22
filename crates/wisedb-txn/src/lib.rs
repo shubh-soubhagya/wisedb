@@ -59,7 +59,18 @@ pub enum TxnError {
     /// error paya uska nateeja anjaan hai (data durable ho chuka ho sakta hai par ack nahi hua).
     #[error("txn manager poisoned (pehle ek commit ka write fail hua): {0}")]
     Poisoned(String),
+    /// Write set `set_max_write_bytes` ki seema se bada (Day 44). Ye write juda nahi; transaction rollback karo.
+    #[error("transaction bahut badi: {used} bytes, seema {limit}")]
+    TooLarge {
+        /// Ye write judne par kitne bytes hote.
+        used: usize,
+        /// Seema.
+        limit: usize,
+    },
 }
+
+// Write set ki har entry ka andaaza overhead (BTreeMap node, Bytes headers) key+value ke upar.
+const WRITE_OVERHEAD: usize = 64;
 
 /// Transactions ka result.
 pub type TxnResult<T> = std::result::Result<T, TxnError>;
@@ -233,6 +244,8 @@ impl TxnManager {
             logs: BTreeMap::new(),
             finished: false,
             deadline: None,
+            write_bytes: 0,
+            max_write_bytes: None,
         }
     }
 
@@ -310,6 +323,10 @@ pub struct Txn {
     finished: bool,
     // Server ka per-request deadline: lambe scan ko beech mein rokne ke liye (None = koi seema nahi).
     deadline: Option<std::time::Instant>,
+    // Write set (writes + logs) ka andaaza bytes mein, har put/delete par chalta hisaab (Day 44).
+    write_bytes: usize,
+    // Write set ki seema (None = koi seema nahi).
+    max_write_bytes: Option<usize>,
 }
 
 // Scan kitne items ke baad ek baar deadline dekhe (har item par `Instant::now()` mehnga hai).
@@ -345,6 +362,35 @@ impl Txn {
     /// Is transaction ke scans par deadline lagao (`None` = hatao). Deadline ke baad ka scan `DeadlineExceeded` deta hai.
     pub fn set_deadline(&mut self, deadline: Option<std::time::Instant>) {
         self.deadline = deadline;
+    }
+
+    /// Write set ki seema lagao (`None` = hatao): isse bada karne wala write `TooLarge` deta hai.
+    pub fn set_max_write_bytes(&mut self, max: Option<usize>) {
+        self.max_write_bytes = max;
+    }
+
+    /// Write set ka abhi ka andaaza (bytes).
+    pub fn write_bytes(&self) -> usize {
+        self.write_bytes
+    }
+
+    // `old` bytes hata kar `new` jodne par seema check karo; paas ho to hisaab badlo.
+    fn account(&mut self, old: usize, new: usize) -> TxnResult<()> {
+        let used = self.write_bytes.saturating_sub(old).saturating_add(new);
+        if let Some(limit) = self.max_write_bytes {
+            if used > limit {
+                return Err(TxnError::TooLarge { used, limit });
+            }
+        }
+        self.write_bytes = used;
+        Ok(())
+    }
+
+    // `key` write set mein pehle se ho to uske bytes (overwrite double na gine).
+    fn write_size(&self, key: &[u8]) -> usize {
+        self.writes.get(key).map_or(0, |v| {
+            key.len() + v.as_ref().map_or(0, Bytes::len) + WRITE_OVERHEAD
+        })
     }
 
     /// Is transaction ka snapshot ts.
@@ -401,6 +447,10 @@ impl Txn {
         if key.starts_with(RESERVED_PREFIX) {
             return Err(TxnError::ReservedKey);
         }
+        self.account(
+            self.write_size(key),
+            key.len() + value.len() + WRITE_OVERHEAD,
+        )?;
         self.writes.insert(
             Bytes::copy_from_slice(key),
             Some(Bytes::copy_from_slice(value)),
@@ -413,6 +463,8 @@ impl Txn {
         if key.starts_with(RESERVED_PREFIX) {
             return Err(TxnError::ReservedKey);
         }
+        // Delete bhi write set mein jagah leta hai (tombstone).
+        self.account(self.write_size(key), key.len() + WRITE_OVERHEAD)?;
         self.writes.insert(Bytes::copy_from_slice(key), None);
         Ok(())
     }
@@ -426,6 +478,16 @@ impl Txn {
         if prefix.starts_with(RESERVED_PREFIX) {
             return Err(TxnError::ReservedKey);
         }
+        let old = self
+            .logs
+            .get(&(prefix.to_vec(), suffix.to_vec()))
+            .map_or(0, |v| {
+                prefix.len() + suffix.len() + v.len() + WRITE_OVERHEAD
+            });
+        self.account(
+            old,
+            prefix.len() + suffix.len() + value.len() + WRITE_OVERHEAD,
+        )?;
         self.logs.insert(
             (prefix.to_vec(), suffix.to_vec()),
             Bytes::copy_from_slice(value),

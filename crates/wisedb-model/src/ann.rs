@@ -103,6 +103,12 @@ impl AnnIndex {
         Ok(())
     }
 
+    /// Graph aur pk <-> node naksho ki RAM ka andaaza.
+    pub fn memory_bytes(&self) -> usize {
+        // Har pk do naksho (`pks`, `rev`) mein: ~2 x (key + 48 bytes entry overhead). pk ki lambai ka andaaza 16.
+        self.hnsw.memory_bytes() + (self.pks.len() + self.rev.len()) * 64
+    }
+
     /// Live vectors ki ginti.
     pub fn len(&self) -> usize {
         self.hnsw.len()
@@ -164,6 +170,11 @@ impl ModelDb {
             txn: self.manager().begin(),
             pending: Vec::new(),
         }
+    }
+
+    /// Saare bane hue ANN graphs ki RAM ka andaaza (graph lock nahi leta: indexer har batch ke baad number likhta hai).
+    pub fn ann_memory_bytes(&self) -> usize {
+        self.indexer.memory_bytes()
     }
 
     /// Indexer ki haalat: kitne badlav graph mein lagne baaki, kitni der se, waghera.
@@ -316,6 +327,16 @@ pub struct ModelTxn {
 }
 
 impl ModelTxn {
+    /// Write set ki seema (server ka `--max-txn-bytes`). Dekho `Txn::set_max_write_bytes`.
+    pub fn set_max_write_bytes(&mut self, max: Option<usize>) {
+        self.txn.set_max_write_bytes(max);
+    }
+
+    /// Write set ka abhi ka andaaza (bytes).
+    pub fn write_bytes(&self) -> usize {
+        self.txn.write_bytes()
+    }
+
     /// Is transaction ke scans par deadline (server ka per-request timeout). Dekho `Txn::set_deadline`.
     pub fn set_deadline(&mut self, deadline: Option<std::time::Instant>) {
         self.txn.set_deadline(deadline);
