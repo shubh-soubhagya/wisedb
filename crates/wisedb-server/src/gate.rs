@@ -15,6 +15,7 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tonic::Status;
 
 use crate::sessions::SessionLimits;
+use crate::stream::StreamConfig;
 
 /// Service ki seemayein (sab flags yahin jama hain).
 #[derive(Clone, Copy, Debug)]
@@ -28,6 +29,8 @@ pub struct ServiceConfig {
     pub max_result_rows: usize,
     /// Ek saath chalte `Execute` ki adhiktam ginti.
     pub max_inflight: usize,
+    /// Streaming aur cursors ki seemayein.
+    pub stream: StreamConfig,
 }
 
 impl Default for ServiceConfig {
@@ -37,6 +40,7 @@ impl Default for ServiceConfig {
             request_timeout: Duration::from_secs(30),
             max_result_rows: 100_000,
             max_inflight: 256,
+            stream: StreamConfig::default(),
         }
     }
 }

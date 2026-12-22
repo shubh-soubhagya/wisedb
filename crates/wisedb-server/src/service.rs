@@ -13,9 +13,12 @@ use crate::convert::{code_of, result_to_pb};
 use crate::gate::{Gate, ServiceConfig};
 use crate::pb::wise_db_server::WiseDb;
 use crate::pb::{
-    self, ErrorCode, ExecuteRequest, ExecuteResponse, OpenSessionRequest, OpenSessionResponse,
+    self, CloseCursorRequest, CloseCursorResponse, CursorResponse, ErrorCode, ExecuteRequest,
+    ExecuteResponse, FetchMoreRequest, OpenCursorRequest, OpenSessionRequest, OpenSessionResponse,
+    ResultChunk,
 };
 use crate::sessions::{Reapable, SessionLimits, SessionTable};
+use crate::stream::{cursor_fetch, cursor_open, cursor_response, Emitter};
 
 // Local mode ka session: std Mutex ke andar exec `Session`.
 impl Reapable for Mutex<Session> {
@@ -25,6 +28,13 @@ impl Reapable for Mutex<Session> {
             if s.txn_age().is_some_and(|a| a > max) {
                 s.abort_transaction();
             }
+        }
+    }
+
+    // Bhule hue cursors hatao: har cursor ek snapshot hai jo GC watermark rokta hai.
+    fn reap_cursors(&self, idle: std::time::Duration, max_age: std::time::Duration) {
+        if let Ok(mut s) = self.try_lock() {
+            s.reap_cursors(idle, max_age);
         }
     }
 }
@@ -220,8 +230,29 @@ fn run_text(
     }
 }
 
+// Wire consistency ko executor ke level mein (`None` = session ka apna).
+fn parse_consistency(v: i32) -> Result<Option<Consistency>, Status> {
+    match pb::Consistency::try_from(v) {
+        Ok(pb::Consistency::Strong) => Ok(Some(Consistency::Strong)),
+        Ok(pb::Consistency::Eventual) => Ok(Some(Consistency::Eventual)),
+        Ok(pb::Consistency::Default) => Ok(None),
+        Err(_) => Err(Status::invalid_argument("anjaana consistency")),
+    }
+}
+
+// Cursor/stream ki jagah galti ka seedha jawab.
+fn cursor_error(msg: &str, code: ErrorCode) -> CursorResponse {
+    CursorResponse {
+        error: msg.to_string(),
+        code: code as i32,
+        ..Default::default()
+    }
+}
+
 #[tonic::async_trait]
 impl WiseDb for WiseDbService {
+    type ExecuteStreamStream = tokio_stream::wrappers::ReceiverStream<Result<ResultChunk, Status>>;
+
     async fn execute(
         &self,
         request: Request<ExecuteRequest>,
@@ -309,5 +340,190 @@ impl WiseDb for WiseDbService {
             }
         };
         Ok(Response::new(OpenSessionResponse { session_id }))
+    }
+
+    async fn execute_stream(
+        &self,
+        request: Request<ExecuteRequest>,
+    ) -> Result<Response<Self::ExecuteStreamStream>, Status> {
+        let admin = crate::auth::is_admin(request.metadata(), self.admin_token.as_deref());
+        let req = request.into_inner();
+        // Stream poori der admission rakhta hai (drain use poora hone deta hai, max_inflight use ginta hai).
+        let admission = self.gate.admit()?;
+        if let Some(why) = self.fatal() {
+            return Err(Status::unavailable(format!(
+                "node fail-stop mein hai: {why}"
+            )));
+        }
+        let consistency = parse_consistency(req.consistency)?;
+        let st = self.cfg.stream;
+        // Bounded channel = backpressure (dekho `stream` module docs).
+        let (tx, rx) = tokio::sync::mpsc::channel(st.buffer_chunks.max(1));
+        let out = tokio_stream::wrappers::ReceiverStream::new(rx);
+        if let Some(cluster) = &self.cluster {
+            let cluster = Arc::clone(cluster);
+            tokio::spawn(async move {
+                let _admission = admission;
+                cluster
+                    .stream_text(&req.session_id, &req.text, consistency, admin, tx)
+                    .await;
+            });
+            return Ok(Response::new(out));
+        }
+        let session = if req.session_id.is_empty() {
+            Arc::new(Mutex::new(Session::new()))
+        } else {
+            self.sessions
+                .get(&req.session_id)
+                .ok_or_else(|| Status::not_found("session nahi mila ya expire ho gaya"))?
+        };
+        let (lang, exec) = (Arc::clone(&self.lang), Arc::clone(&self.exec));
+        // Executor sync aur blocking hai: scan alag thread par, chunks channel se.
+        tokio::task::spawn_blocking(move || {
+            let _admission = admission;
+            let ops = match lang.parse_script(&req.text) {
+                Ok(o) => o,
+                Err(e) => {
+                    Emitter::new(tx, st.idle, 0).error(0, e.to_string(), ErrorCode::Invalid, None);
+                    return;
+                }
+            };
+            let em = Emitter::new(tx, st.idle, ops.len());
+            let mut s = lock(&session);
+            // Streaming mein max_rows nahi (bade nateeje hi iska maqsad hain); poore stream par deadline.
+            s.limits = ExecLimits {
+                deadline: Some(Instant::now() + st.timeout),
+                max_rows: None,
+            };
+            if let Some(c) = consistency {
+                let _ = exec.execute(&mut s, Op::SetConsistency(c));
+            }
+            let opts = wisedb_exec::StreamOpts {
+                chunk_rows: st.chunk_rows,
+                chunk_bytes: st.chunk_bytes,
+            };
+            if ops.is_empty() {
+                em.finish_empty();
+            }
+            for (n, op) in ops.into_iter().enumerate() {
+                let mut keep = true;
+                let r = exec.execute_stream(&mut s, op, opts, &mut |c| {
+                    keep = em.chunk(n, &c);
+                    keep
+                });
+                match r {
+                    Err(e) => {
+                        em.error(n, e.to_string(), code_of(e.kind()), None);
+                        break;
+                    }
+                    // Receiver gaya / padh nahi raha: aage ke statements bhi nahi chalte.
+                    Ok(()) if !keep => break,
+                    Ok(()) => {}
+                }
+            }
+            s.limits = ExecLimits::default();
+        });
+        Ok(Response::new(out))
+    }
+
+    async fn open_cursor(
+        &self,
+        request: Request<OpenCursorRequest>,
+    ) -> Result<Response<CursorResponse>, Status> {
+        let req = request.into_inner();
+        let admission = self.gate.admit()?;
+        if let Some(why) = self.fatal() {
+            return Err(Status::unavailable(format!(
+                "node fail-stop mein hai: {why}"
+            )));
+        }
+        let consistency = parse_consistency(req.consistency)?;
+        if req.session_id.is_empty() {
+            return Ok(Response::new(cursor_error(
+                "cursor ke liye named session chahiye (OpenSession)",
+                ErrorCode::Invalid,
+            )));
+        }
+        if let Some(cluster) = &self.cluster {
+            let resp = cluster
+                .open_cursor(&req.session_id, &req.text, consistency, req.first_rows)
+                .await;
+            drop(admission);
+            return Ok(Response::new(resp));
+        }
+        let session = self
+            .sessions
+            .get(&req.session_id)
+            .ok_or_else(|| Status::not_found("session nahi mila ya expire ho gaya"))?;
+        let (lang, exec, st) = (
+            Arc::clone(&self.lang),
+            Arc::clone(&self.exec),
+            self.cfg.stream,
+        );
+        let resp = tokio::task::spawn_blocking(move || {
+            let _admission = admission;
+            let mut s = lock(&session);
+            cursor_response(cursor_open(
+                &exec,
+                &lang,
+                &mut s,
+                &req.text,
+                req.first_rows,
+                &st,
+            ))
+        })
+        .await
+        .map_err(|e| Status::internal(format!("worker fail: {e}")))?;
+        Ok(Response::new(resp))
+    }
+
+    async fn fetch_more(
+        &self,
+        request: Request<FetchMoreRequest>,
+    ) -> Result<Response<CursorResponse>, Status> {
+        let req = request.into_inner();
+        let admission = self.gate.admit()?;
+        if let Some(why) = self.fatal() {
+            return Err(Status::unavailable(format!(
+                "node fail-stop mein hai: {why}"
+            )));
+        }
+        if let Some(cluster) = &self.cluster {
+            let resp = cluster
+                .fetch_more(&req.session_id, req.cursor_id, req.rows)
+                .await;
+            drop(admission);
+            return Ok(Response::new(resp));
+        }
+        let session = self
+            .sessions
+            .get(&req.session_id)
+            .ok_or_else(|| Status::not_found("session nahi mila ya expire ho gaya"))?;
+        let (exec, st) = (Arc::clone(&self.exec), self.cfg.stream);
+        let resp = tokio::task::spawn_blocking(move || {
+            let _admission = admission;
+            let mut s = lock(&session);
+            cursor_response(cursor_fetch(&exec, &mut s, req.cursor_id, req.rows, &st))
+        })
+        .await
+        .map_err(|e| Status::internal(format!("worker fail: {e}")))?;
+        Ok(Response::new(resp))
+    }
+
+    async fn close_cursor(
+        &self,
+        request: Request<CloseCursorRequest>,
+    ) -> Result<Response<CloseCursorResponse>, Status> {
+        let req = request.into_inner();
+        // Band karna drain mein bhi chalna chahiye (snapshot chhodna accha kaam hai), isliye gate nahi.
+        let closed = if let Some(cluster) = &self.cluster {
+            cluster.close_cursor(&req.session_id, req.cursor_id).await
+        } else {
+            match self.sessions.get(&req.session_id) {
+                Some(session) => lock(&session).close_cursor(req.cursor_id),
+                None => false,
+            }
+        };
+        Ok(Response::new(CloseCursorResponse { closed }))
     }
 }

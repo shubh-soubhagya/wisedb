@@ -16,6 +16,7 @@ pub mod peer;
 pub mod server;
 mod service;
 pub mod sessions;
+pub mod stream;
 pub mod tls;
 pub mod transport;
 
@@ -27,6 +28,7 @@ pub use peer::{PeerService, WiseDbPeerServer};
 pub use server::{serve, PeerListener, ServeConfig, ServeExit};
 pub use service::{WiseDbServer, WiseDbService};
 pub use sessions::SessionLimits;
+pub use stream::StreamConfig;
 pub use transport::GrpcTransport;
 
 /// `svc` (client port) ko auth ke saath lapeto: `token = Some` to har `Execute`/`OpenSession` par sahi token chahiye,
