@@ -19,6 +19,13 @@ pub(crate) struct Metrics {
     pub compactions: AtomicU64,
     pub bloom_checks: AtomicU64,
     pub bloom_skips: AtomicU64,
+    pub write_slowdowns: AtomicU64,
+    pub write_stops: AtomicU64,
+    pub stall_micros: AtomicU64,
+    pub checkpoint_rotations: AtomicU64,
+    pub compaction_bytes: AtomicU64,
+    pub compaction_throttle_micros: AtomicU64,
+    pub manifest_rewrites: AtomicU64,
 }
 
 impl Metrics {
@@ -52,6 +59,13 @@ impl Metrics {
             block_cache_hits: 0,
             block_cache_misses: 0,
             group_syncs: 0,
+            write_slowdowns: Self::load(&self.write_slowdowns),
+            write_stops: Self::load(&self.write_stops),
+            stall_micros: Self::load(&self.stall_micros),
+            checkpoint_rotations: Self::load(&self.checkpoint_rotations),
+            compaction_bytes: Self::load(&self.compaction_bytes),
+            compaction_throttle_micros: Self::load(&self.compaction_throttle_micros),
+            manifest_rewrites: Self::load(&self.manifest_rewrites),
         }
     }
 }
@@ -87,6 +101,20 @@ pub struct MetricsSnapshot {
     pub block_cache_misses: u64,
     /// Group commit ke `sync_all` kitne chale.
     pub group_syncs: u64,
+    /// L0 slowdown trigger ki wajah se kitne writes ko chhota delay mila.
+    pub write_slowdowns: u64,
+    /// L0 stop trigger par kitne writes ruke.
+    pub write_stops: u64,
+    /// Writes kul kitni der ruke (slowdown + L0 stop + flush backpressure), microseconds.
+    pub stall_micros: u64,
+    /// WAL ki umar ya size ki wajah se kitni baar MemTable freeze hua.
+    pub checkpoint_rotations: u64,
+    /// Compaction ne kitne key+value bytes padhe aur likhe.
+    pub compaction_bytes: u64,
+    /// Rate limiter ki wajah se compaction kitni der ruki, microseconds.
+    pub compaction_throttle_micros: u64,
+    /// Manifest kitni baar naya (chhota) likha gaya.
+    pub manifest_rewrites: u64,
 }
 
 impl std::fmt::Display for MetricsSnapshot {
@@ -95,7 +123,9 @@ impl std::fmt::Display for MetricsSnapshot {
         write!(
             f,
             "puts={} deletes={} batches={} batch_ops={} gets={} get_hits={} scans={} flushes={} compactions={} \
-             bloom_checks={} bloom_skips={} cache_hits={} cache_misses={} group_syncs={}",
+             bloom_checks={} bloom_skips={} cache_hits={} cache_misses={} group_syncs={} write_slowdowns={} \
+             write_stops={} stall_micros={} checkpoint_rotations={} compaction_bytes={} \
+             compaction_throttle_micros={} manifest_rewrites={}",
             self.puts,
             self.deletes,
             self.batches,
@@ -110,6 +140,13 @@ impl std::fmt::Display for MetricsSnapshot {
             self.block_cache_hits,
             self.block_cache_misses,
             self.group_syncs,
+            self.write_slowdowns,
+            self.write_stops,
+            self.stall_micros,
+            self.checkpoint_rotations,
+            self.compaction_bytes,
+            self.compaction_throttle_micros,
+            self.manifest_rewrites,
         )
     }
 }

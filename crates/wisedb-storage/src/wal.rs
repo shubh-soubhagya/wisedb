@@ -332,6 +332,8 @@ pub struct Wal {
     unsynced: u32,
     // Ab tak kitni baar sync_all chala (tests aur monitoring ke liye).
     sync_calls: u64,
+    // Is handle se ab tak kitne bytes append hue (size checkpoint ke liye).
+    appended: u64,
 }
 
 impl Wal {
@@ -344,6 +346,7 @@ impl Wal {
             sync_mode,
             unsynced: 0,
             sync_calls: 0,
+            appended: 0,
         })
     }
 
@@ -356,6 +359,7 @@ impl Wal {
         // Poora frame pehle memory mein banao, phir ek hi write_all mein likho.
         let bytes = encode_record(record)?;
         self.file.write_all(&bytes)?;
+        self.appended += bytes.len() as u64;
         // flush: BufWriter ke andar atka data OS ko do (abhi disk par pakka nahi). `EveryN` mein har append par
         // nahi (syscall bachane ke liye): N-wen append par sync ke saath.
         if !matches!(self.sync_mode, SyncMode::EveryN(_)) {
@@ -385,6 +389,11 @@ impl Wal {
         self.unsynced = 0;
         self.sync_calls += 1;
         Ok(())
+    }
+
+    // Is handle se append hue bytes.
+    pub(crate) fn appended_bytes(&self) -> u64 {
+        self.appended
     }
 
     /// Ab tak `sync_all` kitni baar chala.

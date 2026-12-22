@@ -67,6 +67,14 @@ fn option_and_stats_shapes_are_frozen() {
         block_cache_bytes: 0,
         l0_compaction_trigger: 1,
         target_file_size: 1,
+        max_wal_age_secs: 0,
+        max_wal_bytes: 0,
+        compaction_threads: 1,
+        l0_slowdown_trigger: 1,
+        l0_stop_trigger: 1,
+        l0_slowdown_micros: 0,
+        compaction_rate_bytes: 0,
+        max_manifest_bytes: 0,
     };
     assert!(options.validate().is_ok());
     let _: fn(&str) -> Result<DbOptions> = DbOptions::from_toml_str;
@@ -95,6 +103,13 @@ fn option_and_stats_shapes_are_frozen() {
         block_cache_hits: _,
         block_cache_misses: _,
         group_syncs: _,
+        write_slowdowns: _,
+        write_stops: _,
+        stall_micros: _,
+        checkpoint_rotations: _,
+        compaction_bytes: _,
+        compaction_throttle_micros: _,
+        manifest_rewrites: _,
     } = MetricsSnapshot::default();
 }
 
