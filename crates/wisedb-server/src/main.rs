@@ -18,13 +18,13 @@ use wisedb_raft::{NodeOptions, RaftNode, Transport};
 use wisedb_server::auth::read_token_file;
 use wisedb_server::tls;
 use wisedb_server::{
-    join_cluster, serve, GrpcTransport, PeerListener, ServeConfig, ServeExit, ServiceConfig,
-    SessionLimits, StreamConfig, WiseDbService,
+    default_max_inflight, join_cluster, serve, GrpcTransport, PeerListener, ServeConfig, ServeExit,
+    ServiceConfig, SessionLimits, StreamConfig, WiseDbService,
 };
 use wisedb_storage::MvccDb;
 use wisedb_txn::TxnManager;
 
-const USAGE: &str = "use: wisedb-server --data <dir> [--addr 127.0.0.1:7878] [--lang <file.lang.toml>] [--id N --peer-addr host:port (--peers 1=peer#client,2=peer#client,... | --join <leader-peer-addr>)] [--peer-tls-cert <pem> --peer-tls-key <pem> --peer-tls-ca <pem>] [--apply-sync batch|every] [--session-idle-secs 300] [--txn-max-secs 300] [--auth-token-file <file>] [--admin-token-file <file>] [--insecure] [--tls-cert <pem> --tls-key <pem>] [--request-timeout-secs 30] [--max-result-rows 100000] [--max-inflight 256] [--max-prepared 256] [--drain-secs 10] [--ann-max-delta 1000]";
+const USAGE: &str = "use: wisedb-server --data <dir> [--addr 127.0.0.1:7878] [--lang <file.lang.toml>] [--id N --peer-addr host:port (--peers 1=peer#client,2=peer#client,... | --join <leader-peer-addr>)] [--peer-tls-cert <pem> --peer-tls-key <pem> --peer-tls-ca <pem>] [--apply-sync batch|every] [--session-idle-secs 300] [--txn-max-secs 300] [--auth-token-file <file>] [--admin-token-file <file>] [--insecure] [--tls-cert <pem> --tls-key <pem>] [--request-timeout-secs 30] [--max-result-rows 100000] [--max-inflight cores*4] [--max-inflight-reads N] [--max-inflight-writes N] [--max-queued inflight*4] [--queue-timeout-ms 50] [--max-prepared 256] [--drain-secs 10] [--ann-max-delta 1000]";
 
 // Chhota flag parser (bahari crate ki zaroorat nahi): `--naam value` jodiyan.
 fn arg(args: &[String], name: &str) -> Option<String> {
@@ -274,6 +274,13 @@ fn run() -> Result<(), String> {
             },
         }
     };
+    // Optional ginti: flag na ho to `None` (gate apna default lagata hai).
+    let opt_count = |name: &str| -> Result<Option<usize>, String> {
+        match arg(&args, name) {
+            None => Ok(None),
+            Some(_) => count(name, 1).map(Some),
+        }
+    };
     let cfg = ServiceConfig {
         session: SessionLimits {
             idle_ttl: secs("--session-idle-secs", 300)?,
@@ -284,9 +291,13 @@ fn run() -> Result<(), String> {
         // Ek request ka adhiktam waqt (scan beech mein ruk jaata hai) aur nateeje ki adhiktam rows.
         request_timeout: secs("--request-timeout-secs", 30)?,
         max_result_rows: count("--max-result-rows", 100_000)?,
-        // Ek saath chalte Execute: isse zyada par turant RESOURCE_EXHAUSTED.
         max_prepared: count("--max-prepared", 256)?,
-        max_inflight: count("--max-inflight", 256)?,
+        // Admission: har class (read / write) mein itne saath chalein, baaki chhoti queue mein, phir BUSY (dekho `gate`).
+        max_inflight: count("--max-inflight", default_max_inflight())?,
+        max_inflight_reads: opt_count("--max-inflight-reads")?,
+        max_inflight_writes: opt_count("--max-inflight-writes")?,
+        max_queued: opt_count("--max-queued")?,
+        queue_timeout: std::time::Duration::from_millis(count("--queue-timeout-ms", 50)? as u64),
         // Streaming: chunk ka size, channel ki gehrai (backpressure), poore stream ka waqt, dheema client ka sabr, cursors.
         stream: StreamConfig {
             chunk_rows: count("--stream-chunk-rows", 1000)?,
@@ -307,7 +318,13 @@ fn run() -> Result<(), String> {
             &format!("{client_scheme}://{addr}"),
         )
     });
-    let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+    // Blocking pool = ek saath chalne wale requests + andar ke kaam (flush, Raft) ke liye kuch extra. Tokio ka default
+    // 512 bhari load par bekaar context switching karata hai; bilkul barabar rakhne par andar ka kaam atak sakta tha.
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .max_blocking_threads(cfg.total_inflight().saturating_add(32))
+        .build()
+        .map_err(|e| e.to_string())?;
     rt.block_on(async move {
         let mut peer_listener = None;
         let svc = match id {

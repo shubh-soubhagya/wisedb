@@ -117,6 +117,29 @@ pub async fn serve(
             .await
             .map_err(|e| e.to_string())
     };
+    // Server BUSY de raha ho to operator ko har 10 second par numbers dikhao (chup-chaap reject na hota rahe).
+    let watched = Arc::clone(&gate);
+    let watcher = tokio::spawn(async move {
+        let mut seen = 0;
+        let mut tick = tokio::time::interval(Duration::from_secs(10));
+        loop {
+            tick.tick().await;
+            let st = watched.stats();
+            if st.rejected_busy > seen {
+                eprintln!(
+                    "gate: rejected_busy={} (+{}) running={} queued={} queue_wait_p50={}us p99={}us",
+                    st.rejected_busy,
+                    st.rejected_busy - seen,
+                    st.running,
+                    st.queued,
+                    st.queue_wait_p50_us,
+                    st.queue_wait_p99_us
+                );
+                seen = st.rejected_busy;
+            }
+        }
+    });
+
     tokio::pin!(server);
     tokio::pin!(peer_server);
     tokio::pin!(shutdown);
@@ -138,6 +161,7 @@ pub async fn serve(
             eprintln!("FAIL-STOP: raft node ruk gaya ({why}); poora process band ho raha hai")
         }
     }
+    watcher.abort();
     // 1-2. Naye Execute mana, chalte hue poore hone do.
     gate.start_drain();
     match tokio::time::timeout(cfg.drain, gate.wait_idle()).await {

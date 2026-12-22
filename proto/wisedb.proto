@@ -105,6 +105,9 @@ enum ErrorCode {
   UNAVAILABLE = 8;
   // Ye kaam is credential se allowed nahi (admin command bina admin token ke).
   PERMISSION_DENIED = 9;
+  // Server abhi bhara hua hai (queue bhari ya queue timeout): request chali hi nahi. gRPC status RESOURCE_EXHAUSTED ke
+  // metadata `wisedb-code: 10` aur `retry-after-ms` ke saath aata hai; itni der baad ya doosre node par dobara bhejo.
+  BUSY = 10;
 }
 
 message RaftMessage {
