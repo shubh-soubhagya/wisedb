@@ -209,19 +209,17 @@ fn run_text(
         Ok(ops) => ops,
         Err((msg, code)) => return error_response(vec![], msg, code),
     };
-    let mut results = Vec::with_capacity(ops.len() + 1);
-    let mut all = Vec::with_capacity(ops.len() + 1);
+    // Request ka level session par seedha (nateeje mein nahi dikhta).
     if let Some(c) = consistency {
-        all.push(Op::SetConsistency(c));
-    }
-    all.extend(ops);
-    for (n, op) in all.into_iter().enumerate() {
-        let is_level = n == 0 && consistency.is_some();
-        match exec.execute(session, op) {
-            Ok(r) if is_level => drop(r), // request ka level: nateeje mein nahi dikhta
-            Ok(r) => results.push(result_to_pb(&r)),
-            Err(e) => return error_response(results, e.to_string(), code_of(e.kind())),
+        if let Err(e) = exec.execute(session, Op::SetConsistency(c)) {
+            return error_response(vec![], e.to_string(), code_of(e.kind()));
         }
+    }
+    // Ek request mein kai statements/txns: commits pipeline hote hain, jawab sab durable hone ke baad.
+    let (done, failed) = exec.execute_script(session, ops);
+    let results: Vec<pb::ResultSet> = done.iter().map(result_to_pb).collect();
+    if let Some(e) = failed {
+        return error_response(results, e.to_string(), code_of(e.kind()));
     }
     ExecuteResponse {
         results,

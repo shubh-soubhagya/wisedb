@@ -1,0 +1,227 @@
+//! Commit pipeline ke do building blocks: key-hash se bati conflict history (`Shards`) aur "1..=upto sab ho gaya"
+//! tracker (`Prefix`). Faisle aur proof: `docs/decisions/0033-commit-pipeline.md`.
+
+use std::collections::hash_map::RandomState;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::hash::BuildHasher;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard, TryLockError};
+
+use bytes::Bytes;
+
+use crate::lock;
+use crate::metrics::Meters;
+
+/// Conflict table ke shards.
+const SHARDS: usize = 64;
+
+/// Itne commits tak allot ho sakte hain jo abhi durable prefix mein nahi (ring ka size).
+pub(crate) const DEFAULT_WINDOW: usize = 8192;
+
+/// Lock-free "poora ho chuka prefix": `mark(ts)` kisi bhi order mein, `upto` sirf tab aage jab beech mein chhed na ho.
+///
+/// Slot mein `AtomicBool` ki jagah **ts hi** rakhte hain: "slot[n % N] == n" matlab n ho gaya. Bool ko consume karke
+/// saaf karna padta, aur wo saaf karna agle chakkar (n + N) ke mark se race karta.
+#[derive(Debug)]
+pub(crate) struct Prefix {
+    // 1..=upto sab mark ho chuke.
+    upto: AtomicU64,
+    // Ring: index = ts % window.
+    slots: Box<[AtomicU64]>,
+}
+
+impl Prefix {
+    /// `start` tak pehle se poora.
+    pub(crate) fn new(start: u64, window: usize) -> Self {
+        Self {
+            upto: AtomicU64::new(start),
+            // 0 kabhi asli ts nahi (ts 1 se shuru), to khaali slot kisi se match nahi karta.
+            slots: (0..window.max(1)).map(|_| AtomicU64::new(0)).collect(),
+        }
+    }
+
+    pub(crate) fn upto(&self) -> u64 {
+        self.upto.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn window(&self) -> u64 {
+        self.slots.len() as u64
+    }
+
+    // `ts` ka ring slot.
+    fn slot(&self, ts: u64) -> &AtomicU64 {
+        &self.slots[(ts % self.window()) as usize]
+    }
+
+    /// `ts` poora hua. Shart: `ts <= upto + window` (allot karte waqt pakki hoti hai).
+    pub(crate) fn mark(&self, ts: u64) {
+        // SeqCst zaroori: do threads ts n aur n+1 mark karein to kam se kam ek ko dono dikhein, warna n+1 atak jaata.
+        self.slot(ts).store(ts, Ordering::SeqCst);
+        loop {
+            let current = self.upto();
+            let next = current + 1;
+            if self.slot(next).load(Ordering::SeqCst) != next {
+                break;
+            }
+            // Fail = kisi aur ne aage badha diya: naye `upto` se dobara dekho.
+            let _ = self
+                .upto
+                .compare_exchange(current, next, Ordering::SeqCst, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Ek shard: in keys ka aakhri commit ts, aur ts order mein log (pruning ke liye).
+#[derive(Debug, Default)]
+pub(crate) struct Shard {
+    recent: HashMap<Bytes, u64>,
+    log: VecDeque<(u64, Vec<Bytes>)>,
+}
+
+impl Shard {
+    // `horizon` tak ke commits ab kisi ke conflict check mein nahi aa sakte: bhool jao.
+    fn prune(&mut self, horizon: u64) {
+        while self.log.front().is_some_and(|(ts, _)| *ts <= horizon) {
+            let Some((ts, keys)) = self.log.pop_front() else {
+                break;
+            };
+            for key in keys {
+                // Key kisi nayi commit se overwrite ho chuki ho to wo entry rehne do.
+                if self.recent.get(&key) == Some(&ts) {
+                    self.recent.remove(&key);
+                }
+            }
+        }
+    }
+}
+
+/// Ek commit ki keys, shard ke hisaab se: shard index badhte order mein (lock ka order yahi hai).
+pub(crate) type Plan = Vec<(usize, Vec<Bytes>)>;
+
+/// Lock kiye hue shards, `Plan` ke hi order mein.
+pub(crate) struct Locked<'a>(Vec<MutexGuard<'a, Shard>>);
+
+impl Locked<'_> {
+    /// Kya meri kisi key ko `read_ts` ke baad kisi aur ne commit kiya? (Saath mein purani history saaf.)
+    pub(crate) fn conflicts(&mut self, plan: &Plan, read_ts: u64, horizon: u64) -> bool {
+        self.0.iter_mut().zip(plan).any(|(shard, (_, keys))| {
+            shard.prune(horizon);
+            keys.iter()
+                .any(|key| shard.recent.get(key).is_some_and(|&ts| ts > read_ts))
+        })
+    }
+
+    /// Commit `ts` ki keys history mein daalo. Caller ne `ts` isi lock ke andar liya, to har shard ka log ts order mein hai.
+    pub(crate) fn record(&mut self, plan: &Plan, ts: u64) {
+        for (shard, (_, keys)) in self.0.iter_mut().zip(plan) {
+            for key in keys {
+                shard.recent.insert(key.clone(), ts);
+            }
+            shard.log.push_back((ts, keys.clone()));
+        }
+    }
+}
+
+/// Conflict history ke saare shards.
+#[derive(Debug)]
+pub(crate) struct Shards {
+    shards: Box<[Mutex<Shard>]>,
+    // Key -> shard ka hash.
+    hasher: RandomState,
+    // Round-robin: jin shards par naye commit nahi aate unki history bhi dheere-dheere saaf ho.
+    next_prune: AtomicUsize,
+}
+
+impl Shards {
+    pub(crate) fn new() -> Self {
+        Self {
+            shards: (0..SHARDS).map(|_| Mutex::default()).collect(),
+            hasher: RandomState::new(),
+            next_prune: AtomicUsize::new(0),
+        }
+    }
+
+    /// Keys ko shards mein baanto (shard index ke order mein).
+    pub(crate) fn plan<'a>(&self, keys: impl Iterator<Item = &'a Bytes>) -> Plan {
+        let mut by_shard: BTreeMap<usize, Vec<Bytes>> = BTreeMap::new();
+        for key in keys {
+            let shard = (self.hasher.hash_one(key) % SHARDS as u64) as usize;
+            by_shard.entry(shard).or_default().push(key.clone());
+        }
+        // BTreeMap se nikla order = shard index badhta hua.
+        by_shard.into_iter().collect()
+    }
+
+    /// `plan` ke shards lock karo, hamesha chhote index se bade ki taraf: do commits ek doosre ka ulta order nahi lete,
+    /// isliye deadlock nahi.
+    pub(crate) fn lock<'a>(&'a self, plan: &Plan, meters: &Meters) -> Locked<'a> {
+        Locked(
+            plan.iter()
+                .map(|(i, _)| {
+                    let mutex = &self.shards[*i];
+                    let (guard, contended) = match mutex.try_lock() {
+                        Ok(guard) => (guard, false),
+                        Err(TryLockError::Poisoned(p)) => (p.into_inner(), false),
+                        // Koi aur is shard par hai: ginti karo aur ruko.
+                        Err(TryLockError::WouldBlock) => (lock(mutex), true),
+                    };
+                    meters.shard_lock(contended);
+                    guard
+                })
+                .collect(),
+        )
+    }
+
+    /// Ek shard (baari-baari) saaf karo, agar khaali ho; intezaar nahi.
+    pub(crate) fn prune_one(&self, horizon: u64) {
+        let i = self.next_prune.fetch_add(1, Ordering::Relaxed) % SHARDS;
+        if let Ok(mut shard) = self.shards[i].try_lock() {
+            shard.prune(horizon);
+        }
+    }
+
+    /// Sab saaf karo aur bachi keys gino.
+    pub(crate) fn prune_all(&self, horizon: u64) -> usize {
+        self.shards
+            .iter()
+            .map(|mutex| {
+                let mut shard = lock(mutex);
+                shard.prune(horizon);
+                shard.recent.len()
+            })
+            .sum()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Ulte order mein mark: `upto` chhed par rukta hai, chhed bharte hi aakhir tak, aur ring ke kai chakkar baad bhi.
+    #[test]
+    fn prefix_waits_for_the_hole_and_survives_wraparound() {
+        let p = Prefix::new(0, 4);
+        for round in 0..5u64 {
+            let base = round * 4;
+            for ts in [base + 4, base + 2, base + 3] {
+                p.mark(ts);
+                assert_eq!(p.upto(), base, "ts {ts} ne chhed paar kar liya");
+            }
+            p.mark(base + 1);
+            assert_eq!(p.upto(), base + 4);
+        }
+    }
+
+    // Plan ke shards badhte order mein (lock order) aur har key ek hi baar.
+    #[test]
+    fn plan_is_sorted_by_shard() {
+        let shards = Shards::new();
+        let keys: Vec<Bytes> = (0..500u32)
+            .map(|i| Bytes::from(i.to_be_bytes().to_vec()))
+            .collect();
+        let plan = shards.plan(keys.iter());
+        assert!(plan.windows(2).all(|w| w[0].0 < w[1].0));
+        assert_eq!(plan.iter().map(|(_, k)| k.len()).sum::<usize>(), 500);
+        assert!(plan.len() > 1);
+    }
+}

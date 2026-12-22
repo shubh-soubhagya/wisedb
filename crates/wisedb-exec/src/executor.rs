@@ -13,8 +13,9 @@ use wisedb_model::{
     ColType, ColumnDef, DataModel, Datum, Filter, HnswSettings, HybridOptions, HybridStrategy,
     Metric, ModelDb, ModelTxn, TableSchema, VectorColDef,
 };
+use wisedb_storage::Ts;
 
-use crate::applier::{Applier, LocalApplier};
+use crate::applier::{Applier, LocalApplier, PendingCommit};
 use crate::error::{ExecError, Result};
 use crate::eval::{columns as expr_columns, eq_conjuncts, eval, json_to_datum};
 use crate::session::{QueryResult, Session};
@@ -47,6 +48,16 @@ pub(crate) enum Plan {
     DocId(Datum),
     /// Document collection ka poora scan.
     DocFull,
+}
+
+// Ek script ke pipelined commits (dekho `execute_script`).
+struct Pipeline {
+    // Statement ka number aur uska abhi tak na-durable commit.
+    commits: Vec<(usize, PendingCommit)>,
+    // Aakhri commit ts: agla transaction yahan tak ka data dekhta hai.
+    last: Ts,
+    // Abhi chal raha statement.
+    statement: usize,
 }
 
 /// Lazy rows ka stream: `(resume_key, row)`.
@@ -84,18 +95,90 @@ impl Executor {
     /// - baaki: session ki transaction mein, ya (na ho to) auto-commit. Khuli transaction mein statement fail ho to
     ///   transaction khuli rehti hai (uska adha likha hissa bhi); `Rollback` karna user ka kaam hai.
     pub fn execute(&self, session: &mut Session, op: Op) -> Result<QueryResult> {
+        self.execute_in(session, op, None)
+    }
+
+    /// `ops` ko order mein chalao (har ek `execute` jaisa), par commits **pipeline** karo: har commit ka fsync alag se
+    /// rukne ke bajaye aakhir mein sabka ek saath `wait`, isliye ek client ke N txns N se bahut kam fsync mein aate hain.
+    /// Script ke andar har transaction pichhle commits ko dekhta hai (read-your-writes).
+    ///
+    /// Lautata hai: pehle fail hue statement se PEHLE ke statements ke nateeje, aur wo error (`None` = sab safal). Jab ye
+    /// lautta hai tab tak diye gaye har nateeje ka commit durable ho chuka hai.
+    pub fn execute_script(
+        &self,
+        session: &mut Session,
+        ops: Vec<Op>,
+    ) -> (Vec<QueryResult>, Option<ExecError>) {
+        let mut pipeline = Pipeline {
+            commits: Vec::new(),
+            // Ts(0) = abhi koi pipelined commit nahi.
+            last: Ts(0),
+            statement: 0,
+        };
+        let mut results = Vec::with_capacity(ops.len());
+        let mut failed = None;
+        for (n, op) in ops.into_iter().enumerate() {
+            pipeline.statement = n;
+            match self.execute_in(session, op, Some(&mut pipeline)) {
+                Ok(r) => results.push(r),
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
+            }
+        }
+        // Error ke baad bhi: pehle ke commits ho chuke hain, unka intezaar zaroori. Pehla wait-fail baaki error se upar
+        // (wo statement pehle aata hai), aur uske nateeje se aage kuch nahi lautate.
+        for (n, commit) in pipeline.commits {
+            if let Err(e) = commit.wait() {
+                results.truncate(n);
+                return (results, Some(e));
+            }
+        }
+        (results, failed)
+    }
+
+    // Pipeline ho to commit_async + handle yaad rakho; warna seedha commit.
+    fn commit(&self, txn: ModelTxn, pipeline: Option<&mut Pipeline>) -> Result<()> {
+        match pipeline {
+            None => {
+                self.applier.commit(txn)?;
+            }
+            Some(p) => {
+                let commit = self.applier.commit_async(txn)?;
+                p.last = p.last.max(commit.ts());
+                p.commits.push((p.statement, commit));
+            }
+        }
+        Ok(())
+    }
+
+    // Naya transaction: pipeline mein pichhle commits dikhne chahiye.
+    fn begin(&self, pipeline: Option<&mut Pipeline>) -> ModelTxn {
+        match pipeline {
+            Some(p) if p.last > Ts(0) => self.db.begin_after(p.last),
+            _ => self.db.begin(),
+        }
+    }
+
+    fn execute_in(
+        &self,
+        session: &mut Session,
+        op: Op,
+        mut pipeline: Option<&mut Pipeline>,
+    ) -> Result<QueryResult> {
         match op {
             Op::Begin => {
                 if session.txn.is_some() {
                     return Err(ExecError::TransactionOpen);
                 }
-                session.txn = Some(self.db.begin());
+                session.txn = Some(self.begin(pipeline));
                 session.txn_started = Some(std::time::Instant::now());
                 Ok(QueryResult::Ok)
             }
             Op::Commit => {
                 let txn = session.txn.take().ok_or(ExecError::NoTransaction)?;
-                self.applier.commit(txn)?;
+                self.commit(txn, pipeline)?;
                 Ok(QueryResult::Ok)
             }
             Op::Rollback => {
@@ -120,12 +203,12 @@ impl Executor {
                     return Ok(out);
                 }
                 // Auto-commit: error par txn drop = rollback.
-                let mut txn = self.db.begin();
+                let mut txn = self.begin(pipeline.as_deref_mut());
                 txn.set_deadline(limits.deadline);
                 let out = self.run(&mut txn, op)?;
                 // Commit se PEHLE: bade nateeje wala statement kuch likhta bhi nahi.
                 check_rows(&out, limits.max_rows)?;
-                self.applier.commit(txn)?;
+                self.commit(txn, pipeline)?;
                 Ok(out)
             }
         }

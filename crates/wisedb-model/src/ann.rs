@@ -24,7 +24,7 @@ use std::time::Instant;
 use serde_json::Value;
 use std::sync::atomic::Ordering;
 use wisedb_storage::Ts;
-use wisedb_txn::{Txn, TxnManager};
+use wisedb_txn::{CommitHandle, Txn, TxnManager};
 
 use crate::catalog::Catalog;
 use crate::datum::Datum;
@@ -162,6 +162,15 @@ impl ModelDb {
         ModelTxn {
             db: Arc::clone(self),
             txn: self.manager().begin(),
+            pending: Vec::new(),
+        }
+    }
+
+    /// Pipeline ka transaction: `after` ts tak ke (abhi fsync na hue) commits bhi dikhte hain. Niyam: `TxnManager::begin_after`.
+    pub fn begin_after(self: &Arc<Self>, after: Ts) -> ModelTxn {
+        ModelTxn {
+            db: Arc::clone(self),
+            txn: self.manager().begin_after(after),
             pending: Vec::new(),
         }
     }
@@ -306,6 +315,47 @@ pub(crate) fn vector_col<'a>(
     Ok(vc)
 }
 
+/// [`ModelTxn::commit_async`] ka nateeja. `wait()` safal hone se pehle commit ko ack mat samjho; drop karne par bhi
+/// durable hone tak ruka jaata hai.
+#[derive(Debug)]
+#[must_use = "wait() ke bina commit ka nateeja pata nahi chalta"]
+pub struct ModelCommitHandle {
+    db: Arc<ModelDb>,
+    // `None` = poora ho chuka (dobara nahi).
+    handle: Option<CommitHandle>,
+    // Is commit mein har vector index ke kitne badlav (indexer ko batane ke liye).
+    counts: BTreeMap<u32, usize>,
+}
+
+impl ModelCommitHandle {
+    /// Commit ka ts.
+    pub fn ts(&self) -> Ts {
+        self.handle.as_ref().map_or(Ts(0), CommitHandle::ts)
+    }
+
+    /// Durable hone tak ruko.
+    pub fn wait(mut self) -> Result<Ts> {
+        self.complete()
+    }
+
+    // Fsync ka intezaar, phir indexer ko khabar.
+    fn complete(&mut self) -> Result<Ts> {
+        let Some(handle) = self.handle.take() else {
+            return Ok(Ts(0));
+        };
+        let ts = handle.wait()?;
+        self.db.indexer.committed(ts.0, &self.counts);
+        Ok(ts)
+    }
+}
+
+impl Drop for ModelCommitHandle {
+    fn drop(&mut self) {
+        // Error manager ke poison mein yaad rehta hai; yahan lautane ki jagah nahi.
+        let _ = self.complete();
+    }
+}
+
 /// Ek transaction jo vectors ka graph bhi sambhalta hai. Vector wali table ke liye `ModelStore` seedha mat chalao;
 /// is wrapper se chalao, warna graph storage se alag ho jayega (`drop_ann_indexes` se theek hota hai).
 #[derive(Debug)]
@@ -334,6 +384,12 @@ impl ModelTxn {
     /// Commit. Vector badlav data ke saath usi atomic batch mein index log mein jaate hain; graph baad mein background
     /// indexer banata hai. `Err` ka matlab commit nahi hua: storage commit ke baad koi fail hone wala kaam nahi.
     pub fn commit(self) -> Result<Ts> {
+        self.commit_async()?.wait()
+    }
+
+    /// `commit` ka pipelined roop: conflict check + WAL append, fsync ka intezaar handle ke `wait()` mein.
+    /// Indexer ko commit ki khabar `wait()` ke baad milti hai (usse pehle entries kisi naye snapshot mein hoti hi nahi).
+    pub fn commit_async(self) -> Result<ModelCommitHandle> {
         let Self {
             db,
             mut txn,
@@ -349,9 +405,12 @@ impl ModelTxn {
             *counts.entry(op.index_id).or_insert(0) += 1;
         }
         db.indexer.throttle(&counts); // commit se PEHLE: rukna theek, fail hona nahi
-        let ts = txn.commit()?;
-        db.indexer.committed(ts.0, &counts);
-        Ok(ts)
+        let handle = txn.commit_async()?;
+        Ok(ModelCommitHandle {
+            db,
+            handle: Some(handle),
+            counts,
+        })
     }
 
     /// Rollback: storage aur graph dono mein kuch nahi.
