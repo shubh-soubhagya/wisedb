@@ -176,6 +176,14 @@ pub fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
 /// Model data ke key range ka (exclusive) ant: `0x00..DATA_END`. Isse upar ke prefixes (Raft meta wagairah) data nahi hain.
 pub const DATA_END: u8 = 0x20;
 
+/// ANN index log ka prefix (`0xF1 ++ index_id`): asli key `prefix ++ commit_ts (8 BE) ++ enc(pk)`. Model data ke range
+/// (`0x00..DATA_END`) se bahar hai: ye har node ka apna kaam-chalau log hai, Raft snapshot mein nahi jaata.
+pub fn ann_log_prefix(index_id: u32) -> Vec<u8> {
+    let mut k = vec![0xF1];
+    k.extend_from_slice(&index_id.to_be_bytes());
+    k
+}
+
 /// Meta key (`0xF2 ++ name`): model data ke range se bahar, atomic commit mein model ke saath likhi ja sakti hai.
 pub fn meta_key(name: &[u8]) -> Vec<u8> {
     let mut k = Vec::with_capacity(1 + name.len());
