@@ -221,8 +221,23 @@ fn code_hint(code: i32) -> Option<&'static str> {
         ErrorCode::PermissionDenied => Some(
             "(admin command ke liye CLI ko --admin-token-file do aur server par bhi wahi token)",
         ),
+        ErrorCode::Busy => Some("(server BUSY: thodi der baad ya doosre node se try karo)"),
         ErrorCode::Ok | ErrorCode::Invalid | ErrorCode::NotLeader | ErrorCode::Internal => None,
     }
+}
+
+// BUSY par kitni baar dobara bhejein.
+const BUSY_RETRIES: u32 = 5;
+
+// Server ne BUSY diya ho to kitni der rukein: uska `retry-after-ms`, har koshish par dugna (adhiktam 2 s). `None` = BUSY nahi.
+fn busy_backoff(status: &tonic::Status, attempt: u32) -> Option<std::time::Duration> {
+    let meta = |k: &str| status.metadata().get(k)?.to_str().ok()?.parse::<u64>().ok();
+    if meta("wisedb-code") != Some(ErrorCode::Busy as u64) {
+        return None;
+    }
+    let base = meta("retry-after-ms").unwrap_or(50);
+    let ms = base.saturating_mul(1 << attempt.min(6)).min(2_000);
+    Some(std::time::Duration::from_millis(ms))
 }
 
 // Server se judi connection. `leader_addr` aaye (follower ne mana kiya) to leader se judkar wahi text dobara bhejta hai,
@@ -306,6 +321,7 @@ impl Conn {
     // par sirf jab kuch chhapa hi nahi tha (warna adha script do baar chal jaata).
     async fn send(&mut self, text: String) -> Result<bool, String> {
         let mut redirects = 0;
+        let mut busy = 0;
         'again: loop {
             let req = ExecuteRequest {
                 session_id: self.session_id.clone(),
@@ -327,7 +343,15 @@ impl Conn {
                             .into(),
                     );
                 }
-                Err(st) => return Err(st.message().to_string()),
+                // BUSY = request chali hi nahi, isliye dobara bhejna safe hai (write bhi).
+                Err(st) => match busy_backoff(&st, busy) {
+                    Some(wait) if busy < BUSY_RETRIES => {
+                        busy += 1;
+                        tokio::time::sleep(wait).await;
+                        continue 'again;
+                    }
+                    _ => return Err(st.message().to_string()),
+                },
             };
             let mut printer = Printer::default();
             let mut finished = false;
@@ -473,6 +497,21 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // BUSY par hi backoff, server ke `retry-after-ms` se shuru, badhta hua par 2 s se upar nahi.
+    #[test]
+    fn busy_backoff_uses_the_server_hint() {
+        let mut st = tonic::Status::resource_exhausted("x");
+        assert!(
+            busy_backoff(&st, 0).is_none(),
+            "row limit wala error BUSY nahi"
+        );
+        st.metadata_mut()
+            .insert("wisedb-code", (ErrorCode::Busy as i32).into());
+        st.metadata_mut().insert("retry-after-ms", 100.into());
+        let ms = |a| busy_backoff(&st, a).map(|d| d.as_millis());
+        assert_eq!((ms(0), ms(1), ms(20)), (Some(100), Some(200), Some(2000)));
+    }
 
     // `--param` kism ke saath padha jaata hai; hostile text bhi sirf text.
     #[test]

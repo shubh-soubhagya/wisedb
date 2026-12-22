@@ -10,7 +10,7 @@ use wisedb_raft::RaftNode;
 
 use crate::cluster::ClusterBackend;
 use crate::convert::{code_of, result_to_pb};
-use crate::gate::{Gate, ServiceConfig};
+use crate::gate::{Class, Gate, ServiceConfig};
 use crate::pb::wise_db_server::WiseDb;
 use crate::pb::{
     self, CloseCursorRequest, CloseCursorResponse, CursorResponse, ErrorCode, ExecuteRequest,
@@ -90,7 +90,7 @@ impl WiseDbService {
             exec: Arc::new(exec),
             sessions: SessionTable::new(cfg.session),
             cluster: None,
-            gate: Gate::new(cfg.max_inflight),
+            gate: Gate::new(&cfg),
             cfg,
             admin_token: None,
         }
@@ -137,7 +137,7 @@ impl WiseDbService {
             exec,
             sessions: SessionTable::new(cfg.session),
             cluster: Some(backend),
-            gate: Gate::new(cfg.max_inflight),
+            gate: Gate::new(&cfg),
             cfg,
             admin_token: None,
         }
@@ -241,6 +241,15 @@ fn parse_consistency(v: i32) -> Result<Option<Consistency>, Status> {
     }
 }
 
+// Gate ki class request ke consistency field se (dekho `gate` module docs).
+fn class_of(consistency: i32) -> Class {
+    if consistency == pb::Consistency::Eventual as i32 {
+        Class::Read
+    } else {
+        Class::Write
+    }
+}
+
 // Cursor/stream ki jagah galti ka seedha jawab.
 fn cursor_error(msg: &str, code: ErrorCode) -> CursorResponse {
     CursorResponse {
@@ -263,7 +272,7 @@ impl WiseDb for WiseDbService {
         let req = request.into_inner();
         // Gate pehle: drain mein UNAVAILABLE, bhare hue par RESOURCE_EXHAUSTED. Admission request ke poore kaam tak
         // (blocking thread khatam hone tak) zinda rehti hai.
-        let admission = self.gate.admit()?;
+        let admission = self.gate.admit(class_of(req.consistency)).await?;
         if let Some(why) = self.fatal() {
             return Err(Status::unavailable(format!(
                 "node fail-stop mein hai: {why}"
@@ -339,7 +348,7 @@ impl WiseDb for WiseDbService {
         request: Request<PrepareRequest>,
     ) -> Result<Response<PrepareResponse>, Status> {
         let req = request.into_inner();
-        let admission = self.gate.admit()?;
+        let admission = self.gate.admit(Class::Write).await?;
         if let Some(why) = self.fatal() {
             return Err(Status::unavailable(format!(
                 "node fail-stop mein hai: {why}"
@@ -382,7 +391,7 @@ impl WiseDb for WiseDbService {
         &self,
         _request: Request<OpenSessionRequest>,
     ) -> Result<Response<OpenSessionResponse>, Status> {
-        let _admission = self.gate.admit()?;
+        let _admission = self.gate.admit(Class::Write).await?;
         if let Some(why) = self.fatal() {
             return Err(Status::unavailable(format!(
                 "node fail-stop mein hai: {why}"
@@ -408,7 +417,7 @@ impl WiseDb for WiseDbService {
         let admin = crate::auth::is_admin(request.metadata(), self.admin_token.as_deref());
         let req = request.into_inner();
         // Stream poori der admission rakhta hai (drain use poora hone deta hai, max_inflight use ginta hai).
-        let admission = self.gate.admit()?;
+        let admission = self.gate.admit(class_of(req.consistency)).await?;
         if let Some(why) = self.fatal() {
             return Err(Status::unavailable(format!(
                 "node fail-stop mein hai: {why}"
@@ -505,7 +514,7 @@ impl WiseDb for WiseDbService {
         request: Request<OpenCursorRequest>,
     ) -> Result<Response<CursorResponse>, Status> {
         let req = request.into_inner();
-        let admission = self.gate.admit()?;
+        let admission = self.gate.admit(class_of(req.consistency)).await?;
         if let Some(why) = self.fatal() {
             return Err(Status::unavailable(format!(
                 "node fail-stop mein hai: {why}"
@@ -558,7 +567,7 @@ impl WiseDb for WiseDbService {
         request: Request<FetchMoreRequest>,
     ) -> Result<Response<CursorResponse>, Status> {
         let req = request.into_inner();
-        let admission = self.gate.admit()?;
+        let admission = self.gate.admit(Class::Read).await?;
         if let Some(why) = self.fatal() {
             return Err(Status::unavailable(format!(
                 "node fail-stop mein hai: {why}"

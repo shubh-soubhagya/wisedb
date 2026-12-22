@@ -23,7 +23,7 @@ pub mod transport;
 
 pub use auth::AuthInterceptor;
 pub use cluster::ClusterBackend;
-pub use gate::{Gate, ServiceConfig};
+pub use gate::{default_max_inflight, Class, Gate, GateStats, ServiceConfig};
 pub use join::join_cluster;
 pub use peer::{PeerService, WiseDbPeerServer};
 pub use server::{serve, PeerListener, ServeConfig, ServeExit};
