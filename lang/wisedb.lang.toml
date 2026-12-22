@@ -16,6 +16,7 @@ case_sensitive = false
 statement_end = "{{STMT_END}}"      # jaise ";" ya "\n" (newline)
 # comment = "{{COMMENT_PREFIX}}"    # optional: line comment ka prefix
 # star = "{{STAR}}"                 # optional: "saare columns" ka symbol/word
+# param = "{{PARAM}}"             # optional: prepared statement mein value ki jagah (jaise "?")
 
 [operators]
 eq = "{{OP_EQ}}"

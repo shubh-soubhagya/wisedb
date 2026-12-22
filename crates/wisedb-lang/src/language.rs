@@ -22,6 +22,7 @@ struct RawMeta {
     statement_end: String,
     comment: Option<String>,
     star: Option<String>,
+    param: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -280,6 +281,8 @@ pub struct Language {
     pub types: Types,
     /// `select *` jaisa star (agar language mein hai).
     pub star: Option<Vec<Tok>>,
+    /// Prepared statement mein value ki jagah likha jaane wala token (`[meta] param`; na ho to params nahi).
+    pub param: Option<Tok>,
     /// Commands.
     pub commands: Vec<Command>,
     // Reserved words (normalised): naam (ident) inme se nahi ho sakte.
@@ -333,6 +336,7 @@ impl Language {
         let m = &raw.meta;
         all.extend([m.statement_end.clone()]);
         all.extend(m.star.clone());
+        all.extend(m.param.clone());
         let o = &raw.operators;
         all.extend([
             o.eq.clone(),
@@ -437,6 +441,17 @@ impl Language {
             .as_deref()
             .map(|s| toks(s, "meta.star"))
             .transpose()?;
+        // Param marker: ek hi token, aur language mein kahin aur use na ho (warna value aur keyword mein farq nahi rahega).
+        let param = match m.param.as_deref() {
+            None => None,
+            Some(s) => {
+                let v = toks(s, "meta.param")?;
+                if v.len() != 1 {
+                    return Err(invalid("meta.param ek hi token hona chahiye".into()));
+                }
+                Some(v[0].clone())
+            }
+        };
 
         let mut commands = Vec::new();
         for (name, rc) in &raw.commands {
@@ -542,15 +557,42 @@ impl Language {
             literals,
             types,
             star,
+            param,
             commands,
             reserved: HashSet::new(),
         };
         lang.reserved = lang.collect_reserved();
+        if let Some(p) = &lang.param {
+            let clash = lang.all_tokens().iter().any(|t| lang.tok_eq(t, p));
+            let punct = matches!(p, Tok::Sym(s) if crate::lexer::PUNCT.contains(&s.as_str()));
+            if clash || punct || *p == lang.statement_end {
+                return Err(invalid(
+                    "meta.param ka token language mein pehle se use ho raha hai".into(),
+                ));
+            }
+        }
         Ok(lang)
     }
 
     // Har Word jo language ka hissa hai (naam ke roop mein mana).
     fn collect_reserved(&self) -> HashSet<String> {
+        let mut words: HashSet<String> = self
+            .all_tokens()
+            .into_iter()
+            .filter_map(|t| match t {
+                Tok::Word(w) => Some(self.norm(&w)),
+                _ => None,
+            })
+            .collect();
+        // Param marker word ho to wo bhi naam nahi ban sakta.
+        if let Some(Tok::Word(w)) = &self.param {
+            words.insert(self.norm(w));
+        }
+        words
+    }
+
+    // Language ke saare apne tokens (param marker ke bina).
+    fn all_tokens(&self) -> Vec<Tok> {
         fn words(nodes: &[Node], out: &mut Vec<Tok>) {
             for n in nodes {
                 match n {
@@ -590,12 +632,7 @@ impl Language {
             all.extend(v.iter().cloned());
         }
         all.extend(self.star.iter().flatten().cloned());
-        all.into_iter()
-            .filter_map(|t| match t {
-                Tok::Word(w) => Some(self.norm(&w)),
-                _ => None,
-            })
-            .collect()
+        all
     }
 
     /// Word ko tulna ke liye normalise (case-insensitive ho to lowercase).

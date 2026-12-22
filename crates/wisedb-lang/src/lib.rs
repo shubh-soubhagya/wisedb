@@ -10,9 +10,11 @@ pub mod lexer;
 pub mod op;
 pub mod parser;
 pub mod pattern;
+pub mod prepared;
 
 pub use error::{LangError, Result};
 pub use language::Language;
+pub use prepared::{Prepared, PreparedCache};
 /// Expression (filter) ki adhiktam gehrai (Not / And / Or / bracket milakar). Isse zyada par parse error.
 /// Wajah: gehre `Expr` ka recursive drop/eval stack overflow karta hai, aur `serde_json` (Raft log) ki apni recursion
 /// limit 128 hai: parse ho jaaye par follower deserialize na kar paaye to cluster atak jaata.

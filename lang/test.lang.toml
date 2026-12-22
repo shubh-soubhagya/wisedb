@@ -7,6 +7,7 @@ case_sensitive = false
 statement_end = ";"
 comment = "#"
 star = "kw_all"
+param = "kw_arg"
 
 [operators]
 eq = "=="

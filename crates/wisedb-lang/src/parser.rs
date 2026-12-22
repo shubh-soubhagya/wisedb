@@ -12,6 +12,7 @@ use crate::language::{Command, Language, OpKind};
 use crate::lexer::{Spanned, Tok};
 use crate::op::{CmpOp, Consistency, Expr, IndexKind, KeySpec, Op, Projection};
 use crate::pattern::{Node, SlotKind};
+use crate::prepared::{Prepared, PreparedStmt};
 
 // Slot se pakdi hui value.
 #[derive(Clone, Debug)]
@@ -38,6 +39,17 @@ struct Fail {
 
 type M<T> = std::result::Result<T, Fail>;
 
+// Param marker mile to kya karein.
+#[derive(Clone, Copy)]
+enum Binding<'a> {
+    // Aam parse: marker galti hai.
+    None,
+    // Prepare: sirf dhancha jaanchna hai, value ki jagah khaali.
+    Check,
+    // Bind: is statement ke pehle param ka index aur saari values.
+    Values(usize, &'a [Datum]),
+}
+
 struct Cur<'a> {
     toks: &'a [Spanned],
     pos: usize,
@@ -45,6 +57,8 @@ struct Cur<'a> {
     nest: usize,
     // Abhi-abhi bane expression ke tree ki gehrai (har and/or/not +1, bracket +0).
     depth: usize,
+    // Param marker ka matlab.
+    binding: Binding<'a>,
 }
 
 impl<'a> Cur<'a> {
@@ -120,7 +134,39 @@ impl Language {
         Ok(v)
     }
 
+    // Agla token param marker ho to use khao aur uski value do. `Ok(None)` = marker nahi.
+    fn param(&self, cur: &mut Cur<'_>) -> M<Option<Datum>> {
+        let Some(marker) = &self.param else {
+            return Ok(None);
+        };
+        if !cur.peek().is_some_and(|t| self.tok_eq(t, marker)) {
+            return Ok(None);
+        }
+        let value = match cur.binding {
+            Binding::None => {
+                return cur.fail("value (param marker sirf Prepare / params ke saath)")
+            }
+            Binding::Check => Datum::Null,
+            Binding::Values(first, values) => {
+                // Index = statement mein is se pehle ke markers (backtracking se asar nahi padta).
+                let before = cur.toks[..cur.pos]
+                    .iter()
+                    .filter(|t| self.tok_eq(&t.tok, marker))
+                    .count();
+                match values.get(first + before) {
+                    Some(v) => v.clone(),
+                    None => return cur.fail("param ki value"),
+                }
+            }
+        };
+        cur.pos += 1;
+        Ok(Some(value))
+    }
+
     fn literal(&self, cur: &mut Cur<'_>) -> M<Datum> {
+        if let Some(v) = self.param(cur)? {
+            return Ok(v);
+        }
         match cur.peek() {
             Some(Tok::Int(i)) => {
                 cur.pos += 1;
@@ -150,7 +196,21 @@ impl Language {
         }
     }
 
+    // `int` slot (k, limit, ...): number ya int param.
     fn int(&self, cur: &mut Cur<'_>) -> M<i64> {
+        match self.param(cur)? {
+            Some(Datum::Int(i)) => Ok(i),
+            Some(Datum::Null) if matches!(cur.binding, Binding::Check) => Ok(0),
+            Some(_) => {
+                cur.pos -= 1;
+                cur.fail("poora number (int param)")
+            }
+            None => self.int_literal(cur),
+        }
+    }
+
+    // Sirf likha hua number (schema jaise vector ka dim param nahi ho sakta).
+    fn int_literal(&self, cur: &mut Cur<'_>) -> M<i64> {
         match cur.peek() {
             Some(Tok::Int(i)) => {
                 cur.pos += 1;
@@ -177,7 +237,7 @@ impl Language {
             ColType::Json
         } else if self.eat_seq(cur, &t.vector) {
             self.expect_seq(cur, &[Tok::Sym("(".into())])?;
-            let dim = self.int(cur)?;
+            let dim = self.int_literal(cur)?;
             let dim = u16::try_from(dim).ok().filter(|d| *d > 0).ok_or(Fail {
                 pos: cur.pos.saturating_sub(1),
                 expected: "vector ka dim 1..=65535".into(),
@@ -191,7 +251,17 @@ impl Language {
         Ok(ColumnDef { name, ty, nullable })
     }
 
+    // Vector slot: `[ .. ]` ya poora vector ek param mein (binary, text parse nahi).
     fn vector(&self, cur: &mut Cur<'_>) -> M<Vec<f32>> {
+        match self.param(cur)? {
+            Some(Datum::Vector(v)) => return Ok(v),
+            Some(Datum::Null) if matches!(cur.binding, Binding::Check) => return Ok(Vec::new()),
+            Some(_) => {
+                cur.pos -= 1;
+                return cur.fail("vector param");
+            }
+            None => {}
+        }
         self.expect_seq(cur, &[Tok::Sym("[".into())])?;
         let v = self.list(cur, |_, c| match c.peek() {
             Some(Tok::Int(i)) => {
@@ -378,29 +448,66 @@ impl Language {
         Ok(())
     }
 
-    // Ek statement ke tokens par saare commands try karo.
-    fn parse_statement(&self, toks: &[Spanned], end_hint: (usize, usize)) -> Result<Op> {
-        let mut winners: Vec<(&Command, HashMap<String, Value>)> = Vec::new();
+    // Ek command ko poore statement par lagao.
+    fn match_command(
+        &self,
+        cmd: &Command,
+        toks: &[Spanned],
+        binding: Binding<'_>,
+    ) -> M<HashMap<String, Value>> {
+        let mut cur = Cur {
+            toks,
+            pos: 0,
+            nest: 0,
+            depth: 0,
+            binding,
+        };
+        let mut caps = HashMap::new();
+        self.match_nodes(cmd, &cmd.nodes, &mut cur, &mut caps)?;
+        if cur.pos != toks.len() {
+            return cur.fail("statement ka ant (ya aur kuch nahi)");
+        }
+        Ok(caps)
+    }
+
+    fn fail_to_error(toks: &[Spanned], f: Fail, end_hint: (usize, usize)) -> LangError {
+        let (line, col) = toks.get(f.pos).map_or(end_hint, |t| (t.line, t.col));
+        let got = toks.get(f.pos).map_or("statement ka ant".to_string(), |t| {
+            format!("`{}`", describe(std::slice::from_ref(&t.tok)))
+        });
+        LangError::Parse {
+            line,
+            col,
+            msg: format!("{} chahiye tha, {got} mila", f.expected),
+        }
+    }
+
+    fn finish_op(
+        &self,
+        cmd: &Command,
+        caps: HashMap<String, Value>,
+        toks: &[Spanned],
+        end_hint: (usize, usize),
+    ) -> Result<Op> {
+        self.build_op(cmd, caps).map_err(|m| LangError::Parse {
+            line: toks.first().map_or(end_hint.0, |t| t.line),
+            col: toks.first().map_or(end_hint.1, |t| t.col),
+            msg: m,
+        })
+    }
+
+    // Ek statement ke tokens par saare commands try karo: jeetne wale ka index aur uske slots.
+    fn pick_command(
+        &self,
+        toks: &[Spanned],
+        end_hint: (usize, usize),
+        binding: Binding<'_>,
+    ) -> Result<(usize, HashMap<String, Value>)> {
+        let mut winners: Vec<(usize, HashMap<String, Value>)> = Vec::new();
         let mut furthest: Option<Fail> = None;
-        for cmd in &self.commands {
-            let mut cur = Cur {
-                toks,
-                pos: 0,
-                nest: 0,
-                depth: 0,
-            };
-            let mut caps = HashMap::new();
-            let r = self
-                .match_nodes(cmd, &cmd.nodes, &mut cur, &mut caps)
-                .and_then(|()| {
-                    if cur.pos == toks.len() {
-                        Ok(())
-                    } else {
-                        cur.fail("statement ka ant (ya aur kuch nahi)")
-                    }
-                });
-            match r {
-                Ok(()) => winners.push((cmd, caps)),
+        for (i, cmd) in self.commands.iter().enumerate() {
+            match self.match_command(cmd, toks, binding) {
+                Ok(caps) => winners.push((i, caps)),
                 Err(f) => {
                     if furthest.as_ref().is_none_or(|b| f.pos > b.pos) {
                         furthest = Some(f);
@@ -409,31 +516,19 @@ impl Language {
             }
         }
         match winners.len() {
-            1 => {
-                let (cmd, caps) = winners.remove(0);
-                self.build_op(cmd, caps).map_err(|m| LangError::Parse {
-                    line: toks.first().map_or(end_hint.0, |t| t.line),
-                    col: toks.first().map_or(end_hint.1, |t| t.col),
-                    msg: m,
-                })
-            }
+            1 => Ok(winners.remove(0)),
             0 => {
                 let f = furthest.unwrap_or(Fail {
                     pos: 0,
                     expected: "koi command".into(),
                 });
-                let (line, col) = toks.get(f.pos).map_or(end_hint, |t| (t.line, t.col));
-                let got = toks.get(f.pos).map_or("statement ka ant".to_string(), |t| {
-                    format!("`{}`", describe(std::slice::from_ref(&t.tok)))
-                });
-                Err(LangError::Parse {
-                    line,
-                    col,
-                    msg: format!("{} chahiye tha, {got} mila", f.expected),
-                })
+                Err(Self::fail_to_error(toks, f, end_hint))
             }
             _ => Err(LangError::Ambiguous(
-                winners.iter().map(|(c, _)| c.name.clone()).collect(),
+                winners
+                    .iter()
+                    .map(|(i, _)| self.commands[*i].name.clone())
+                    .collect(),
             )),
         }
     }
@@ -490,6 +585,7 @@ impl Language {
         ) -> std::result::Result<Vec<u8>, String> {
             match caps.remove(k) {
                 Some(Value::Literal(Datum::Text(s))) => Ok(s.into_bytes()),
+                Some(Value::Literal(Datum::Bytes(b))) => Ok(b), // sirf param se aa sakta hai
                 Some(Value::Literal(_)) => Err(format!("`{k}` string hona chahiye")),
                 _ => Err(format!("slot `{k}` nahi mila")),
             }
@@ -639,8 +735,8 @@ impl Language {
         }
     }
 
-    /// Text ke saare statements (statement_end se alag), khaali wale chhod kar.
-    pub fn parse_script(&self, text: &str) -> Result<Vec<Op>> {
+    // Text ko tokens mein, aur end position (error ke liye).
+    fn lex_script(&self, text: &str) -> Result<(Vec<Spanned>, (usize, usize))> {
         // Bahut bada text lex hone se pehle hi mana (memory/time).
         if text.len() > crate::MAX_SCRIPT_BYTES {
             return Err(LangError::Parse {
@@ -655,12 +751,85 @@ impl Language {
         }
         let toks = self.lexer.lex(text)?;
         let end_pos = toks.last().map_or((1, 1), |t| (t.line, t.col));
+        Ok((toks, end_pos))
+    }
+
+    /// Text ke saare statements (statement_end se alag), khaali wale chhod kar.
+    pub fn parse_script(&self, text: &str) -> Result<Vec<Op>> {
+        let (toks, end_pos) = self.lex_script(text)?;
         let mut ops = Vec::new();
         for stmt in toks.split(|t| t.tok == self.statement_end) {
             if stmt.is_empty() {
                 continue;
             }
-            ops.push(self.parse_statement(stmt, end_pos)?);
+            let (i, caps) = self.pick_command(stmt, end_pos, Binding::None)?;
+            ops.push(self.finish_op(&self.commands[i], caps, stmt, end_pos)?);
+        }
+        Ok(ops)
+    }
+
+    /// Script ko tayyar karo: lex aur har statement ka command ek hi baar. Values ki jagah `[meta] param` wala token.
+    /// Syntax galti yahin milti hai; value ki kism (aur column/value ginti) `bind` par.
+    pub fn prepare(&self, text: &str) -> Result<Prepared> {
+        let (toks, end_pos) = self.lex_script(text)?;
+        let mut stmts = Vec::new();
+        let mut params = 0;
+        for stmt in toks.split(|t| t.tok == self.statement_end) {
+            if stmt.is_empty() {
+                continue;
+            }
+            let (cmd, _) = self.pick_command(stmt, end_pos, Binding::Check)?;
+            stmts.push(PreparedStmt {
+                toks: stmt.to_vec(),
+                cmd,
+                first_param: params,
+            });
+            if let Some(marker) = &self.param {
+                params += stmt.iter().filter(|t| self.tok_eq(&t.tok, marker)).count();
+            }
+        }
+        Ok(Prepared {
+            stmts,
+            params,
+            end_pos,
+        })
+    }
+
+    /// Values jod kar `Op` banao. Ginti barabar honi chahiye; NaN / infinity mana (text se bhi nahi likhe ja sakte).
+    pub fn bind(&self, prepared: &Prepared, values: &[Datum]) -> Result<Vec<Op>> {
+        let bad = |msg: String| LangError::Parse {
+            line: 1,
+            col: 1,
+            msg,
+        };
+        if values.len() != prepared.params {
+            return Err(bad(format!(
+                "{} params chahiye, {} mile",
+                prepared.params,
+                values.len()
+            )));
+        }
+        for (i, v) in values.iter().enumerate() {
+            let finite = match v {
+                Datum::Float(f) => f.is_finite(),
+                Datum::Vector(v) => v.iter().all(|f| f.is_finite()),
+                _ => true,
+            };
+            if !finite {
+                return Err(bad(format!("param {}: NaN/infinity mana", i + 1)));
+            }
+        }
+        let mut ops = Vec::with_capacity(prepared.stmts.len());
+        for s in &prepared.stmts {
+            let cmd = self
+                .commands
+                .get(s.cmd)
+                .ok_or_else(|| bad("prepared statement doosri language ka hai".into()))?;
+            let binding = Binding::Values(s.first_param, values);
+            let caps = self
+                .match_command(cmd, &s.toks, binding)
+                .map_err(|f| Self::fail_to_error(&s.toks, f, prepared.end_pos))?;
+            ops.push(self.finish_op(cmd, caps, &s.toks, prepared.end_pos)?);
         }
         Ok(ops)
     }
