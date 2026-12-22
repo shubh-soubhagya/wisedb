@@ -3,23 +3,26 @@
 //! **Source of truth = storage.** Vectors storage (`06 index_id enc(pk)` keys) mein hain; HNSW graph sirf ek memory
 //! mein rakha cache hai jo kabhi bhi vectors se dobara ban sakta hai (crash/restart par yahi hota hai).
 //!
-//! Graph kab badalta hai? `ModelTxn` apne vector changes `pending` mein jama karta hai; **commit safal hone ke baad**
-//! hi graph mein lagte hain (rollback par kuch nahi). Do commits ke apply ka kram commit ke kram se alag ho sakta
-//! hai, isliye har pk par "aakhri lagaya hua commit_ts" yaad rehta hai: purana op naye ko nahi kuchal sakta.
+//! Graph kab badalta hai? `ModelTxn` apne vector changes `pending` mein jama karta hai; commit unhe data ke saath **usi
+//! atomic batch** mein index log mein likhta hai (rollback par kuch nahi). Graph ko background indexer log se banata hai
+//! (dekho `indexer.rs`); commit graph ko chhoota hi nahi. Har pk par "aakhri lagaya hua commit_ts" yaad rehta hai:
+//! purana op naye ko nahi kuchal sakta.
 //!
-//! Search ek **snapshot par sahi** rehta hai: graph se candidates aate hain, phir har candidate ka vector transaction ke
+//! Search ek **snapshot par sahi** rehta hai: graph aur abhi-tak-na-lagi log entries se candidates aate hain, phir har candidate ka vector transaction ke
 //! snapshot se dobara padha jaata hai (apni likhi hui samet) aur distance wahin se nikalta hai. Isse:
 //! - snapshot ke baad insert hue vectors nahi dikhte, apni uncommitted inserts dikhti hain;
 //! - badla hua vector ho to sahi (snapshot wala) distance milta hai.
 //!
 //! Seema (jaan-boojhkar): snapshot ke **baad delete/update** hui row graph se nikal chuki ho to is purane snapshot ko
-//! wo nahi milegi (recall thoda kam; exact `vector_search` hamesha poora hai). Aur commit aur graph-apply ke beech
-//! ki chhoti si khidki mein naya commit search mein der se dikh sakta hai.
+//! wo nahi milegi (recall thoda kam; exact `vector_search` hamesha poora hai).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::thread::JoinHandle;
+use std::time::Instant;
 
 use serde_json::Value;
+use std::sync::atomic::Ordering;
 use wisedb_storage::Ts;
 use wisedb_txn::{Txn, TxnManager};
 
@@ -28,7 +31,10 @@ use crate::datum::Datum;
 use crate::encoding::{decode_key, encode_key};
 use crate::error::{ModelError, Result};
 use crate::hnsw::{Hnsw, HnswParams};
-use crate::keys::{kv_key, meta_key, prefix_end, vector_prefix, DATA_END};
+use crate::indexer::{
+    decode_log_value, encode_log_value, log_from, split_log_key, AnnStats, Indexer, Slot,
+};
+use crate::keys::{ann_log_prefix, kv_key, meta_key, prefix_end, vector_prefix, DATA_END};
 use crate::schema::{DataModel, HnswSettings, TableSchema, VectorColDef};
 use crate::store::{Keyed, ModelStore, VectorHit, WideRow};
 use crate::vector::{decode_vector, distance};
@@ -55,20 +61,23 @@ pub struct AnnIndex {
     pks: HashMap<Vec<u8>, Entry>,          // encoded pk -> haal
     pub(crate) rev: HashMap<u64, Vec<u8>>, // node id -> encoded pk
     next_node: u64,
+    /// Is ts tak ke saare commits graph mein hain; isse aage wale search index log se uthati hai.
+    pub(crate) indexed_ts: u64,
 }
 
 impl AnnIndex {
-    fn new(vc: &VectorColDef, params: HnswParams) -> Result<Self> {
+    pub(crate) fn new(vc: &VectorColDef, params: HnswParams) -> Result<Self> {
         Ok(Self {
             hnsw: Hnsw::new(usize::from(vc.dim), vc.metric, params)?,
             pks: HashMap::new(),
             rev: HashMap::new(),
             next_node: 0,
+            indexed_ts: 0,
         })
     }
 
     /// `pk` (encoded) ka vector `vector` karo (`None` = delete), commit `ts` par. Purane ts ka op ignore.
-    fn apply(&mut self, pk: &[u8], vector: Option<&[f32]>, ts: u64) -> Result<()> {
+    pub(crate) fn apply(&mut self, pk: &[u8], vector: Option<&[f32]>, ts: u64) -> Result<()> {
         if self.pks.get(pk).is_some_and(|e| e.ts >= ts) {
             return Ok(());
         }
@@ -105,7 +114,7 @@ impl AnnIndex {
     }
 }
 
-// Commit ke baad graph mein lagne wala ek badlav.
+// Transaction ka ek vector badlav: commit par index log mein jaata hai.
 #[derive(Clone, Debug)]
 pub(crate) struct PendingOp {
     pub(crate) index_id: u32,
@@ -113,12 +122,22 @@ pub(crate) struct PendingOp {
     pub(crate) vector: Option<Vec<f32>>,
 }
 
-/// Shared database handle: transactions ka manager + ANN graphs ka registry.
+/// Shared database handle: transactions ka manager + ANN graphs aur unka background indexer.
 #[derive(Debug)]
 pub struct ModelDb {
-    manager: Arc<TxnManager>,
-    params: HnswParams,
-    indexes: RwLock<HashMap<u32, Arc<RwLock<AnnIndex>>>>, // vector index_id -> graph
+    indexer: Arc<Indexer>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for ModelDb {
+    // Thread ko rok kar uska intezaar: iske baad storage band/dobara khola ja sakta hai.
+    fn drop(&mut self) {
+        self.indexer.shutdown();
+        if let Some(t) = self.thread.take() {
+            // Thread panic hua ho to bhi drop aage badhe.
+            let _ = t.join();
+        }
+    }
 }
 
 impl ModelDb {
@@ -129,82 +148,81 @@ impl ModelDb {
 
     /// Apne HNSW params ke saath.
     pub fn with_params(manager: Arc<TxnManager>, params: HnswParams) -> Arc<Self> {
-        Arc::new(Self {
-            manager,
-            params,
-            indexes: RwLock::new(HashMap::new()),
-        })
+        let (indexer, thread) = Indexer::start(manager, params);
+        Arc::new(Self { indexer, thread })
     }
 
     /// Neeche ka transaction manager.
     pub fn manager(&self) -> &Arc<TxnManager> {
-        &self.manager
+        self.indexer.manager()
     }
 
     /// Naya transaction.
     pub fn begin(self: &Arc<Self>) -> ModelTxn {
         ModelTxn {
             db: Arc::clone(self),
-            txn: self.manager.begin(),
+            txn: self.manager().begin(),
             pending: Vec::new(),
         }
     }
 
-    // Graph lo; na ho to storage ke vectors se banao. Banate waqt registry ka write lock rehta hai, to commit ke
-    // apply ruk jaate hain: jo commit snapshot mein hai wo snapshot se aata hai, jo baad ka hai wo baad mein lagta hai.
-    pub(crate) fn index(&self, vc: &VectorColDef) -> Result<Arc<RwLock<AnnIndex>>> {
-        if let Some(ix) = rd(&self.indexes).get(&vc.index_id) {
-            return Ok(Arc::clone(ix));
-        }
-        let mut map = wr(&self.indexes);
-        if let Some(ix) = map.get(&vc.index_id) {
-            return Ok(Arc::clone(ix));
-        }
-        let snap = self.manager.begin();
-        let ts = snap.read_ts().0;
-        let prefix = vector_prefix(vc.index_id);
-        let end = prefix_end(&prefix)
-            .ok_or_else(|| ModelError::Decode("prefix ka upper bound nahi".into()))?;
-        // Index ke apne settings (`M`) default se upar.
-        let mut params = self.params;
-        if let Some(m) = vc.hnsw.and_then(|h| h.m) {
-            params.m = m;
-            params.ef_construction = params.ef_construction.max(m);
-        }
-        let mut ix = AnnIndex::new(vc, params)?;
-        for item in snap.scan(&prefix, &end)? {
-            let (key, value) = item?;
-            let v = decode_vector(&value, usize::from(vc.dim))?;
-            ix.apply(&key[prefix.len()..], Some(&v), ts)?;
-        }
-        let ix = Arc::new(RwLock::new(ix));
-        map.insert(vc.index_id, Arc::clone(&ix));
-        Ok(ix)
+    /// Indexer ki haalat: kitne badlav graph mein lagne baaki, kitni der se, waghera.
+    pub fn ann_stats(&self) -> AnnStats {
+        self.indexer.stats()
     }
 
-    // Commit ke baad: pending badlav un graphs mein lagao jo bane hue hain (baaki lazily storage se banenge).
-    fn apply(&self, ts: Ts, pending: Vec<PendingOp>) -> Result<()> {
-        if pending.is_empty() {
-            return Ok(());
-        }
-        let map = rd(&self.indexes);
-        for op in pending {
-            if let Some(ix) = map.get(&op.index_id) {
-                wr(ix).apply(&op.pk, op.vector.as_deref(), ts.0)?;
-            }
-        }
-        Ok(())
+    /// Kisi index ke itne se zyada badlav graph mein lagne baaki hon to naye vector commits dheere hote hain.
+    pub fn set_ann_max_delta(&self, max: usize) {
+        self.indexer.max_delta.store(max, Ordering::Relaxed);
+    }
+
+    /// **Sirf tests:** indexer thread roko / chalao. Stable API nahi.
+    #[doc(hidden)]
+    pub fn pause_ann_indexer(&self, paused: bool) {
+        self.indexer.set_paused(paused);
+    }
+
+    /// Indexer ka saara baaki kaam hone tak ruko (benchmark/tests). Ruke hue indexer par turant lautta hai.
+    pub fn wait_ann_indexed(&self) {
+        self.indexer.wait_idle();
+    }
+
+    /// **Sirf tests:** itni entries lagne ke baad index log trim ho. Stable API nahi.
+    #[doc(hidden)]
+    pub fn set_ann_trim_every(&self, n: usize) {
+        self.indexer.trim_every.store(n, Ordering::Relaxed);
+    }
+
+    // Graph wala slot (na ho to banao).
+    pub(crate) fn index(&self, vc: &VectorColDef) -> Result<Arc<Slot>> {
+        self.indexer.built(vc)
+    }
+
+    // Graph ke read lock ka intezaar naap kar `f` chalao.
+    pub(crate) fn with_graph<T>(
+        &self,
+        slot: &Slot,
+        f: impl FnOnce(&AnnIndex) -> Result<T>,
+    ) -> Result<T> {
+        let graph = slot
+            .graph
+            .get()
+            .ok_or_else(|| ModelError::NotFound("ANN graph".into()))?;
+        let asked = Instant::now();
+        let g = rd(graph);
+        self.indexer.note_search_wait(asked.elapsed());
+        f(&g)
     }
 
     /// Poora model data (`0x00..0x20` key range, latest versions) `(key, value)` jodon mein: Raft snapshot ke liye.
     /// Saath mein meta key `meta_name` ki value, **usi snapshot se** (data aur marker ek hi samay ke hon).
-    /// Meta aur reserved keys data mein shamil nahi.
+    /// Meta, index log aur reserved keys data mein shamil nahi.
     #[allow(clippy::type_complexity)]
     pub fn dump_data(
         &self,
         meta_name: &[u8],
     ) -> Result<(Vec<(Vec<u8>, Vec<u8>)>, Option<Vec<u8>>)> {
-        let snap = self.manager.snapshot();
+        let snap = self.manager().snapshot();
         let mut out = Vec::new();
         for item in snap.scan(&[0x00], &[DATA_END])? {
             let (k, v) = item?;
@@ -221,7 +239,7 @@ impl ModelDb {
         entries: &[(Vec<u8>, Vec<u8>)],
         meta: &[(Vec<u8>, Vec<u8>)],
     ) -> Result<()> {
-        let mut txn = self.manager.begin();
+        let mut txn = self.manager().begin();
         // Purane keys pehle collect (scan chalte hue delete nahi).
         let old: Vec<Vec<u8>> = txn
             .scan(&[0x00], &[DATA_END])?
@@ -244,14 +262,12 @@ impl ModelDb {
     /// Graph abhi bana hua hai? (testing/monitoring)
     #[doc(hidden)]
     pub fn ann_len(&self, vector_index_id: u32) -> Option<usize> {
-        rd(&self.indexes)
-            .get(&vector_index_id)
-            .map(|ix| rd(ix).len())
+        self.indexer.len(vector_index_id)
     }
 
     /// Graph phenk do; agli search storage ke vectors se dobara banayegi. (Restart jaisa.)
     pub fn drop_ann_indexes(&self) {
-        wr(&self.indexes).clear();
+        self.indexer.clear();
     }
 }
 
@@ -315,11 +331,26 @@ impl ModelTxn {
         &self.txn
     }
 
-    /// Commit. Safal hone ke baad hi graph badalta hai.
+    /// Commit. Vector badlav data ke saath usi atomic batch mein index log mein jaate hain; graph baad mein background
+    /// indexer banata hai. `Err` ka matlab commit nahi hua: storage commit ke baad koi fail hone wala kaam nahi.
     pub fn commit(self) -> Result<Ts> {
-        let Self { db, txn, pending } = self;
+        let Self {
+            db,
+            mut txn,
+            pending,
+        } = self;
+        let mut counts: BTreeMap<u32, usize> = BTreeMap::new();
+        for op in &pending {
+            txn.append_log(
+                &ann_log_prefix(op.index_id),
+                &op.pk,
+                &encode_log_value(op.vector.as_deref()),
+            )?;
+            *counts.entry(op.index_id).or_insert(0) += 1;
+        }
+        db.indexer.throttle(&counts); // commit se PEHLE: rukna theek, fail hona nahi
         let ts = txn.commit()?;
-        db.apply(ts, pending)?;
+        db.indexer.committed(ts.0, &counts);
         Ok(ts)
     }
 
@@ -376,7 +407,7 @@ impl ModelTxn {
         let id = vc.index_id;
         Catalog::put_schema(&mut self.txn, &schema)?;
         // Purana graph (agar tha) naye settings se nahi bana: hata do, agli search naya banayegi.
-        wr(&self.db.indexes).remove(&id);
+        self.db.indexer.remove(id);
         Ok(schema)
     }
 
@@ -499,6 +530,46 @@ impl ModelTxn {
     }
 
     // ---- vector search
+
+    // Index log ki `(indexed_ts, read_ts]` entries mein se query ke sabse paas wale pks (brute force). Har pk ki sirf
+    // aakhri entry maayne rakhti hai. Kuch ko apni uncommitted writes badal sakti hain, isliye itne extra lete hain.
+    pub(crate) fn delta_candidates(
+        &self,
+        vc: &VectorColDef,
+        indexed_ts: u64,
+        query: &[f32],
+        k: usize,
+        accept: Option<&HashSet<&[u8]>>,
+    ) -> Result<Vec<Vec<u8>>> {
+        if self.txn.read_ts().0 <= indexed_ts {
+            return Ok(Vec::new());
+        }
+        let prefix = ann_log_prefix(vc.index_id);
+        let end = prefix_end(&prefix)
+            .ok_or_else(|| ModelError::Decode("prefix ka upper bound nahi".into()))?;
+        // ts order mein padhte hain: map mein aakhri value hi bachti hai.
+        let mut latest = HashMap::new();
+        for item in self
+            .txn
+            .scan(&log_from(vc.index_id, indexed_ts + 1), &end)?
+        {
+            let (key, value) = item?;
+            let (_, pk) = split_log_key(&key, prefix.len())?;
+            if accept.is_none_or(|set| set.contains(pk)) {
+                latest.insert(pk.to_vec(), value);
+            }
+        }
+        let mut scored = Vec::with_capacity(latest.len());
+        for (pk, value) in latest {
+            if let Some(v) = decode_log_value(&value, usize::from(vc.dim))? {
+                scored.push((distance(vc.metric, query, &v), pk));
+            }
+        }
+        scored.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        scored.truncate(k.saturating_add(self.pending.len()));
+        Ok(scored.into_iter().map(|(_, pk)| pk).collect())
+    }
+
     /// Exact brute-force search (storage se, dekho `ModelStore::vector_search`).
     pub fn vector_search(
         &self,
@@ -548,16 +619,18 @@ impl ModelTxn {
         if k == 0 {
             return Ok(Vec::new());
         }
-        let ix = self.db.index(vc)?;
-        // Candidates: graph ke nateeje + is transaction ke apne (uncommitted) upserts.
-        let mut cand: Vec<Vec<u8>> = {
-            let g = rd(&ix);
-            g.hnsw
+        let slot = self.db.index(vc)?;
+        // Candidates: graph ke nateeje + graph mein na lage commits + is transaction ke apne (uncommitted) upserts.
+        let (mut cand, indexed_ts) = self.db.with_graph(&slot, |g| {
+            let found: Vec<Vec<u8>> = g
+                .hnsw
                 .search(query, ef.max(k), ef.max(k), None)?
                 .into_iter()
                 .filter_map(|(node, _)| g.rev.get(&node).cloned())
-                .collect()
-        };
+                .collect();
+            Ok((found, g.indexed_ts))
+        })?;
+        cand.extend(self.delta_candidates(vc, indexed_ts, query, k, None)?);
         for op in &self.pending {
             if op.index_id == vc.index_id && op.vector.is_some() {
                 cand.push(op.pk.clone());

@@ -165,6 +165,7 @@ fn rollback_snapshot_and_own_writes() {
     let mut b = db.begin();
     b.insert_row(&s, row(2000, &far)).unwrap();
     b.commit().unwrap();
+    db.wait_ann_indexed(); // graph background mein banta hai
     assert_eq!(db.ann_len(index_id), Some(301));
     assert_ne!(
         ids(&a.vector_search_ann(&s, "emb", &far, 1, 64).unwrap()),
@@ -187,6 +188,7 @@ fn rollback_snapshot_and_own_writes() {
         vec![2000]
     );
     c.commit().unwrap();
+    db.wait_ann_indexed();
     assert_ne!(
         ids(&db
             .begin()

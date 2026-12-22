@@ -10,6 +10,7 @@ pub mod encoding;
 pub mod error;
 pub mod hnsw;
 pub mod hybrid;
+mod indexer;
 pub mod keys;
 pub mod schema;
 pub mod store;
@@ -24,6 +25,7 @@ pub use encoding::{
 pub use error::{ModelError, Result};
 pub use hnsw::{FlatIndex, Hnsw, HnswParams};
 pub use hybrid::{Filter, HybridHit, HybridOptions, HybridResult, HybridStrategy};
+pub use indexer::{AnnStats, DEFAULT_MAX_DELTA};
 pub use schema::{
     ColType, ColumnDef, DataModel, HnswSettings, IndexDef, Metric, TableSchema, VectorColDef,
 };

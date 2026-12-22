@@ -11,7 +11,7 @@
 
 use std::collections::HashSet;
 
-use crate::ann::{rd, vector_col, ModelTxn};
+use crate::ann::{vector_col, ModelTxn};
 use crate::datum::Datum;
 use crate::encoding::{decode_key, encode_key};
 use crate::error::Result;
@@ -145,33 +145,37 @@ impl ModelTxn {
                 let set: Option<HashSet<&[u8]>> = matching
                     .as_ref()
                     .map(|m| m.iter().map(Vec::as_slice).collect());
-                let ix = self.db.index(vc)?;
-                let g = rd(&ix);
-                let mut ef = opts.ef.max(k);
-                let found = loop {
-                    let accept = |node: u64| match &set {
-                        None => true,
-                        Some(set) => g
-                            .rev
-                            .get(&node)
-                            .is_some_and(|pk| set.contains(pk.as_slice())),
+                let slot = self.db.index(vc)?;
+                let (mut c, indexed_ts) = self.db.with_graph(&slot, |g| {
+                    let mut ef = opts.ef.max(k);
+                    let found = loop {
+                        let accept = |node: u64| match &set {
+                            None => true,
+                            Some(set) => g
+                                .rev
+                                .get(&node)
+                                .is_some_and(|pk| set.contains(pk.as_slice())),
+                        };
+                        let found = g.hnsw.search(
+                            query,
+                            k,
+                            ef,
+                            if set.is_some() { Some(&accept) } else { None },
+                        )?;
+                        // k mile, ya poora graph dekh liya: ruko. Warna beam double.
+                        if found.len() >= k || ef >= g.hnsw.len().max(1) {
+                            break found;
+                        }
+                        ef = ef.saturating_mul(2);
                     };
-                    let found = g.hnsw.search(
-                        query,
-                        k,
-                        ef,
-                        if set.is_some() { Some(&accept) } else { None },
-                    )?;
-                    // k mile, ya poora graph dekh liya: ruko. Warna beam double.
-                    if found.len() >= k || ef >= g.hnsw.len().max(1) {
-                        break found;
-                    }
-                    ef = ef.saturating_mul(2);
-                };
-                let mut c: Vec<Vec<u8>> = found
-                    .into_iter()
-                    .filter_map(|(node, _)| g.rev.get(&node).cloned())
-                    .collect();
+                    let c: Vec<Vec<u8>> = found
+                        .into_iter()
+                        .filter_map(|(node, _)| g.rev.get(&node).cloned())
+                        .collect();
+                    Ok((c, g.indexed_ts))
+                })?;
+                // Graph mein abhi na lage commits (filter ke andar wale).
+                c.extend(self.delta_candidates(vc, indexed_ts, query, k, set.as_ref())?);
                 // Is transaction ke apne (uncommitted) upserts jo filter maante hain.
                 for op in &self.pending {
                     if op.index_id == vc.index_id
