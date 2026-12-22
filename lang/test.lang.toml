@@ -116,3 +116,7 @@ pattern = "kw_node_drop <id:int>"
 [commands.admin_status]
 op = "AdminStatus"
 pattern = "kw_node_status"
+
+[commands.show_memory]
+op = "ShowMemory"
+pattern = "kw_memstats"

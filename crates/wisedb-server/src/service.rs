@@ -85,12 +85,14 @@ impl WiseDbService {
 
     /// Saari seemaon ke saath (session, timeout, max rows, max in-flight).
     pub fn with_config(lang: Language, exec: Executor, cfg: ServiceConfig) -> Self {
+        let exec = Arc::new(exec);
+        let gate = shedding_gate(&cfg, &exec);
         Self {
             lang: Arc::new(lang),
-            exec: Arc::new(exec),
+            exec,
             sessions: SessionTable::new(cfg.session),
             cluster: None,
-            gate: Gate::new(&cfg),
+            gate,
             cfg,
             admin_token: None,
         }
@@ -132,12 +134,13 @@ impl WiseDbService {
             node,
             &cfg,
         ));
+        let gate = shedding_gate(&cfg, &exec);
         Self {
             lang,
             exec,
             sessions: SessionTable::new(cfg.session),
             cluster: Some(backend),
-            gate: Gate::new(&cfg),
+            gate,
             cfg,
             admin_token: None,
         }
@@ -147,6 +150,43 @@ impl WiseDbService {
     pub fn with_admin_token(mut self, token: Option<Arc<str>>) -> Self {
         self.admin_token = token;
         self
+    }
+
+    // Session mein khuli transaction hai? (Lock busy ho to "nahi": sirf memory dabav ke waqt farq padta hai.)
+    fn has_open_txn(&self, session_id: &str) -> bool {
+        if session_id.is_empty() {
+            return false;
+        }
+        match &self.cluster {
+            Some(c) => c.has_open_txn(session_id),
+            None => self
+                .sessions
+                .get(session_id)
+                .is_some_and(|s| s.try_lock().is_ok_and(|s| s.in_transaction())),
+        }
+    }
+
+    // Execute / ExecuteStream ka darwaza: khuli txn wali session ko memory dabav se nahi rokte.
+    async fn admit_statement(
+        &self,
+        session_id: &str,
+        class: Class,
+    ) -> Result<crate::gate::Admission, Status> {
+        if self.has_open_txn(session_id) {
+            self.gate.admit_existing(class).await
+        } else {
+            self.gate.admit(class).await
+        }
+    }
+
+    // Is server ki per-statement seemayein.
+    fn limits(&self, deadline: Instant, max_rows: Option<usize>) -> ExecLimits {
+        ExecLimits {
+            deadline: Some(deadline),
+            max_rows,
+            work_mem: Some(self.cfg.work_mem),
+            max_txn_bytes: Some(self.cfg.max_txn_bytes),
+        }
     }
 
     /// Admission/drain gate (shutdown aur tests ke liye).
@@ -184,6 +224,14 @@ impl WiseDbService {
     fn fatal(&self) -> Option<String> {
         self.cluster.as_ref().and_then(|c| c.node().fatal_error())
     }
+}
+
+// Gate + memory dabav check (executor ke accountant se). Budget 0 ho to check hamesha `None`.
+fn shedding_gate(cfg: &ServiceConfig, exec: &Arc<Executor>) -> Arc<Gate> {
+    let gate = Gate::new(cfg);
+    let exec = Arc::clone(exec);
+    gate.set_pressure_check(Box::new(move || exec.memory_pressure()));
+    gate
 }
 
 // Ek response jisme sirf galti hai.
@@ -270,7 +318,9 @@ impl WiseDb for WiseDbService {
         let req = request.into_inner();
         // Gate pehle: drain mein UNAVAILABLE, bhare hue par RESOURCE_EXHAUSTED. Admission request ke poore kaam tak
         // (blocking thread khatam hone tak) zinda rehti hai.
-        let admission = self.gate.admit(class_of(req.consistency)).await?;
+        let admission = self
+            .admit_statement(&req.session_id, class_of(req.consistency))
+            .await?;
         if let Some(why) = self.fatal() {
             return Err(Status::unavailable(format!(
                 "node fail-stop mein hai: {why}"
@@ -315,15 +365,15 @@ impl WiseDb for WiseDbService {
         };
         let timeout = self.cfg.request_timeout;
         let max_rows = self.cfg.max_result_rows;
+        let mut limits = self.limits(Instant::now(), Some(max_rows));
         // Executor sync aur blocking (disk) hai: tokio worker ko na rokne ke liye alag thread.
         let work = tokio::task::spawn_blocking(move || {
             // Admission isi thread ke saath chhootegi (timeout ke baad bhi kaam khatam hone tak ginti rehti hai).
             let _admission = admission;
             let mut s = lock(&session);
-            s.limits = ExecLimits {
-                deadline: Some(Instant::now() + timeout),
-                max_rows: Some(max_rows),
-            };
+            // Deadline thread shuru hone se gino (queue ka waqt isme nahi).
+            limits.deadline = Some(Instant::now() + timeout);
+            s.limits = limits;
             let resp = run_text(&lang, &exec, &mut s, &input, consistency);
             s.limits = ExecLimits::default();
             resp
@@ -415,7 +465,9 @@ impl WiseDb for WiseDbService {
         let admin = crate::auth::is_admin(request.metadata(), self.admin_token.as_deref());
         let req = request.into_inner();
         // Stream poori der admission rakhta hai (drain use poora hone deta hai, max_inflight use ginta hai).
-        let admission = self.gate.admit(class_of(req.consistency)).await?;
+        let admission = self
+            .admit_statement(&req.session_id, class_of(req.consistency))
+            .await?;
         if let Some(why) = self.fatal() {
             return Err(Status::unavailable(format!(
                 "node fail-stop mein hai: {why}"
@@ -454,6 +506,7 @@ impl WiseDb for WiseDbService {
                 .ok_or_else(|| Status::not_found("session nahi mila ya expire ho gaya"))?
         };
         let (lang, exec) = (Arc::clone(&self.lang), Arc::clone(&self.exec));
+        let mut limits = self.limits(Instant::now(), None);
         // Executor sync aur blocking hai: scan alag thread par, chunks channel se.
         tokio::task::spawn_blocking(move || {
             let _admission = admission;
@@ -472,10 +525,8 @@ impl WiseDb for WiseDbService {
             };
             let em = Emitter::new(tx, st.idle, ops.len());
             // Streaming mein max_rows nahi (bade nateeje hi iska maqsad hain); poore stream par deadline.
-            s.limits = ExecLimits {
-                deadline: Some(Instant::now() + st.timeout),
-                max_rows: None,
-            };
+            limits.deadline = Some(Instant::now() + st.timeout);
+            s.limits = limits;
             if let Some(c) = consistency {
                 let _ = exec.execute(&mut s, Op::SetConsistency(c));
             }
@@ -547,9 +598,12 @@ impl WiseDb for WiseDbService {
             self.cfg.stream,
         );
         let first_rows = req.first_rows;
+        let work_mem = self.cfg.work_mem;
         let resp = tokio::task::spawn_blocking(move || {
             let _admission = admission;
             let mut s = lock(&session);
+            // Cursor khulte waqt ye seema apne saath le leta hai.
+            s.limits.work_mem = Some(work_mem);
             cursor_response(
                 resolve(&lang, &mut s.prepared, &input)
                     .and_then(|ops| cursor_open(&exec, &mut s, ops, first_rows, &st)),

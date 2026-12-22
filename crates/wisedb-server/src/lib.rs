@@ -12,6 +12,7 @@ pub mod cluster;
 pub mod convert;
 pub mod gate;
 pub mod join;
+pub mod memory;
 pub mod peer;
 pub mod server;
 mod service;
@@ -23,7 +24,10 @@ pub mod transport;
 
 pub use auth::AuthInterceptor;
 pub use cluster::ClusterBackend;
-pub use gate::{default_max_inflight, Class, Gate, GateStats, ServiceConfig};
+pub use gate::{
+    default_max_inflight, Class, Gate, GateStats, Pressure, ServiceConfig, DEFAULT_MAX_TXN_BYTES,
+    DEFAULT_WORK_MEM,
+};
 pub use join::join_cluster;
 pub use peer::{PeerService, WiseDbPeerServer};
 pub use server::{serve, PeerListener, ServeConfig, ServeExit};

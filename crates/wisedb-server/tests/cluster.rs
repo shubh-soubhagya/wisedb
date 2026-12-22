@@ -23,7 +23,9 @@ use wisedb_server::pb::{
     Consistency, ErrorCode, ExecuteRequest, ExecuteResponse, FetchMoreRequest, OpenCursorRequest,
     OpenSessionRequest, ResultChunk,
 };
-use wisedb_server::{serve, GrpcTransport, PeerListener, ServeConfig, ServeExit, WiseDbService};
+use wisedb_server::{
+    serve, GrpcTransport, PeerListener, ServeConfig, ServeExit, ServiceConfig, WiseDbService,
+};
 use wisedb_storage::MvccDb;
 use wisedb_txn::TxnManager;
 
@@ -47,6 +49,8 @@ struct Opts {
     peer_mtls: Option<common::Certs>,
     // Client port par admin commands ka token.
     admin_token: Option<Arc<str>>,
+    // Service ki seemayein (default = `ServiceConfig::default()`).
+    service: ServiceConfig,
 }
 
 struct Cluster {
@@ -131,7 +135,7 @@ async fn spawn_node(
         scheme(opts.peer_mtls.is_some()),
         peer_l.local_addr().unwrap()
     );
-    let svc = WiseDbService::clustered(lang, exec, Arc::clone(&raft))
+    let svc = WiseDbService::clustered_with_config(lang, exec, Arc::clone(&raft), opts.service)
         .with_admin_token(opts.admin_token.clone());
     let (stop, rx) = tokio::sync::oneshot::channel::<()>();
     let cfg = ServeConfig {
@@ -967,4 +971,48 @@ async fn prepared_statements_replicate_through_raft() {
         assert_eq!(resp.code, want as i32, "{}", resp.error);
     }
     assert_eq!(rows(&exec(&c, 0, "", "kw_get id kw_from t;").await), 1);
+}
+
+// Day 44: cluster mode mein txn buffer / write ki seema leader par, propose se pehle; fail hone par txn rollback.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_oversized_transaction_is_refused_before_raft() {
+    let c = start_full(
+        1,
+        Opts {
+            service: ServiceConfig {
+                max_txn_bytes: 20_000,
+                ..ServiceConfig::default()
+            },
+            ..Opts::default()
+        },
+    )
+    .await;
+    let r = exec(
+        &c,
+        0,
+        "",
+        "kw_make kw_tbl t ( id t_int, pad t_text ) kw_key ( id );",
+    )
+    .await;
+    assert!(r.error.is_empty(), "{}", r.error);
+    let leader = find_leader(&c).await;
+    let sid = open_session_on(&c, &leader).await;
+    let put = |ids: std::ops::Range<i64>| {
+        let pad = "x".repeat(200);
+        let rows: Vec<String> = ids.map(|i| format!("({i},'{pad}')")).collect();
+        format!("kw_put t ( id, pad ) kw_rows {};", rows.join(","))
+    };
+    // Har insert seema ke andar, dono milkar bahar.
+    let r = exec(&c, 0, &sid, &format!("kw_begin; {}", put(0..40))).await;
+    assert!(r.error.is_empty(), "{}", r.error);
+    let r = exec(&c, 0, &sid, &put(40..80)).await;
+    assert_eq!(r.code, ErrorCode::ResourceExhausted as i32, "{r:?}");
+    assert!(r.error.contains("transaction bahut badi"), "{}", r.error);
+    let r = exec(&c, 0, &sid, "kw_commit;").await;
+    assert!(!r.error.is_empty(), "txn rollback ho chuki honi chahiye");
+    // Auto-commit write bhi.
+    let r = exec(&c, 0, "", &put(0..200)).await;
+    assert_eq!(r.code, ErrorCode::ResourceExhausted as i32, "{r:?}");
+    let r = exec(&c, 0, "", "kw_get id kw_from t;").await;
+    assert_eq!(rows(&r), 0, "{r:?}");
 }

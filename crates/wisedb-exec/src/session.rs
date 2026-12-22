@@ -2,6 +2,7 @@
 
 use wisedb_lang::{Consistency, PreparedCache};
 use wisedb_model::{Datum, ModelTxn};
+use wisedb_storage::Reservation;
 
 use crate::stream::Cursor;
 
@@ -12,6 +13,8 @@ pub struct Session {
     pub(crate) txn: Option<ModelTxn>,
     /// Abhi ka consistency level (single-node mein sirf yaad rakha jaata hai, sab strong hai; cluster mein asli asar server ke `ClusterBackend` mein).
     pub consistency: Option<Consistency>,
+    // Khuli txn ke write set ke bytes memory accountant mein (Day 44); txn jaate hi `None`.
+    pub(crate) txn_mem: Option<Reservation>,
     // `Begin` kab hua (txn khuli ho tabhi maayne rakhta hai).
     pub(crate) txn_started: Option<std::time::Instant>,
     /// Is session ke statements par seemayein (server har request par lagata hai).
@@ -33,6 +36,10 @@ pub struct ExecLimits {
     pub deadline: Option<std::time::Instant>,
     /// Nateeje mein isse zyada rows ho to `TooManyRows` (kaatna nahi).
     pub max_rows: Option<usize>,
+    /// Ek statement ke buffers (result, sort, hybrid candidates) ki seema; paar ho to `WorkMemExceeded`.
+    pub work_mem: Option<usize>,
+    /// Transaction ke write set ki seema; paar ho to `TxnTooLarge` aur rollback.
+    pub max_txn_bytes: Option<usize>,
 }
 
 impl Session {
@@ -54,6 +61,7 @@ impl Session {
             txn.rollback();
         }
         self.txn_started = None;
+        self.txn_mem = None;
     }
 
     /// Cursor ko session mein rakho. Pehle se `max` khule hon to `None`: cursor gira diya jaata hai (snapshot chhootta

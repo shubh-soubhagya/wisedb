@@ -34,6 +34,9 @@ pub enum ModelError {
     /// Ye operation is table ke model ke liye nahi hai.
     #[error("galat model: {0}")]
     WrongModel(String),
+    /// Query ke buffers `work_mem` se bade (Day 44).
+    #[error(transparent)]
+    WorkMem(#[from] wisedb_storage::WorkMemOverflow),
 }
 
 /// Model layer ka `Result`.

@@ -64,6 +64,8 @@ pub struct Cursor {
     resume: Option<Vec<u8>>,
     // `limit` mein se bachi rows (`None` = koi limit nahi).
     remaining: Option<usize>,
+    // Ek page (`fetch_more`) ke buffer ki seema (khulte waqt session se).
+    work_mem: Option<usize>,
     done: bool,
     /// Kab khola gaya.
     pub created: Instant,
@@ -240,6 +242,7 @@ impl Executor {
             plan,
             resume: None,
             remaining: limit,
+            work_mem: session.limits.work_mem,
             done: limit == Some(0),
             created: now,
             last_used: now,
@@ -255,6 +258,8 @@ impl Executor {
         let want = c.remaining.map_or(n, |r| r.min(n));
         let mut rows = Vec::with_capacity(want.min(1024));
         let mut last_key = None;
+        // Page poora RAM mein banta hai: isliye `work_mem` lagta hai. Fail par cursor aage nahi badhta, chhota page maango.
+        let mut work = self.work_mem(c.work_mem);
         // Iterator `c` ko udhaar leta hai: scope ke andar collect, baahar aakar `c` badlo.
         {
             let it = self.pipeline(
@@ -266,6 +271,7 @@ impl Executor {
             )?;
             for item in it.take(want) {
                 let (key, row) = item?;
+                work.charge(Datum::row_mem_bytes(&row))?;
                 last_key = Some(key);
                 rows.push(row);
             }

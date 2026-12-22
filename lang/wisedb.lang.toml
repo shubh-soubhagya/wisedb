@@ -125,3 +125,7 @@ pattern = "{{KW_NODE_REMOVE}} <id:int>"
 [commands.admin_status]
 op = "AdminStatus"
 pattern = "{{KW_NODE_STATUS}}"
+
+[commands.show_memory]
+op = "ShowMemory"
+pattern = "{{KW_MEMORY_STATS}}"
