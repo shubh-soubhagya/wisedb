@@ -972,8 +972,8 @@ impl Inner {
 
     // Rate limiter se `bytes` ke I/O ki ijazat lo aur ginti rakho.
     fn charge_compaction(&self, bytes: u64) {
-        let waited = self.limiter.acquire(bytes, &self.shutdown);
         Metrics::add(&self.ctx.metrics.compaction_bytes, bytes);
+        let waited = self.limiter.acquire(bytes, &self.shutdown);
         Metrics::add(
             &self.ctx.metrics.compaction_throttle_micros,
             waited.as_micros() as u64,
