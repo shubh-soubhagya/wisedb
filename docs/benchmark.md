@@ -67,3 +67,15 @@
 - Run-to-run shor bada hai: "pehle" ke do aur runs mein ingest 901 txn/s, p99 39 ms, p50 5.9 ms, max 82 ms tha.
 - Max (outlier) behtar nahi hua; wajah pata nahi (decision 0030).
 - "Turant baad" wala dheemapan storage reads (verify) mein hai, compaction ke baad nahi rehta.
+
+## Day 37: prepared statements (`bench_prepared`)
+`cargo run --release -p wisedb-bench --bin bench_prepared`: process ke andar (gRPC/network nahi), ek run, 3 rows ki table.
+
+| kaam | text ops/s | prepared ops/s |
+|---|---|---|
+| sirf parse / bind (point query) | 12,207 | 105,699 |
+| parse / bind + execute | 10,321 | 43,086 |
+| 1536-d vector query: sirf parse / bind | 53 | 115,403 |
+
+- Vector: text 18,481 bytes, binary 6,144 bytes.
+- Fayda itna bada isliye bhi ki text path dheema hai (decision 0031). Network ke saath end-to-end farq chhota hoga; wo naapa nahi.
