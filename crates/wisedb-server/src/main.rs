@@ -24,7 +24,7 @@ use wisedb_server::{
 use wisedb_storage::MvccDb;
 use wisedb_txn::TxnManager;
 
-const USAGE: &str = "use: wisedb-server --data <dir> [--addr 127.0.0.1:7878] [--lang <file.lang.toml>] [--id N --peer-addr host:port (--peers 1=peer#client,2=peer#client,... | --join <leader-peer-addr>)] [--peer-tls-cert <pem> --peer-tls-key <pem> --peer-tls-ca <pem>] [--apply-sync batch|every] [--session-idle-secs 300] [--txn-max-secs 300] [--auth-token-file <file>] [--admin-token-file <file>] [--insecure] [--tls-cert <pem> --tls-key <pem>] [--request-timeout-secs 30] [--max-result-rows 100000] [--max-inflight 256] [--drain-secs 10]";
+const USAGE: &str = "use: wisedb-server --data <dir> [--addr 127.0.0.1:7878] [--lang <file.lang.toml>] [--id N --peer-addr host:port (--peers 1=peer#client,2=peer#client,... | --join <leader-peer-addr>)] [--peer-tls-cert <pem> --peer-tls-key <pem> --peer-tls-ca <pem>] [--apply-sync batch|every] [--session-idle-secs 300] [--txn-max-secs 300] [--auth-token-file <file>] [--admin-token-file <file>] [--insecure] [--tls-cert <pem> --tls-key <pem>] [--request-timeout-secs 30] [--max-result-rows 100000] [--max-inflight 256] [--drain-secs 10] [--ann-max-delta 1000]";
 
 // Chhota flag parser (bahari crate ki zaroorat nahi): `--naam value` jodiyan.
 fn arg(args: &[String], name: &str) -> Option<String> {
@@ -65,6 +65,21 @@ fn parse_peers(
 fn bare(addr: &str) -> &str {
     addr.trim_start_matches("https://")
         .trim_start_matches("http://")
+}
+
+// Indexer 5 second se zyada peeche ho to har 30 second par log (operator ko pata chale). Db band hote hi thread khatam.
+fn watch_ann_lag(db: std::sync::Weak<ModelDb>) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_secs(30));
+        let Some(db) = db.upgrade() else { return };
+        let st = db.ann_stats();
+        if st.lag_ms > 5_000 {
+            eprintln!(
+                "ann indexer peeche hai: ann_delta_size={} indexer_lag_ms={}",
+                st.delta, st.lag_ms
+            );
+        }
+    });
 }
 
 fn run() -> Result<(), String> {
@@ -188,7 +203,16 @@ fn run() -> Result<(), String> {
     }
     .map_err(|e| format!("data dir {}: {e}", db_dir.display()))?;
     let mgr = TxnManager::open(Arc::new(engine)).map_err(|e| e.to_string())?;
-    let exec = Arc::new(Executor::new(ModelDb::new(mgr)));
+    let db = ModelDb::new(mgr);
+    // Async vector indexer ka backlog limit: isse upar naye vector commits dheere hote hain.
+    if let Some(v) = arg(&args, "--ann-max-delta") {
+        let max = v
+            .parse()
+            .map_err(|_| format!("--ann-max-delta `{v}`: poora number chahiye"))?;
+        db.set_ann_max_delta(max);
+    }
+    watch_ann_lag(Arc::downgrade(&db));
+    let exec = Arc::new(Executor::new(db));
     let addr: std::net::SocketAddr = addr.parse().map_err(|e| format!("addr: {e}"))?;
     // Auth: token file se. Bina token ke sirf loopback par chalne dete hain (network par khula DB nahi), jab tak
     // `--insecure` na ho.
