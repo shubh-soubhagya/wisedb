@@ -309,3 +309,26 @@ fn pressure_shrinks_the_block_cache_first_and_restores_it() {
     // Budget 0 = kabhi dabav nahi.
     assert_eq!(e.ex.memory_pressure(), None);
 }
+
+// Vector wali txn: index log commit par judta hai. Wahan seema paar ho to bhi saaf `TxnTooLarge`, kuch nahi likha.
+#[test]
+fn limit_hit_while_appending_the_index_log_at_commit_is_also_too_large() {
+    let mut e = env(0);
+    e.ok("kw_make kw_tbl d ( id t_int, e t_vec(64) ) kw_key ( id )");
+    let v = vec!["1"; 64].join(",");
+    let insert = format!("kw_put d ( id, e ) kw_rows (1,[{v}]), (2,[{v}])");
+    // Pehle naapo ki statements ke baad write set kitna hai.
+    e.ok("kw_begin");
+    e.ok(&insert);
+    let bytes = e.acc.usage().get(Component::TxnBuffers);
+    e.ok("kw_rollback");
+    // Seema bas thodi upar: statement chalta hai, commit ka log nahi samata.
+    e.s.limits = limits(None, Some(bytes + 16));
+    e.ok("kw_begin");
+    e.ok(&insert);
+    let err = e.run("kw_commit").unwrap_err();
+    assert!(matches!(err, ExecError::TxnTooLarge { .. }), "{err:?}");
+    assert!(!e.s.in_transaction());
+    assert_eq!(e.count("kw_get id kw_from d"), 0);
+    assert_eq!(e.acc.usage().get(Component::TxnBuffers), 0);
+}
