@@ -230,6 +230,7 @@ impl TxnManager {
             manager: Arc::clone(self),
             read_ts: Ts(read_ts),
             writes: BTreeMap::new(),
+            logs: BTreeMap::new(),
             finished: false,
             deadline: None,
         }
@@ -303,6 +304,8 @@ pub struct Txn {
     read_ts: Ts,
     // Local buffer: `Some(value)` = put, `None` = delete. BTreeMap: dobara likhne par aakhri jeete.
     writes: BTreeMap<Bytes, Option<Bytes>>,
+    // Append-only log entries: (prefix, suffix) -> value. Asli key commit par `prefix ++ commit_ts ++ suffix` banti hai.
+    logs: BTreeMap<(Vec<u8>, Vec<u8>), Bytes>,
     // commit ho chuka (Drop dobara finish na kare).
     finished: bool,
     // Server ka per-request deadline: lambe scan ko beech mein rokne ke liye (None = koi seema nahi).
@@ -414,6 +417,22 @@ impl Txn {
         Ok(())
     }
 
+    /// Commit-timestamp wali log entry: commit par key `prefix ++ commit_ts (8 byte big-endian) ++ suffix` banti hai aur
+    /// baaki writes ke **saath hi atomic batch** mein jaati hai. Isse log ts order mein padha ja sakta hai.
+    ///
+    /// Har key apne ts ki wajah se unique hai, isliye is par conflict check nahi hota. Commit se pehle `get`/`scan` ko ye
+    /// entry nahi dikhti (ts abhi pata nahi). Ek hi `(prefix, suffix)` dobara likho to aakhri value rehti hai.
+    pub fn append_log(&mut self, prefix: &[u8], suffix: &[u8], value: &[u8]) -> TxnResult<()> {
+        if prefix.starts_with(RESERVED_PREFIX) {
+            return Err(TxnError::ReservedKey);
+        }
+        self.logs.insert(
+            (prefix.to_vec(), suffix.to_vec()),
+            Bytes::copy_from_slice(value),
+        );
+        Ok(())
+    }
+
     /// Commit: conflict check, phir ek atomic batch. Safal hone par `commit_ts`.
     ///
     /// Teen charan: (1) lock ke andar: conflict check, ts baantna, conflict history; (2) lock ke **bahar**: disk write
@@ -431,7 +450,7 @@ impl Txn {
         let early: Option<TxnResult<Ts>> = if let Some(why) = &state.poisoned {
             // Pehle ek write fail ho chuka: koi naya commit nahi (fail-stop).
             Some(Err(TxnError::Poisoned(why.clone())))
-        } else if self.writes.is_empty() {
+        } else if self.writes.is_empty() && self.logs.is_empty() {
             Counters::inc(&manager.counters.read_only_commits);
             Some(Ok(self.read_ts))
         } else if self
@@ -471,6 +490,14 @@ impl Txn {
                 Some(value) => batch.put(key.clone(), value.clone()),
                 None => batch.delete(key.clone()),
             }
+        }
+        // Log entries: ts ab pata hai, to asli key yahin banti hai.
+        for ((prefix, suffix), value) in &self.logs {
+            let mut key = Vec::with_capacity(prefix.len() + 8 + suffix.len());
+            key.extend_from_slice(prefix);
+            key.extend_from_slice(&commit_ts.to_be_bytes());
+            key.extend_from_slice(suffix);
+            batch.put(Bytes::from(key), value.clone());
         }
         // last_ts isi batch mein: ts aur data ek saath atomic.
         batch.put(
@@ -825,6 +852,38 @@ mod tests {
         drop(t);
         assert_eq!(mgr.last_committed(), Ts(1));
         assert_eq!(mgr.begin().get(b"k").unwrap(), Some(b("v")));
+    }
+
+    // Log entry ki key mein usi commit ka ts hota hai, data ke saath aati hai, aur rollback par kuch nahi.
+    #[test]
+    fn append_log_keys_carry_the_commit_ts() {
+        let dir = tempdir().unwrap();
+        let mgr = open(&dir);
+        set(&mgr, "x", "1");
+        let mut t = mgr.begin();
+        t.append_log(b"L", b"pk", b"old").unwrap();
+        t.append_log(b"L", b"pk", b"new").unwrap(); // wahi entry: aakhri jeete
+        assert_eq!(t.scan(b"L", b"M").unwrap().count(), 0);
+        let ts = t.commit().unwrap(); // sirf log bhi ek asli commit hai
+        assert_eq!(ts, Ts(2));
+        let mut want = b"L".to_vec();
+        want.extend_from_slice(&2u64.to_be_bytes());
+        want.extend_from_slice(b"pk");
+        let got: Vec<_> = mgr
+            .begin()
+            .scan(b"L", b"M")
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(got, vec![(Bytes::from(want), b("new"))]);
+        let mut t = mgr.begin();
+        t.append_log(b"L", b"q", b"v").unwrap();
+        t.rollback();
+        assert_eq!(mgr.begin().scan(b"L", b"M").unwrap().count(), 1);
+        assert!(matches!(
+            mgr.begin().append_log(b"\0wisedb\0", b"", b""),
+            Err(TxnError::ReservedKey)
+        ));
     }
 
     // Reserved keys user ke liye band.
