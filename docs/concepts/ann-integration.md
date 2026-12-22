@@ -1,5 +1,7 @@
 # ANN integration: HNSW + transactions + storage
 
+> **Day 36 se:** graph commit par nahi, background indexer se banta hai, aur search abhi-na-lagi entries bhi padhti hai. Dekho [decision 0030](../decisions/0030-async-ann-indexing.md). Neeche "commit ke baad apply" wali baat purani hai.
+
 **Source of truth = storage.** Vectors `06 index_id enc(pk)` keys mein hain. HNSW graph sirf memory ka cache hai, kabhi bhi vectors se dobara ban sakta hai.
 
 ## Kaun kya

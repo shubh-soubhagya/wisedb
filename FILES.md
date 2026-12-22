@@ -91,8 +91,8 @@ Docs intent ke hisaab se folders mein baante gaye hain. Index: [docs/README.md](
 | [docs/concepts/merge-iterator.md](docs/concepts/merge-iterator.md) | Merge iterator ka concept. | Scan ka dil samajhne ke liye. |
 | [docs/concepts/bloom-filter.md](docs/concepts/bloom-filter.md) | Bloom filter kya hai, false positive, double hashing, stable hash. | "Nahi hai" ka jawab disk padhe bina. |
 | [docs/daily-log/day-04-sstable-writer.md](docs/daily-log/day-04-sstable-writer.md) | Day 4 ka kaam: writer, tests, plan se alag baatein, Day 5 ke notes. | Roz ka record. |
-| [crates/wisedb-model/](crates/wisedb-model/) | Day 15: data models crate (Cargo.toml, src/{lib,datum,encoding,keys,schema,catalog,store,vector,hnsw,ann,hybrid,error}.rs). | Code. |
-| [crates/wisedb-model/tests/](crates/wisedb-model/tests/) | `encoding_props.rs` (order checkpoint), `catalog.rs`, `store.rs`, `vector.rs`, `hnsw.rs`, `ann.rs`, `hybrid.rs`. | Tests. |
+| [crates/wisedb-model/](crates/wisedb-model/) | Day 15: data models crate (Cargo.toml, src/{lib,datum,encoding,keys,schema,catalog,store,vector,hnsw,ann,indexer,hybrid,error}.rs). | Code. |
+| [crates/wisedb-model/tests/](crates/wisedb-model/tests/) | `encoding_props.rs` (order checkpoint), `catalog.rs`, `store.rs`, `vector.rs`, `hnsw.rs`, `ann.rs`, `ann_async.rs`, `hybrid.rs`. | Tests. |
 | [docs/concepts/key-encoding.md](docs/concepts/key-encoding.md) | Key encoding concept. | Docs. |
 | [docs/daily-log/day-15-key-encoding-catalog.md](docs/daily-log/day-15-key-encoding-catalog.md) | Day 15 record. | Roz ka record. |
 | [docs/decisions/0013-key-encoding-and-catalog.md](docs/decisions/0013-key-encoding-and-catalog.md) | Day 15 faisle. | Docs. |
@@ -156,6 +156,8 @@ Docs intent ke hisaab se folders mein baante gaye hain. Index: [docs/README.md](
 | [docs/daily-log/day-35-group-commit.md](docs/daily-log/day-35-group-commit.md) | Day 35 record. | Roz ka record. |
 | [docs/decisions/0027-peer-port-membership.md](docs/decisions/0027-peer-port-membership.md) | Peer port/mTLS/membership faisle. | Docs. |
 | [docs/decisions/0028-group-commit.md](docs/decisions/0028-group-commit.md) | Group commit + apply batching faisle. | Docs. |
+| [docs/daily-log/day-36-async-hnsw.md](docs/daily-log/day-36-async-hnsw.md) | Day 36 record. | Roz ka record. |
+| [docs/decisions/0030-async-ann-indexing.md](docs/decisions/0030-async-ann-indexing.md) | Async ANN indexing faisle. | Docs. |
 | [docs/daily-log/day-43-streaming-cursors.md](docs/daily-log/day-43-streaming-cursors.md) | Day 43 record. | Roz ka record. |
 | [docs/decisions/0029-streaming-cursors.md](docs/decisions/0029-streaming-cursors.md) | Streaming/cursor faisle. | Docs. |
 | [crates/wisedb-exec/src/stream.rs](crates/wisedb-exec/src/stream.rs) | `execute_stream` aur `Cursor`. | Bade nateeje chunks mein. |
