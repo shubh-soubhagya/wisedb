@@ -34,7 +34,7 @@ cargo run --release -p wisedb-bench --bin demo
 cargo run --release -p wisedb-bench --bin bench
 
 # server + CLI (do terminal); optional: --session-idle-secs 300 --txn-max-secs 300
-#   limits: --request-timeout-secs 30 --max-result-rows 100000 --max-inflight 256 --drain-secs 10
+#   limits: --request-timeout-secs 30 --max-result-rows 100000 --max-inflight (cores*4) --drain-secs 10
 cargo run --release -p wisedb-server -- --data data1 --lang lang/test.lang.toml
 cargo run --release -p wisedb-cli -- --lang lang/test.lang.toml            # REPL; script: -f file
 
@@ -50,6 +50,7 @@ cargo run --release -p wisedb-server -- --data d1 --lang lang/test.lang.toml --i
 # streaming/cursors: --stream-chunk-rows 1000 --stream-chunk-bytes 1048576 --stream-buffer-chunks 4 --stream-timeout-secs 600
 #   --stream-idle-secs 30 --cursor-idle-secs 60 --max-cursors 8 --max-fetch-rows 100000 (CLI khud streaming use karta hai)
 # prepared statements: language file mein [meta] param set karo; CLI: --param int:5 --param text:abc (script mode); --max-prepared 256
+# admission: --max-inflight (default cores*4) --max-inflight-reads/-writes --max-queued (inflight*4) --queue-timeout-ms 50; bhara ho to BUSY
 # vector indexer: --ann-max-delta 1000 (isse zyada badlav graph mein lagne baaki hon to vector commits dheere)
 ```
 
