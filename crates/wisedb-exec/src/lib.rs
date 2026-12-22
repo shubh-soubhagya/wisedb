@@ -7,7 +7,7 @@ pub mod executor;
 pub mod session;
 pub mod stream;
 
-pub use applier::{Applier, LocalApplier};
+pub use applier::{Applier, LocalApplier, PendingCommit};
 pub use error::{ErrKind, ExecError, Result};
 pub use executor::Executor;
 pub use session::{ExecLimits, QueryResult, Session};
