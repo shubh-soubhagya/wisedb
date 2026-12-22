@@ -1,9 +1,14 @@
 //! Db: LSM engine. WAL + MemTable + SSTables + Manifest ko jodkar crash-safe key-value store.
 //!
 //! # Write ka rasta
-//! `WAL mein likho -> MemTable mein daalo`. MemTable `memtable_size_limit` se bhar jaaye to wo
-//! **immutable** ban jaata hai (naya MemTable aur naya WAL shuru), aur background thread use disk par
-//! SSTable (L0) mein flush karta hai.
+//! `WAL mein likho -> MemTable mein daalo`. MemTable `memtable_size_limit` se bhar jaaye (ya WAL
+//! `max_wal_bytes` / `max_wal_age_secs` paar kare) to wo **immutable** ban jaata hai (naya MemTable aur naya WAL
+//! shuru), aur `wisedb-flush` thread use disk par SSTable (L0) mein flush karta hai.
+//!
+//! # Background threads aur stall
+//! `wisedb-flush` sirf flush karta hai aur `wisedb-compact-N` threads ko signal deta hai, taaki lambi compaction
+//! flush ko na roke. Compaction peeche reh jaaye to writes par brake: L0 `l0_slowdown_trigger` par har write ko
+//! chhota delay, `l0_stop_trigger` par writes tab tak rukte hain jab tak compaction L0 kam na kare.
 //!
 //! # Read ka rasta (pehla match jeet-ta hai)
 //! `MemTable -> immutables (newest pehle) -> L0 SSTables (newest pehle)`. Match `Delete` (tombstone) ho
@@ -35,6 +40,7 @@ use std::time::{Duration, Instant};
 
 use crate::batch::{BatchOp, WriteBatch};
 use crate::cache::BlockCache;
+use crate::compaction::{CompactionJob, CompactionPicker, L0Picker, PickInput, TableMeta};
 use crate::engine::{Engine, Key, ScanIter, Value};
 use crate::error::{Result, StorageError};
 use crate::filter::{CompactionFilter, CompactionSession};
@@ -43,16 +49,19 @@ use crate::manifest::{Manifest, VersionEdit};
 use crate::memtable::{Entry, MemTable, MemTableCursor};
 use crate::merge::{EntryResult, MergeIterator};
 use crate::metrics::{Metrics, MetricsSnapshot};
+use crate::rate_limiter::RateLimiter;
 use crate::sstable::{write_memtable_with, SsTableBuilder, SsTableOptions};
 use crate::sstable_reader::SsTable;
 use crate::wal::{encode_record, replay_prefix, SyncMode, Wal, WalRecord};
 
-/// Manifest file ka naam.
-const MANIFEST_FILE: &str = "MANIFEST";
 /// Directory lock file ka naam.
 const LOCK_FILE: &str = "LOCK";
 /// Condvar ka wait kitni der ka ho. Notification chhoot bhi jaaye to itni der baad khud dekh leta hai.
 const WAIT_SLICE: Duration = Duration::from_millis(200);
+/// Flusher kaam na ho to itni der sota hai (WAL ki umar itni der ki chook se dekhi jaati hai).
+const FLUSH_IDLE: Duration = Duration::from_millis(500);
+/// Compaction thread bina signal ke bhi itni der mein ek baar dekhta hai.
+const COMPACT_IDLE: Duration = Duration::from_secs(1);
 
 /// Db ki settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
@@ -73,6 +82,34 @@ pub struct DbOptions {
     pub l0_compaction_trigger: usize,
     /// Compaction ki output files ka lakshya size (bytes). Default 8 MiB.
     pub target_file_size: usize,
+    /// MemTable ka sabse purana write itne seconds purana ho jaaye to kam data par bhi flush (WAL chhota, restart
+    /// jaldi). Default 300; 0 = band.
+    pub max_wal_age_secs: u64,
+    /// Abhi ka WAL itne bytes ka ho jaaye to flush. Default 64 MiB; 0 = band.
+    pub max_wal_bytes: u64,
+    /// `wisedb-compact-N` threads. Default 1. (Sirf L0/L1 ke saath ek waqt par ek hi compaction chal sakti hai.)
+    pub compaction_threads: usize,
+    /// L0 mein itni ya zyada tables hon to har write ko `l0_slowdown_micros` ka delay. Default 12.
+    pub l0_slowdown_trigger: usize,
+    /// L0 mein itni ya zyada tables hon to writes ruk jaate hain. Default 20. `l0_compaction_trigger + 1` se kam
+    /// ho to utna maana jaata hai (warna compaction kabhi shuru hi na hoti).
+    pub l0_stop_trigger: usize,
+    /// Slowdown ka delay (microseconds). Default 1000.
+    pub l0_slowdown_micros: u64,
+    /// Compaction I/O (padhe + likhe key+value bytes) ki limit, bytes/sec. Default 0 = koi limit nahi.
+    pub compaction_rate_bytes: u64,
+    /// Manifest is size se bada ho to naya likha jaata hai. Default 4 MiB; 0 = band.
+    pub max_manifest_bytes: u64,
+}
+
+impl DbOptions {
+    // Stall ki asli seemayein (slowdown, stop): compaction `len > trigger` par hi chalti hai, to brake usse pehle
+    // nahi lagna chahiye (stop <= trigger hota to writes hamesha ke liye atak jaate).
+    fn stall_limits(&self) -> (usize, usize) {
+        let floor = self.l0_compaction_trigger.saturating_add(1);
+        let stop = self.l0_stop_trigger.max(floor);
+        (self.l0_slowdown_trigger.clamp(floor, stop), stop)
+    }
 }
 
 impl Default for DbOptions {
@@ -85,6 +122,14 @@ impl Default for DbOptions {
             block_cache_bytes: 32 * 1024 * 1024,
             l0_compaction_trigger: 4,
             target_file_size: 8 * 1024 * 1024,
+            max_wal_age_secs: 300,
+            max_wal_bytes: 64 * 1024 * 1024,
+            compaction_threads: 1,
+            l0_slowdown_trigger: 12,
+            l0_stop_trigger: 20,
+            l0_slowdown_micros: 1000,
+            compaction_rate_bytes: 0,
+            max_manifest_bytes: 4 * 1024 * 1024,
         }
     }
 }
@@ -142,6 +187,17 @@ struct WriteState {
     wal_id: u64,
     // Is write ka sequence number (group commit mein "kahan tak durable" batane ke liye).
     next_seq: u64,
+    // Active MemTable ke pehle write ka waqt (khaali ho to `None`): WAL ki umar.
+    first_write: Option<Instant>,
+    // Group commit mein is WAL ke liye encode hue bytes (bina group commit ke `Wal` khud ginta hai).
+    group_bytes: u64,
+}
+
+impl WriteState {
+    // Abhi ke WAL ka size.
+    fn wal_bytes(&self) -> u64 {
+        self.group_bytes + self.wal.appended_bytes()
+    }
 }
 
 // Group commit ki saanjhi state: `EveryWrite` mein kai writers ek hi `sync_all` baantte hain.
@@ -187,8 +243,15 @@ struct Inner {
     group_cv: Condvar,
     // Saanjhi cheezein jo har SSTable ko milti hain (block cache, counters).
     ctx: TableCtx,
-    // Ek waqt par ek hi compaction (flusher ka ya `Db::compact` ka).
+    // Ek waqt par ek hi compaction (background thread ka ya `Db::compact` ka): har L0 job saari L0 leti hai.
     compaction: Mutex<()>,
+    // "Naya L0 table aaya" ka signal compaction threads ko (flag taaki signal na chhoote).
+    compact_pending: Mutex<bool>,
+    compact_cv: Condvar,
+    // Kya compact karna hai, ka niyam.
+    picker: RwLock<Arc<dyn CompactionPicker>>,
+    // Compaction I/O ki limit.
+    limiter: RateLimiter,
     // Upar ki layer (MVCC) ka compaction niyam, agar laga ho.
     filter: RwLock<Option<Arc<dyn CompactionFilter>>>,
     // WAL aur SSTable dono ke liye ek hi id ginti.
@@ -362,6 +425,28 @@ impl Inner {
         self.space_cv.notify_all();
     }
 
+    fn notify_compactors(&self) {
+        let mut pending = self
+            .compact_pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *pending = true;
+        self.compact_cv.notify_all();
+    }
+
+    // Manifest mein edit likho (zaroorat ho to wahin rewrite bhi hota hai).
+    fn append_manifest(&self, edit: &VersionEdit) -> Result<()> {
+        let rewrote = self
+            .manifest
+            .lock()
+            .map_err(|_| poisoned("manifest"))?
+            .append(edit)?;
+        if rewrote {
+            Metrics::inc(&self.ctx.metrics.manifest_rewrites);
+        }
+        Ok(())
+    }
+
     fn notify_flusher(&self) {
         let _g = self
             .flush_lock
@@ -382,16 +467,50 @@ impl Inner {
         Ok(guard)
     }
 
+    fn add_stall(&self, started: Instant) {
+        let micros = started.elapsed().as_micros() as u64;
+        Metrics::add(&self.ctx.metrics.stall_micros, micros);
+    }
+
+    // L0 bhar raha ho to is write ko thoda rok do, taaki compaction ko pakadne ka mauka mile. Lock ke BAHAR, taaki
+    // flush/checkpoint na rukein. Stop trigger wala intezaar `write` ke andar hota hai.
+    fn slow_down_if_needed(&self) {
+        let (slowdown, stop) = self.options.stall_limits();
+        let l0 = self.snapshot().l0.len();
+        if l0 >= slowdown && l0 < stop {
+            let started = Instant::now();
+            std::thread::sleep(Duration::from_micros(self.options.l0_slowdown_micros));
+            Metrics::inc(&self.ctx.metrics.write_slowdowns);
+            self.add_stall(started);
+        }
+    }
+
     // Ek record likho: backpressure -> WAL -> MemTable -> (bhar gaya to) rotate.
     fn write(&self, record: &WalRecord) -> Result<()> {
+        self.slow_down_if_needed();
         let mut ws = self.lock_write()?;
-        // Flush bahut peeche ho to yahin ruko, warna memory badhti jaayegi.
+        // Flush ya compaction bahut peeche ho to yahin ruko, warna memory / L0 badhte jaayenge.
+        let (_, stop) = self.options.stall_limits();
+        let mut stalled: Option<Instant> = None;
+        let mut counted_stop = false;
         loop {
             self.check_error()?;
-            if self.snapshot().immutables.len() < self.options.max_immutables.max(1) {
+            let state = self.snapshot();
+            let l0_full = state.l0.len() >= stop;
+            if !l0_full && state.immutables.len() < self.options.max_immutables.max(1) {
                 break;
             }
+            if l0_full && !counted_stop {
+                counted_stop = true;
+                Metrics::inc(&self.ctx.metrics.write_stops);
+                // Compactor so raha ho to turant jagao.
+                self.notify_compactors();
+            }
+            stalled.get_or_insert_with(Instant::now);
             ws = self.wait_space(ws)?;
+        }
+        if let Some(started) = stalled {
+            self.add_stall(started);
         }
         // WAL fail hua to `?` yahin lauta dega aur MemTable chhua bhi nahi jaayega.
         // EveryWrite mein sync yahan nahi: lock chhodne ke baad group commit mein (kai writers ek sync baantte hain).
@@ -407,14 +526,23 @@ impl Inner {
             }
             g.pending.extend_from_slice(&bytes);
             g.appended = seq;
+            drop(g);
+            ws.group_bytes += bytes.len() as u64;
         } else {
             ws.wal.append(record)?;
         }
         ws.next_seq = seq;
+        ws.first_write.get_or_insert_with(Instant::now);
         // Hum `write` lock pakde hain, isliye jo MemTable abhi active hai wahi rotation tak active rahega.
         let state = self.snapshot();
         apply_record(&state.memtable, record);
-        if state.memtable.approx_size() >= self.options.memtable_size_limit {
+        let full = state.memtable.approx_size() >= self.options.memtable_size_limit;
+        let wal_limit = self.options.max_wal_bytes;
+        let wal_full = wal_limit > 0 && ws.wal_bytes() >= wal_limit;
+        if full || wal_full {
+            if !full {
+                Metrics::inc(&self.ctx.metrics.checkpoint_rotations);
+            }
             // Likhna to ho chuka (WAL + MemTable). Rotation fail ho to is write ko Err nahi dete (wo jhooth hota),
             // balki Db ko fail-stop karte hain: aage ke writes Err denge.
             if let Err(e) = self.rotate(&mut ws) {
@@ -519,6 +647,9 @@ impl Inner {
         let old_id = std::mem::replace(&mut ws.wal_id, new_id);
         let new_handle = Arc::new(new_wal.clone_file()?);
         drop(std::mem::replace(&mut ws.wal, new_wal));
+        // Naya WAL khaali hai.
+        ws.first_write = None;
+        ws.group_bytes = 0;
         // Group commit: purana WAL upar sync ho chuka, to ab tak ke saare records durable; handle naye WAL ka.
         {
             let mut g = self.lock_group();
@@ -569,15 +700,12 @@ impl Inner {
             .rev()
             .nth(1)
             .map_or(snapshot.memtable_wal, |next| next.wal_id);
-        self.manifest
-            .lock()
-            .map_err(|_| poisoned("manifest"))?
-            .append(&VersionEdit {
-                add_tables: vec![(id, 0)],
-                remove_tables: Vec::new(),
-                min_log: Some(min_log),
-                next_file_id: Some(self.next_file_id.load(Ordering::SeqCst)),
-            })?;
+        self.append_manifest(&VersionEdit {
+            add_tables: vec![(id, 0)],
+            remove_tables: Vec::new(),
+            min_log: Some(min_log),
+            next_file_id: Some(self.next_file_id.load(Ordering::SeqCst)),
+        })?;
 
         // Counter state swap se PEHLE: `Db::flush()` ka waiter "immutables khaali" dekh kar laut jaata hai, aur wo state
         // swap ke baad hi khaali dikhta hai. Counter swap ke baad badhta to flush() ke turant baad `metrics().flushes`
@@ -619,7 +747,26 @@ impl Inner {
         Ok(true)
     }
 
-    // Flusher thread ka loop.
+    // Time-based checkpoint: MemTable ka data `max_wal_age_secs` se purana ho to kam hone par bhi freeze karo.
+    // Sirf flusher bulata hai; wo kabhi jagah ka intezaar nahi karta (jagah wahi banata hai).
+    fn checkpoint_if_due(&self) -> Result<()> {
+        if self.options.max_wal_age_secs == 0 {
+            return Ok(());
+        }
+        let age = Duration::from_secs(self.options.max_wal_age_secs);
+        let mut ws = self.lock_write()?;
+        let due = ws.first_write.is_some_and(|t| t.elapsed() >= age);
+        let room = self.snapshot().immutables.len() < self.options.max_immutables.max(1);
+        // Fail-stop ke baad naya WAL banana bekaar hai.
+        if !due || !room || self.check_error().is_err() {
+            return Ok(());
+        }
+        self.rotate(&mut ws)?;
+        Metrics::inc(&self.ctx.metrics.checkpoint_rotations);
+        Ok(())
+    }
+
+    // Flusher thread ka loop: sirf flush (aur checkpoint). Compaction `compactor_loop` mein, taaki wo flush na roke.
     fn flusher_loop(&self) {
         loop {
             // Jitne frozen MemTables hain sab flush karo.
@@ -627,29 +774,17 @@ impl Inner {
                 if self.shutdown.load(Ordering::SeqCst) {
                     return;
                 }
-                // Pehle ek flush.
-                let flushed = match self.flush_oldest() {
-                    Ok(flushed) => flushed,
+                let flushed = self.checkpoint_if_due().and_then(|()| self.flush_oldest());
+                match flushed {
+                    // Naya L0 table: compaction threads ko batao.
+                    Ok(true) => self.notify_compactors(),
+                    Ok(false) => break,
                     Err(e) => {
                         // Fail-stop: error yaad rakho (writes ab Err denge) aur thread ruk jaaye.
                         // Data surakshit hai: WAL abhi bhi maujood hai.
                         self.set_error(&e);
                         return;
                     }
-                };
-                // Har flush ke turant baad compaction check: lagataar writes mein naya immutable hamesha
-                // ready rehta hai, to "flush ka kaam khatam hone par" check karne se compaction starve ho jaati.
-                // Isse L0 kabhi trigger + 1 se upar nahi jaata.
-                let compacted = match self.compact(false, false) {
-                    Ok(compacted) => compacted,
-                    Err(e) => {
-                        self.set_error(&e);
-                        return;
-                    }
-                };
-                // Na flush hua na compaction: kaam khatam.
-                if !flushed && !compacted {
-                    break;
                 }
             }
             // Kaam khatam: signal ka intezaar. Check lock ke andar hota hai, isliye signal chhootta nahi.
@@ -663,7 +798,34 @@ impl Inner {
             if !self.snapshot().immutables.is_empty() {
                 continue;
             }
-            let _ = self.flush_cv.wait_timeout(guard, Duration::from_secs(1));
+            let _ = self.flush_cv.wait_timeout(guard, FLUSH_IDLE);
+        }
+    }
+
+    // `wisedb-compact-N` ka loop: jab tak picker kaam de, karo; phir signal ka intezaar.
+    fn compactor_loop(&self) {
+        while !self.shutdown.load(Ordering::SeqCst) {
+            match self.compact(false, false) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(e) => {
+                    self.set_error(&e);
+                    return;
+                }
+            }
+            let mut pending = self
+                .compact_pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            // Flag lock ke andar dekha jaata hai, isliye upar ke check aur yahan ke beech ka signal nahi chhootta.
+            if !*pending && !self.shutdown.load(Ordering::SeqCst) {
+                pending = self
+                    .compact_cv
+                    .wait_timeout(pending, COMPACT_IDLE)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+            }
+            *pending = false;
         }
     }
 
@@ -695,55 +857,42 @@ impl Inner {
         Ok(None)
     }
 
-    // L0 ki saari tables ko (+ overlap karti L1 tables ko) L1 mein merge karo. `force = false` ho to tabhi
-    // jab L0 mein trigger se zyada tables hon. `true` agar kuch compact hua.
+    // Picker se job lo aur use merge karo. `force = false` ho to tabhi jab L0 mein trigger se zyada tables hon;
+    // `full` = L0 khaali ho tab bhi L1 ki saari tables dobara likho (GC ke liye: filter naye watermark se purane
+    // versions tab hi hata sakta hai jab table compaction mein shamil ho). `true` agar kuch compact hua.
     //
     // Compaction ke baad tombstones (`Delete`) aur dabe hue purane versions **gayab** ho jaate hain. Ye tabhi
-    // surakshit hai jab L1 sabse neeche ki level ho (neeche koi purani value nahi) aur kisi snapshot ko
-    // purana version nahi chahiye (abhi snapshots nahi hain; MVCC aane par yahan watermark dekhna hoga).
+    // surakshit hai jab output sabse neeche ki level ho (L1): neeche koi purani value nahi bachti.
     fn compact(&self, force: bool, full: bool) -> Result<bool> {
         let _serial = self.compaction.lock().map_err(|_| poisoned("compaction"))?;
         let snapshot = self.snapshot();
-        let trigger = self.options.l0_compaction_trigger.max(1);
-        // `full`: L0 khaali ho tab bhi L1 ki saari tables dobara likho (GC ke liye: filter naye watermark se
-        // purane versions tab hi hata sakta hai jab table compaction mein shamil ho).
-        if full && snapshot.l0.is_empty() {
-            if snapshot.l1.is_empty() {
-                return Ok(false);
-            }
-        } else if snapshot.l0.is_empty() || (!force && snapshot.l0.len() <= trigger) {
-            return Ok(false);
-        }
-        let inputs_l0 = snapshot.l0.clone();
-        let started = Instant::now();
-
-        // L0 ki combined key range.
-        let lo = inputs_l0.iter().map(|t| table_first(t)).min();
-        let hi = inputs_l0.iter().map(|t| table_last(t)).max();
-        // Filter laga ho to range failao: boundary ki logical key ke saare versions L1 se bhi aayein.
         let filter = self
             .filter
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        let range = match (lo, hi) {
-            (Some(lo), Some(hi)) => Some(match &filter {
-                Some(f) => f.expand_range(lo, hi),
-                None => (lo.to_vec(), hi.to_vec()),
-            }),
-            _ => None,
+        let picker = Arc::clone(&self.picker.read().unwrap_or_else(PoisonError::into_inner));
+        // Filter laga ho to range failao: boundary ki logical key ke saare versions L1 se bhi aayein.
+        let expand = |lo: &[u8], hi: &[u8]| match &filter {
+            Some(f) => f.expand_range(lo, hi),
+            None => (lo.to_vec(), hi.to_vec()),
         };
-        // Overlapping L1 tables (range dono taraf inclusive).
-        let inputs_l1: Vec<Arc<TableHandle>> = match &range {
-            _ if full => snapshot.l1.clone(),
-            Some((lo, hi)) => snapshot
-                .l1
-                .iter()
-                .filter(|t| table_last(t) >= &lo[..] && table_first(t) <= &hi[..])
-                .cloned()
-                .collect(),
-            None => Vec::new(),
+        let job = picker.pick(&PickInput {
+            levels: vec![table_metas(&snapshot.l0), table_metas(&snapshot.l1)],
+            force,
+            full,
+            expand: &expand,
+        });
+        let Some(job) = job else {
+            return Ok(false);
         };
+        let (inputs_l0, inputs_l1) = job_inputs(&snapshot, &job)?;
+        let input_bytes: u64 = inputs_l0
+            .iter()
+            .chain(&inputs_l1)
+            .map(|t| t.table.file_size())
+            .sum();
+        let started = Instant::now();
 
         // Sources nayi se purani: pehle L0 (newest pehle), phir L1 (alag-alag keys, to order maayne nahi rakhta).
         let sources: Vec<Box<dyn Iterator<Item = EntryResult>>> = inputs_l0
@@ -756,24 +905,23 @@ impl Inner {
 
         // Merge karke naye tables likho. Koi bhi error aaye to adhoori outputs hata do; inputs ko chhua nahi gaya.
         let mut outputs: Vec<Arc<TableHandle>> = Vec::new();
-        if let Err(e) = self.write_compaction_outputs(sources, filter.as_deref(), &mut outputs) {
+        let written = self.write_compaction_outputs(sources, filter.as_deref(), &mut outputs);
+        if !matches!(written, Ok(true)) {
             for t in &outputs {
                 let _ = fs::remove_file(sst_path(&self.dir, t.id));
             }
-            return Err(e);
+            // `Ok(false)` = Db band ho raha hai, kaam beech mein chhoda (inputs waise hi hain).
+            return written;
         }
 
         // Manifest: ek atomic edit "ye hatao, ye jodo". Iske baad hi state badalti hai.
         let removed: Vec<u64> = inputs_l0.iter().chain(&inputs_l1).map(|t| t.id).collect();
-        self.manifest
-            .lock()
-            .map_err(|_| poisoned("manifest"))?
-            .append(&VersionEdit {
-                add_tables: outputs.iter().map(|t| (t.id, 1)).collect(),
-                remove_tables: removed.clone(),
-                min_log: None,
-                next_file_id: Some(self.next_file_id.load(Ordering::SeqCst)),
-            })?;
+        self.append_manifest(&VersionEdit {
+            add_tables: outputs.iter().map(|t| (t.id, job.output_level)).collect(),
+            remove_tables: removed.clone(),
+            min_log: None,
+            next_file_id: Some(self.next_file_id.load(Ordering::SeqCst)),
+        })?;
 
         // Counter state swap se pehle (flush jaisi hi wajah): jo `compact()` ke baad ya state dekh kar intezaar kare use
         // purana count na dikhe. Manifest edit commit-point hai.
@@ -805,12 +953,15 @@ impl Inner {
 
         // Purani files hatao. Chal rahe readers ke paas `Arc` hai, wo apni file padh lete hain; file ka delete
         // fail ho to bhi theek: manifest mein nahi hai, startup par orphan ki tarah hat jaayegi.
+        // L0 kam hua: stop trigger par ruke writers ko jagao.
+        self.notify_space();
         let removed_count = removed.len();
         for id in removed {
             let _ = fs::remove_file(sst_path(&self.dir, id));
         }
         tracing::info!(
             inputs = removed_count,
+            input_bytes,
             outputs = outputs.len(),
             full,
             elapsed_ms = started.elapsed().as_millis() as u64,
@@ -819,18 +970,45 @@ impl Inner {
         Ok(true)
     }
 
+    // Rate limiter se `bytes` ke I/O ki ijazat lo aur ginti rakho.
+    fn charge_compaction(&self, bytes: u64) {
+        let waited = self.limiter.acquire(bytes, &self.shutdown);
+        Metrics::add(&self.ctx.metrics.compaction_bytes, bytes);
+        Metrics::add(
+            &self.ctx.metrics.compaction_throttle_micros,
+            waited.as_micros() as u64,
+        );
+    }
+
     // Merge ka nateeja ~target_file_size ki files mein likho. Tombstones yahin drop hote hain.
+    // `Ok(false)` = shutdown ki wajah se beech mein chhoda.
     fn write_compaction_outputs(
         &self,
         sources: Vec<Box<dyn Iterator<Item = EntryResult>>>,
         filter: Option<&dyn CompactionFilter>,
         outputs: &mut Vec<Arc<TableHandle>>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        // Limiter se chhote tukdon mein ijazat, har entry par lock nahi.
+        let chunk = self.limiter.chunk();
+        let mut unpaid = 0u64;
         let mut session: Option<Box<dyn CompactionSession>> = filter.map(|f| f.begin());
         let target = self.options.target_file_size.max(1);
         let mut builder = SsTableBuilder::with_options(self.options.sstable);
         for item in MergeIterator::new(sources) {
             let (key, entry) = item?;
+            if self.shutdown.load(Ordering::SeqCst) {
+                return Ok(false);
+            }
+            let size = key.len() as u64
+                + match &entry {
+                    Entry::Put(value) => value.len() as u64,
+                    Entry::Delete => 0,
+                };
+            // Padhne ka hisaab (hataayi gayi entries bhi disk se padhi gayi).
+            unpaid = unpaid.saturating_add(size);
+            if unpaid >= chunk {
+                self.charge_compaction(std::mem::take(&mut unpaid));
+            }
             // L1 sabse neeche hai: tombstone ko shadow karne ko kuch nahi bacha, to use rakhna bekaar.
             if matches!(entry, Entry::Delete) {
                 continue;
@@ -842,6 +1020,8 @@ impl Inner {
                 }
             }
             builder.add(&key, &entry)?;
+            // Likhne ka hisaab.
+            unpaid = unpaid.saturating_add(size);
             if builder.estimated_size() >= target {
                 self.finish_output(
                     std::mem::replace(
@@ -852,7 +1032,9 @@ impl Inner {
                 )?;
             }
         }
-        self.finish_output(builder, outputs)
+        self.charge_compaction(unpaid);
+        self.finish_output(builder, outputs)?;
+        Ok(true)
     }
 
     // Builder ko nayi file mein likho (khaali ho to kuch nahi) aur `outputs` mein jodo.
@@ -881,10 +1063,74 @@ impl Inner {
     }
 }
 
-/// LSM key-value engine: crash-safe, background flush ke saath.
+// Picker ko dikhane ke liye tables ki jaankari.
+fn table_metas(tables: &[Arc<TableHandle>]) -> Vec<TableMeta<'_>> {
+    tables
+        .iter()
+        .map(|t| TableMeta {
+            id: t.id,
+            first: table_first(t),
+            last: table_last(t),
+            bytes: t.table.file_size(),
+        })
+        .collect()
+}
+
+// Job ke inputs: (L0 newest pehle, L1).
+type JobInputs = (Vec<Arc<TableHandle>>, Vec<Arc<TableHandle>>);
+
+// Picker ke faisle ko snapshot ke handles mein badlo, aur wo shartein jaancho jinke bina data galat ho jaata
+// (dekho compaction.rs): galat job par Err, data chhue bina.
+fn job_inputs(state: &LsmState, job: &CompactionJob) -> Result<JobInputs> {
+    let bad =
+        |why: &str| StorageError::Corruption(format!("compaction picker ka job galat: {why}"));
+    let chosen = |t: &&Arc<TableHandle>| job.inputs.contains(&t.id);
+    let l0: Vec<_> = state.l0.iter().filter(chosen).cloned().collect();
+    let l1: Vec<_> = state.l1.iter().filter(chosen).cloned().collect();
+    if job.output_level != 1 {
+        return Err(bad("sirf level 1 output supported hai"));
+    }
+    if l0.len() + l1.len() != job.inputs.len() || job.inputs.is_empty() {
+        return Err(bad("anjaan ya dohraya gaya table id"));
+    }
+    // L0 newest pehle hai: chune hue tables uska aakhri (sabse purana) hissa hone chahiye.
+    let oldest = &state.l0[state.l0.len() - l0.len()..];
+    if !oldest.iter().zip(&l0).all(|(a, b)| a.id == b.id) {
+        return Err(bad("L0 ke sabse purane tables nahi chune"));
+    }
+    // Inputs ki range ko chhoone wali koi L1 table bahar nahi rehni chahiye (warna L1 overlap karegi).
+    let lo = l0.iter().chain(&l1).map(|t| table_first(t)).min();
+    let hi = l0.iter().chain(&l1).map(|t| table_last(t)).max();
+    if let (Some(lo), Some(hi)) = (lo, hi) {
+        let left_out = |t: &Arc<TableHandle>| {
+            !job.inputs.contains(&t.id) && table_last(t) >= lo && table_first(t) <= hi
+        };
+        if state.l1.iter().any(left_out) {
+            return Err(bad("overlap karti L1 table chhoot gayi"));
+        }
+    }
+    Ok((l0, l1))
+}
+
+/// LSM key-value engine: crash-safe, background flush aur compaction ke saath.
 pub struct Db {
     inner: Arc<Inner>,
-    flusher: Option<JoinHandle<()>>,
+    // Flusher aur compaction threads; drop par join hote hain.
+    workers: Vec<JoinHandle<()>>,
+}
+
+// Background thread. Panic hua to bhi error record karo, warna backpressure mein ruke writers hamesha wait karte.
+fn spawn_worker(inner: &Arc<Inner>, name: String, run: fn(&Inner)) -> io::Result<JoinHandle<()>> {
+    let worker = Arc::clone(inner);
+    let label = name.clone();
+    std::thread::Builder::new().name(name).spawn(move || {
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&worker)));
+        if outcome.is_err() {
+            worker.set_error(&StorageError::Corruption(format!(
+                "{label} thread panic ho gaya"
+            )));
+        }
+    })
 }
 
 impl std::fmt::Debug for Db {
@@ -915,14 +1161,16 @@ impl Db {
     /// `dir` mein database kholta hai, apni settings ke saath.
     ///
     /// Startup ke kadam: directory lock; manifest replay; live SSTables kholna; bekaar/adhoori files hatana;
-    /// bache hue WAL replay karke L0 SSTable mein flush karna; naya WAL shuru karna; flusher thread chalana.
+    /// bache hue WAL replay karke L0 SSTable mein flush karna; naya WAL shuru karna; flusher aur compaction
+    /// threads chalana.
     pub fn open_with_options(dir: impl AsRef<Path>, options: DbOptions) -> Result<Self> {
         // Galat settings par shuru mein hi saaf error (config se aayi values bhi yahin check hoti hain).
         options.validate()?;
         let dir = dir.as_ref().to_path_buf();
         fs::create_dir_all(&dir)?;
         let lock = acquire_lock(&dir)?;
-        let (mut manifest, mstate) = Manifest::open(&dir.join(MANIFEST_FILE))?;
+        let (mut manifest, mstate) = Manifest::open(&dir)?;
+        manifest.set_limit(options.max_manifest_bytes);
         // Saari tables ke beech ek hi block cache.
         let cache = (options.block_cache_bytes > 0)
             .then(|| Arc::new(BlockCache::new(options.block_cache_bytes)));
@@ -1058,6 +1306,8 @@ impl Db {
                 wal,
                 wal_id: new_wal_id,
                 next_seq: 0,
+                first_write: None,
+                group_bytes: 0,
             }),
             space_cv: Condvar::new(),
             flush_lock: Mutex::new(()),
@@ -1065,6 +1315,12 @@ impl Db {
             manifest: Mutex::new(manifest),
             ctx,
             compaction: Mutex::new(()),
+            compact_pending: Mutex::new(false),
+            compact_cv: Condvar::new(),
+            picker: RwLock::new(Arc::new(L0Picker {
+                trigger: options.l0_compaction_trigger.max(1),
+            })),
+            limiter: RateLimiter::new(options.compaction_rate_bytes),
             filter: RwLock::new(None),
             next_file_id,
             shutdown: AtomicBool::new(false),
@@ -1073,24 +1329,24 @@ impl Db {
             #[cfg(test)]
             after_swap_hook: Mutex::new(None),
         });
-        let worker = Arc::clone(&inner);
-        let flusher = std::thread::Builder::new()
-            .name("wisedb-flush".into())
-            .spawn(move || {
-                // Panic hua to bhi error record karo, warna backpressure mein ruke writers hamesha wait karte.
-                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    worker.flusher_loop()
-                }));
-                if outcome.is_err() {
-                    worker.set_error(&StorageError::Corruption(
-                        "flusher thread panic ho gaya".into(),
-                    ));
-                }
-            })?;
-        Ok(Self {
+        // `Db` pehle: beech mein koi spawn fail ho to Drop baaki threads band kar de.
+        let mut db = Self {
             inner,
-            flusher: Some(flusher),
-        })
+            workers: Vec::new(),
+        };
+        db.workers.push(spawn_worker(
+            &db.inner,
+            "wisedb-flush".into(),
+            Inner::flusher_loop,
+        )?);
+        for n in 1..=options.compaction_threads {
+            db.workers.push(spawn_worker(
+                &db.inner,
+                format!("wisedb-compact-{n}"),
+                Inner::compactor_loop,
+            )?);
+        }
+        Ok(db)
     }
 
     /// WAL ko abhi disk par pakka karta hai (`SyncMode::OsDecides` / `EveryN` mein haath se durability ke liye).
@@ -1118,6 +1374,16 @@ impl Db {
             }
             ws = inner.wait_space(ws)?;
         }
+    }
+
+    // Sirf tests: compaction picker badlo (jaise compaction "rokne" ke liye).
+    #[cfg(test)]
+    pub(crate) fn set_picker(&self, picker: Arc<dyn CompactionPicker>) {
+        *self
+            .inner
+            .picker
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = picker;
     }
 
     // Sirf tests: flusher state swap ke baad `hook` chalayega (use rok kar race ko deterministic banate hain).
@@ -1181,12 +1447,14 @@ impl Db {
 }
 
 impl Drop for Db {
-    // Flusher ko roko aur uska intezaar karo: uske baad file handles band hain (Windows par zaroori).
+    // Background threads ko roko aur unka intezaar karo: uske baad file handles band hain (Windows par zaroori).
     // Bache frozen MemTables flush nahi hote, par unka data WAL mein hai aur agle open par wapas aa jaata hai.
+    // Chalti compaction beech mein chhod di jaati hai (uski adhoori files hata di jaati hain).
     fn drop(&mut self) {
         self.inner.shutdown.store(true, Ordering::SeqCst);
         self.inner.notify_flusher();
-        if let Some(handle) = self.flusher.take() {
+        self.inner.notify_compactors();
+        for handle in self.workers.drain(..) {
             let _ = handle.join();
         }
     }

@@ -9,6 +9,14 @@
 //! block_cache_bytes = 33554432
 //! l0_compaction_trigger = 4
 //! target_file_size = 8388608
+//! max_wal_age_secs = 300           # 0 = band
+//! max_wal_bytes = 67108864         # 0 = band
+//! compaction_threads = 1
+//! l0_slowdown_trigger = 12
+//! l0_stop_trigger = 20
+//! l0_slowdown_micros = 1000
+//! compaction_rate_bytes = 0        # bytes/sec, 0 = koi limit nahi
+//! max_manifest_bytes = 4194304     # 0 = rewrite band
 //! sync_mode = "every_write"        # ya "os_decides", ya { every_n = 1000 }
 //!
 //! [sstable]
@@ -55,6 +63,18 @@ impl DbOptions {
         if self.target_file_size == 0 {
             return Err(invalid("target_file_size 0 nahi ho sakta"));
         }
+        // Thread na ho to compaction kabhi na chale aur writes stop trigger par hamesha ke liye atak jaayein.
+        if !(1..=64).contains(&self.compaction_threads) {
+            return Err(invalid("compaction_threads 1 se 64 ke beech hona chahiye"));
+        }
+        if self.l0_slowdown_trigger == 0 {
+            return Err(invalid("l0_slowdown_trigger kam se kam 1 hona chahiye"));
+        }
+        if self.l0_stop_trigger < self.l0_slowdown_trigger {
+            return Err(invalid(
+                "l0_stop_trigger l0_slowdown_trigger se chhota nahi ho sakta",
+            ));
+        }
         // Bahut chhota block har entry ko apna block bana deta hai; bahut bada ek lookup mein MBs padhwata hai.
         if !(64..=16 * 1024 * 1024).contains(&self.sstable.block_size) {
             return Err(invalid(
@@ -91,6 +111,14 @@ mod tests {
             block_cache_bytes = 0
             l0_compaction_trigger = 6
             target_file_size = 2000000
+            max_wal_age_secs = 7
+            max_wal_bytes = 123456
+            compaction_threads = 2
+            l0_slowdown_trigger = 30
+            l0_stop_trigger = 40
+            l0_slowdown_micros = 50
+            compaction_rate_bytes = 9000
+            max_manifest_bytes = 4000
             sync_mode = { every_n = 500 }
 
             [sstable]
@@ -104,6 +132,23 @@ mod tests {
         assert_eq!(options.block_cache_bytes, 0);
         assert_eq!(options.l0_compaction_trigger, 6);
         assert_eq!(options.target_file_size, 2_000_000);
+        assert_eq!(
+            (options.max_wal_age_secs, options.max_wal_bytes),
+            (7, 123_456)
+        );
+        assert_eq!(options.compaction_threads, 2);
+        assert_eq!(
+            (
+                options.l0_slowdown_trigger,
+                options.l0_stop_trigger,
+                options.l0_slowdown_micros
+            ),
+            (30, 40, 50)
+        );
+        assert_eq!(
+            (options.compaction_rate_bytes, options.max_manifest_bytes),
+            (9000, 4000)
+        );
         assert_eq!(options.sync_mode, SyncMode::EveryN(500));
         assert_eq!(options.sstable.block_size, 8192);
         assert_eq!(options.sstable.bloom_bits_per_key, 12);
@@ -163,6 +208,10 @@ mod tests {
             "max_immutables = 0",
             "l0_compaction_trigger = 0",
             "target_file_size = 0",
+            "compaction_threads = 0",
+            "compaction_threads = 65",
+            "l0_slowdown_trigger = 0",
+            "l0_stop_trigger = 5",
             "[sstable]\nblock_size = 8",
             "[sstable]\nblock_size = 1073741824",
             "[sstable]\nbloom_bits_per_key = 65",

@@ -5,10 +5,19 @@
 //! (flush, aage chalkar compaction) ko ek **atomic record** ki tarah likhta hai. Startup par isse replay
 //! karke sahi state milti hai.
 //!
+//! # Files
+//! - `MANIFEST`: purana (v1) layout: ek hi append-only file. Naya database isi se shuru hota hai.
+//! - `CURRENT` + `MANIFEST-NNNNNN`: v2 layout. Jab manifest `max_manifest_bytes` se bada ho jaaye to abhi ki state
+//!   ka ek naya manifest likhte hain (`sync_all`), phir `CURRENT` (ek line: file ka naam) ko `tmp + rename` se
+//!   atomically badalte hain. Rename hi commit point hai: usse pehle crash = purana manifest, baad = naya.
+//! - v2 mein `MANIFEST` sirf ek "version stub" reh jaata hai: purana binary use `Corruption` maan kar band ho jaata
+//!   hai. Stub na ho to wo khaali state samajh kar saari SSTables orphan jaan kar **mita deta**.
+//!
 //! # Record format (little-endian)
 //! `crc32 (4B) | len (4B) | payload`. crc `len | payload` par.
 //! Payload: `flags (1B) | [min_log (8B)] | [next_file_id (8B)] | add_count (4B) | (id 8B, level 4B)* |
 //! remove_count (4B) | (id 8B)*`. `flags` bit0 = min_log hai, bit1 = next_file_id hai.
+//! Version header (v2, `MANIFEST-*` ka pehla record aur stub): payload `0x04 | version (4B)`.
 //!
 //! # Replay ke niyam (WAL jaise)
 //! Aakhri record adhoora ya bad-crc ho aur uske baad kuch na ho: crash, wahin ruko aur use kaat do.
@@ -17,13 +26,22 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::codec::{le_u32, Reader};
 use crate::error::{Result, StorageError};
+use crate::fsutil::sync_dir;
 
 // Frame ka header: crc (4) + len (4).
 const HEADER_LEN: usize = 8;
+// Purane (v1) manifest ka naam; v2 mein yahan stub rehta hai.
+const LEGACY_FILE: &str = "MANIFEST";
+// Is file mein likha naam hi asli manifest hai (v2).
+const CURRENT_FILE: &str = "CURRENT";
+// Version header ka pehla byte (purane decoder ke liye anjaan flag, isliye wo saaf error deta hai).
+const FLAG_VERSION: u8 = 0b100;
+// Manifest format ka version jo hum likhte hain.
+const FORMAT_VERSION: u32 = 2;
 
 /// Ek atomic badlav: kuch tables jodna/hatana, aur "is WAL se pehle ke sab WAL bekaar" batana.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -166,59 +184,315 @@ fn peek_frame(buf: &[u8]) -> Option<(usize, bool)> {
     Some((total, crc32fast::hash(&buf[4..total]) == le_u32(&buf[0..4])))
 }
 
+// Version header record.
+fn version_frame() -> Vec<u8> {
+    let mut payload = vec![FLAG_VERSION];
+    payload.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+    let mut frame = vec![0u8; 4];
+    frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    frame.extend_from_slice(&payload);
+    let crc = crc32fast::hash(&frame[4..]);
+    frame[0..4].copy_from_slice(&crc.to_le_bytes());
+    frame
+}
+
+// "MANIFEST-000007" -> 7. Sirf yahi shakal maanya hai (CURRENT mein koi raasta/`..` nahi chal sakta).
+fn parse_generation(name: &str) -> Option<u64> {
+    let digits = name.strip_prefix("MANIFEST-")?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+fn manifest_name(generation: u64) -> String {
+    format!("MANIFEST-{generation:06}")
+}
+
+// File ko `tmp + sync + rename` se atomically badlo (directory sync caller karta hai).
+fn replace_file(path: &Path, data: &[u8]) -> io::Result<()> {
+    // `.tmp` ant mein: crash mein bacha ho to startup par Db ki safai hata deti hai.
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let mut file = File::create(&tmp)?;
+    file.write_all(data)?;
+    file.sync_all()?;
+    drop(file);
+    // Windows par bhi `rename` maujooda file ko badal deta hai.
+    fs::rename(&tmp, path)
+}
+
+// `data` ke records `state` par chalao. Return: sahi records ki byte length. `header` = version header padha ya nahi.
+fn replay(data: &[u8], state: &mut ManifestState, header: &mut bool) -> Result<usize> {
+    let mut offset = 0usize;
+    while offset < data.len() {
+        match peek_frame(&data[offset..]) {
+            // Bytes kam: aakhri record crash mein adhoora raha.
+            None => break,
+            Some((total, true)) => {
+                let payload = &data[offset + HEADER_LEN..offset + total];
+                if payload.first() == Some(&FLAG_VERSION) {
+                    let mut r = Reader::new(&payload[1..]);
+                    let version = r.u32()?;
+                    // Aage ke version ko andaaze se padhna khatarnak hai.
+                    if offset != 0 || version != FORMAT_VERSION || !r.is_done() {
+                        return Err(StorageError::Corruption(format!(
+                            "manifest version {version} samajh nahi aata (ya galat jagah)"
+                        )));
+                    }
+                    *header = true;
+                } else {
+                    state.apply(&VersionEdit::decode(payload)?);
+                }
+                offset += total;
+            }
+            Some((total, false)) => {
+                // Bad crc: agar iske baad bhi sahi record hai to ye beech ki kharabi hai.
+                let next = offset + total;
+                if next < data.len() && matches!(peek_frame(&data[next..]), Some((_, true))) {
+                    return Err(StorageError::Corruption(format!(
+                        "manifest offset {offset} par crc galat hai, par uske baad sahi records hain"
+                    )));
+                }
+                break;
+            }
+        }
+    }
+    Ok(offset)
+}
+
 /// Manifest file ka writer.
 #[derive(Debug)]
 pub(crate) struct Manifest {
-    // Append mode mein khuli file.
+    dir: PathBuf,
+    // Append mode mein khuli file (legacy `MANIFEST` ya `MANIFEST-N`).
     file: File,
+    // Ab tak ki replayed + appended state: rewrite isi ka snapshot likhta hai.
+    state: ManifestState,
+    // 0 = legacy layout, warna `MANIFEST-N` ka N.
+    generation: u64,
+    // Abhi ki file ka size.
+    size: u64,
+    // Isse bada hote hi rewrite (0 = kabhi nahi).
+    limit: u64,
+    // Pichhle rewrite ke snapshot ka size: snapshot hi limit se bada ho to har edit par rewrite na chale.
+    snapshot_size: u64,
+    // Sirf tests: rewrite ko kisi kadam par "crash" karwana.
+    #[cfg(test)]
+    crash_at: Option<CrashPoint>,
+}
+
+/// Rewrite ke kadam jahan test "crash" kar sakta hai.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CrashPoint {
+    /// Naya manifest aadha likha.
+    HalfWritten,
+    /// Naya manifest poora, `CURRENT` abhi purana.
+    BeforeCurrent,
+    /// `CURRENT` badal gaya, stub aur purani file ki safai baaki.
+    AfterCurrent,
 }
 
 impl Manifest {
-    /// Manifest kholta hai (na ho to banata hai), replay karta hai, aur aakhir ka adhoora tukda kaat deta hai.
-    pub(crate) fn open(path: &Path) -> Result<(Self, ManifestState)> {
-        let data = match fs::read(path) {
-            Ok(d) => d,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+    /// `dir` ka manifest kholta hai (na ho to banata hai), replay karta hai, aur aakhir ka adhoora tukda kaat deta hai.
+    pub(crate) fn open(dir: &Path) -> Result<(Self, ManifestState)> {
+        // CURRENT hai to v2, warna legacy.
+        let generation = match fs::read_to_string(dir.join(CURRENT_FILE)) {
+            Ok(text) => parse_generation(text.trim_end()).ok_or_else(|| {
+                StorageError::Corruption(format!("CURRENT mein galat naam: {text:?}"))
+            })?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
             Err(e) => return Err(e.into()),
         };
-        let mut state = ManifestState::default();
-        let mut offset = 0usize;
-        while offset < data.len() {
-            match peek_frame(&data[offset..]) {
-                // Bytes kam: aakhri record crash mein adhoora raha.
-                None => break,
-                Some((total, true)) => {
-                    let edit = VersionEdit::decode(&data[offset + HEADER_LEN..offset + total])?;
-                    state.apply(&edit);
-                    offset += total;
+        let path = if generation == 0 {
+            dir.join(LEGACY_FILE)
+        } else {
+            dir.join(manifest_name(generation))
+        };
+        let data = match fs::read(&path) {
+            Ok(d) => d,
+            // Sirf legacy file ka na hona theek hai (naya database). CURRENT jise dikhaye wo gayab = data khatre mein.
+            Err(e) if e.kind() == io::ErrorKind::NotFound && generation == 0 => {
+                if Self::has_generations(dir)? {
+                    return Err(StorageError::Corruption(
+                        "MANIFEST-* maujood hai par CURRENT aur MANIFEST dono gayab".into(),
+                    ));
                 }
-                Some((total, false)) => {
-                    // Bad crc: agar iske baad bhi sahi record hai to ye beech ki kharabi hai.
-                    let next = offset + total;
-                    if next < data.len() && matches!(peek_frame(&data[next..]), Some((_, true))) {
-                        return Err(StorageError::Corruption(format!(
-                            "manifest offset {offset} par crc galat hai, par uske baad sahi records hain"
-                        )));
-                    }
-                    break;
-                }
+                Vec::new()
             }
+            Err(e) => {
+                return Err(StorageError::Corruption(format!(
+                    "{} padh nahi paaye: {e}",
+                    path.display()
+                )))
+            }
+        };
+        let mut state = ManifestState::default();
+        let mut header = false;
+        let offset = replay(&data, &mut state, &mut header)?;
+        if generation == 0 && header {
+            return Err(StorageError::Corruption(
+                "MANIFEST v2 stub hai par CURRENT gayab hai".into(),
+            ));
+        }
+        if generation != 0 && !header {
+            return Err(StorageError::Corruption(format!(
+                "{} mein version header nahi (khaali ya kharab file)",
+                path.display()
+            )));
         }
         // Adhoora tukda kaat do, warna naye records uske baad likhe jaate aur wo "beech ki kharabi" ban jaata.
         if (offset as u64) < data.len() as u64 {
-            let f = OpenOptions::new().write(true).open(path)?;
+            let f = OpenOptions::new().write(true).open(&path)?;
             f.set_len(offset as u64)?;
             f.sync_all()?;
         }
-        let file = OpenOptions::new().create(true).append(true).open(path)?;
-        Ok((Self { file }, state))
+        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let manifest = Self {
+            dir: dir.to_path_buf(),
+            file,
+            state: state.clone(),
+            generation,
+            size: offset as u64,
+            limit: 0,
+            snapshot_size: 0,
+            #[cfg(test)]
+            crash_at: None,
+        };
+        // Adhoore rewrite ki safai.
+        manifest.cleanup()?;
+        Ok((manifest, state))
+    }
+
+    /// Rewrite ki seema (bytes); 0 = band.
+    pub(crate) fn set_limit(&mut self, limit: u64) {
+        self.limit = limit;
+    }
+
+    /// Sirf tests: agla rewrite `point` par ruk kar `Err` de (jaise wahin crash hua).
+    #[cfg(test)]
+    pub(crate) fn crash_next_rewrite(&mut self, point: CrashPoint) {
+        self.crash_at = Some(point);
     }
 
     /// Ek edit likhta hai aur `sync_all` se disk par pakka karta hai. Return hone ke baad edit crash-safe hai.
-    pub(crate) fn append(&mut self, edit: &VersionEdit) -> Result<()> {
-        self.file.write_all(&encode_frame(edit)?)?;
+    /// `Ok(true)` = is edit ke baad manifest naya (chhota) likha gaya.
+    pub(crate) fn append(&mut self, edit: &VersionEdit) -> Result<bool> {
+        let frame = encode_frame(edit)?;
+        self.file.write_all(&frame)?;
         // Manifest chhota aur kam badalne wala hai, isliye har edit par fsync sasta hai aur zaroori bhi.
         self.file.sync_all()?;
+        self.state.apply(edit);
+        self.size += frame.len() as u64;
+        // Seema paar (aur pichhle snapshot se kam se kam dugna) to chhota karo.
+        if self.limit == 0 || self.size <= self.limit.max(2 * self.snapshot_size) {
+            return Ok(false);
+        }
+        self.rewrite()
+    }
+
+    // Abhi ki state ek edit ke roop mein.
+    fn snapshot_edit(&self) -> VersionEdit {
+        VersionEdit {
+            add_tables: self.state.tables.iter().map(|(&i, &l)| (i, l)).collect(),
+            remove_tables: Vec::new(),
+            min_log: Some(self.state.min_log),
+            next_file_id: Some(self.state.next_file_id),
+        }
+    }
+
+    // Naya `MANIFEST-N` + `CURRENT` atomically. `CURRENT` ke rename se pehle ki fail koi nuksaan nahi karti (purana
+    // manifest chalta rehta hai, edit pehle se pakka hai), isliye `Ok(false)`.
+    fn rewrite(&mut self) -> Result<bool> {
+        let generation = self.generation + 1;
+        let path = self.dir.join(manifest_name(generation));
+        let mut data = version_frame();
+        data.extend_from_slice(&encode_frame(&self.snapshot_edit())?);
+        let file = match self.prepare(&path, &data, generation) {
+            Ok(file) => file,
+            Err(e) => {
+                // Test "crash" mein files waisi hi chhodni hain.
+                #[cfg(test)]
+                if self.crash_at.is_some() {
+                    return Err(e.into());
+                }
+                tracing::warn!(error = %e, "manifest rewrite fail hua, purana hi chalega");
+                let _ = fs::remove_file(&path);
+                return Ok(false);
+            }
+        };
+        // Commit ho chuka: aage ke edits naye manifest mein hi jaane chahiye.
+        self.file = file;
+        self.generation = generation;
+        self.size = data.len() as u64;
+        self.snapshot_size = self.size;
+        // Rename disk par pakka (unix; Windows par no-op). Fail = pata nahi kaunsa CURRENT bachega: caller fail-stop kare.
+        sync_dir(&self.dir)?;
+        #[cfg(test)]
+        if self.crash_at == Some(CrashPoint::AfterCurrent) {
+            return Err(io::Error::other("test crash: AfterCurrent").into());
+        }
+        // Safai fail ho to agle open par dobara hogi.
+        if let Err(e) = self.cleanup() {
+            tracing::warn!(error = %e, "purane manifest ki safai fail hui");
+        }
+        tracing::info!(generation, bytes = self.size, "manifest naya likha gaya");
+        Ok(true)
+    }
+
+    // Rewrite ka commit se pehle wala hissa: naya manifest likho, phir CURRENT badlo.
+    fn prepare(&mut self, path: &Path, data: &[u8], generation: u64) -> io::Result<File> {
+        let mut file = File::create(path)?;
+        #[cfg(test)]
+        if self.crash_at == Some(CrashPoint::HalfWritten) {
+            file.write_all(&data[..data.len() / 2])?;
+            return Err(io::Error::other("test crash: HalfWritten"));
+        }
+        file.write_all(data)?;
+        file.sync_all()?;
+        drop(file);
+        // Nayi file ki directory entry CURRENT se pehle pakki honi chahiye.
+        sync_dir(&self.dir)?;
+        #[cfg(test)]
+        if self.crash_at == Some(CrashPoint::BeforeCurrent) {
+            return Err(io::Error::other("test crash: BeforeCurrent"));
+        }
+        // Append handle rename se pehle khol lo, taaki commit ke baad koi fail hone wala kadam na bache.
+        let file = OpenOptions::new().append(true).open(path)?;
+        replace_file(
+            &self.dir.join(CURRENT_FILE),
+            format!("{}\n", manifest_name(generation)).as_bytes(),
+        )?;
+        Ok(file)
+    }
+
+    fn has_generations(dir: &Path) -> Result<bool> {
+        for entry in fs::read_dir(dir)? {
+            if parse_generation(&entry?.file_name().to_string_lossy()).is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    // Jo `MANIFEST-*` live nahi unhe hatao; v2 mein legacy `MANIFEST` ko stub banao.
+    fn cleanup(&self) -> Result<()> {
+        for entry in fs::read_dir(&self.dir)? {
+            let name = entry?.file_name().to_string_lossy().into_owned();
+            if parse_generation(&name).is_some_and(|g| g != self.generation) {
+                let _ = fs::remove_file(self.dir.join(name));
+            }
+        }
+        if self.generation != 0 {
+            let legacy = self.dir.join(LEGACY_FILE);
+            let stub = version_frame();
+            if fs::read(&legacy).ok().as_deref() != Some(&stub[..]) {
+                replace_file(&legacy, &stub)?;
+                sync_dir(&self.dir)?;
+            }
+        }
         Ok(())
     }
 }
@@ -275,16 +549,15 @@ mod tests {
     #[test]
     fn state_survives_reopen() {
         let dir = tempdir().unwrap();
-        let path = dir.path().join("MANIFEST");
         {
-            let (mut m, s) = Manifest::open(&path).unwrap();
+            let (mut m, s) = Manifest::open(dir.path()).unwrap();
             assert_eq!(s, ManifestState::default());
             m.append(&edit(&[(1, 0), (2, 0)], &[], Some(3), Some(4)))
                 .unwrap();
             m.append(&edit(&[(5, 0)], &[1], Some(2), Some(6))).unwrap();
             drop(m);
         }
-        let (_, state) = Manifest::open(&path).unwrap();
+        let (_, state) = Manifest::open(dir.path()).unwrap();
         assert_eq!(state.tables.keys().copied().collect::<Vec<_>>(), vec![2, 5]);
         // min_log aur next_file_id kabhi peeche nahi jaate (2 < 3).
         assert_eq!(state.min_log, 3);
@@ -302,7 +575,7 @@ mod tests {
         let path = dir.path().join("MANIFEST");
         for cut in first.len()..full.len() {
             fs::write(&path, &full[..cut]).unwrap();
-            let (mut m, state) = Manifest::open(&path).unwrap();
+            let (mut m, state) = Manifest::open(dir.path()).unwrap();
             assert_eq!(
                 state.tables.keys().copied().collect::<Vec<_>>(),
                 vec![1],
@@ -312,7 +585,7 @@ mod tests {
             assert_eq!(fs::metadata(&path).unwrap().len() as usize, first.len());
             m.append(&edit(&[(9, 0)], &[], None, None)).unwrap();
             drop(m);
-            let (_, again) = Manifest::open(&path).unwrap();
+            let (_, again) = Manifest::open(dir.path()).unwrap();
             assert_eq!(again.tables.keys().copied().collect::<Vec<_>>(), vec![1, 9]);
         }
     }
@@ -329,8 +602,139 @@ mod tests {
         let path = dir.path().join("MANIFEST");
         fs::write(&path, data).unwrap();
         assert!(matches!(
-            Manifest::open(&path),
+            Manifest::open(dir.path()),
             Err(StorageError::Corruption(_))
         ));
+    }
+
+    // Purane (v1) format ke bytes haath se (naya encoder use kiye bina): aaj ka code unhe padhe, aur rewrite ke baad bhi
+    // wahi state de.
+    #[test]
+    fn old_v1_manifest_is_read_and_upgraded_on_rewrite() {
+        // flags=3 (min_log + next), min_log=3, next=7, 2 adds (1@L0, 2@L1), 0 removes.
+        let mut payload = vec![3u8];
+        payload.extend_from_slice(&3u64.to_le_bytes());
+        payload.extend_from_slice(&7u64.to_le_bytes());
+        payload.extend_from_slice(&2u32.to_le_bytes());
+        for (id, level) in [(1u64, 0u32), (2, 1)] {
+            payload.extend_from_slice(&id.to_le_bytes());
+            payload.extend_from_slice(&level.to_le_bytes());
+        }
+        payload.extend_from_slice(&0u32.to_le_bytes());
+        let mut body = (payload.len() as u32).to_le_bytes().to_vec();
+        body.extend_from_slice(&payload);
+        let mut old = crc32fast::hash(&body).to_le_bytes().to_vec();
+        old.extend_from_slice(&body);
+
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("MANIFEST"), &old).unwrap();
+        let (mut m, state) = Manifest::open(dir.path()).unwrap();
+        assert_eq!(
+            state.tables.clone().into_iter().collect::<Vec<_>>(),
+            vec![(1, 0), (2, 1)]
+        );
+        assert_eq!((state.min_log, state.next_file_id), (3, 7));
+        // Sirf padhne se layout nahi badalta.
+        assert!(!dir.path().join("CURRENT").exists());
+        // Chhoti seema: agla edit rewrite karwaye.
+        m.set_limit(1);
+        assert!(m.append(&edit(&[(9, 0)], &[1], None, Some(10))).unwrap());
+        drop(m);
+        let (_, again) = Manifest::open(dir.path()).unwrap();
+        assert_eq!(
+            again.tables.into_iter().collect::<Vec<_>>(),
+            vec![(2, 1), (9, 0)]
+        );
+        assert_eq!((again.min_log, again.next_file_id), (3, 10));
+        // Legacy file ab stub hai: purana decoder ise khaali state nahi, error maanta hai.
+        let stub = fs::read(dir.path().join("MANIFEST")).unwrap();
+        assert!(VersionEdit::decode(&stub[HEADER_LEN..]).is_err());
+    }
+
+    // Har edit par seema paar: file chhoti rehti hai, ek hi MANIFEST-N bachta hai, state sahi.
+    #[test]
+    fn rewrite_keeps_the_manifest_small() {
+        let dir = tempdir().unwrap();
+        let (mut m, _) = Manifest::open(dir.path()).unwrap();
+        m.set_limit(512);
+        let mut rewrites = 0;
+        for i in 1..=200u64 {
+            // Har baar ek jodo, pichhla hatao: live state hamesha chhoti.
+            let e = edit(&[(i, 0)], &[i.wrapping_sub(1)], Some(i), Some(i + 1));
+            rewrites += u64::from(m.append(&e).unwrap());
+        }
+        assert!(rewrites > 3, "{rewrites}");
+        assert!(m.size <= 1024, "size {}", m.size);
+        let generations: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| parse_generation(n).is_some())
+            .collect();
+        assert_eq!(generations, vec![manifest_name(m.generation)]);
+        drop(m);
+        let (_, state) = Manifest::open(dir.path()).unwrap();
+        assert_eq!(state.tables.keys().copied().collect::<Vec<_>>(), vec![200]);
+        assert_eq!((state.min_log, state.next_file_id), (200, 201));
+    }
+
+    // Rewrite ke har kadam par crash: dobara kholne par wahi state, aur aage likhna bhi chale. Pehli baar
+    // (legacy -> v2) aur agli baar (v2 -> v2) dono.
+    #[test]
+    fn crash_during_rewrite_leaves_a_readable_manifest() {
+        for point in [
+            CrashPoint::HalfWritten,
+            CrashPoint::BeforeCurrent,
+            CrashPoint::AfterCurrent,
+        ] {
+            for already_v2 in [false, true] {
+                let dir = tempdir().unwrap();
+                let (mut m, _) = Manifest::open(dir.path()).unwrap();
+                if already_v2 {
+                    m.set_limit(1);
+                    assert!(m.append(&edit(&[(1, 0)], &[], None, Some(2))).unwrap());
+                    // Snapshot-size wali hysteresis hata do, taaki agla edit phir rewrite kare.
+                    m.snapshot_size = 0;
+                } else {
+                    m.append(&edit(&[(1, 0)], &[], None, Some(2))).unwrap();
+                }
+                m.set_limit(1);
+                m.crash_next_rewrite(point);
+                assert!(m.append(&edit(&[(2, 0)], &[], None, Some(3))).is_err());
+                drop(m);
+                let what = format!("{point:?} already_v2={already_v2}");
+                let (mut m, state) = Manifest::open(dir.path()).expect(&what);
+                assert_eq!(
+                    state.tables.keys().copied().collect::<Vec<_>>(),
+                    vec![1, 2],
+                    "{what}"
+                );
+                m.append(&edit(&[(3, 0)], &[], None, None)).unwrap();
+                drop(m);
+                let (_, again) = Manifest::open(dir.path()).expect(&what);
+                assert_eq!(again.tables.len(), 3, "{what}");
+            }
+        }
+    }
+
+    // CURRENT gayab/kharab ya jis file ko wo dikhaye wo khaali: khaali state nahi, saaf Corruption.
+    #[test]
+    fn broken_current_is_an_error_not_an_empty_database() {
+        let dir = tempdir().unwrap();
+        let (mut m, _) = Manifest::open(dir.path()).unwrap();
+        m.set_limit(1);
+        m.append(&edit(&[(1, 0)], &[], None, Some(2))).unwrap();
+        drop(m);
+        let current = dir.path().join("CURRENT");
+        let name = fs::read_to_string(&current).unwrap();
+        let is_corrupt = || matches!(Manifest::open(dir.path()), Err(StorageError::Corruption(_)));
+        fs::remove_file(&current).unwrap();
+        assert!(is_corrupt(), "CURRENT gayab");
+        fs::write(&current, "../MANIFEST").unwrap();
+        assert!(is_corrupt(), "galat naam");
+        fs::write(&current, &name).unwrap();
+        fs::write(dir.path().join(name.trim_end()), b"").unwrap();
+        assert!(is_corrupt(), "khaali manifest");
+        fs::remove_file(dir.path().join(name.trim_end())).unwrap();
+        assert!(is_corrupt(), "manifest gayab");
     }
 }
