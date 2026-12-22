@@ -3,6 +3,8 @@
 use wisedb_lang::Consistency;
 use wisedb_model::{Datum, ModelTxn};
 
+use crate::stream::Cursor;
+
 /// Ek client ka session. Executor stateless hai; transaction yahan rehti hai.
 #[derive(Default)]
 pub struct Session {
@@ -14,6 +16,10 @@ pub struct Session {
     pub(crate) txn_started: Option<std::time::Instant>,
     /// Is session ke statements par seemayein (server har request par lagata hai).
     pub limits: ExecLimits,
+    // Khule cursors (id -> cursor). Session girne (idle TTL) par saare cursors saath girte hain: snapshot chhoot jaate hain.
+    cursors: std::collections::HashMap<u64, Cursor>,
+    // Agla cursor id (is session ke andar unique).
+    next_cursor: u64,
 }
 
 /// Ek request ki seemayein. `Default` = koi seema nahi (local/embedded use, aur Raft apply: wahan deterministic hona
@@ -46,6 +52,45 @@ impl Session {
             txn.rollback();
         }
         self.txn_started = None;
+    }
+
+    /// Cursor ko session mein rakho. Pehle se `max` khule hon to `None`: cursor gira diya jaata hai (snapshot chhootta
+    /// hai), caller error de.
+    pub fn add_cursor(&mut self, cursor: Cursor, max: usize) -> Option<u64> {
+        if self.cursors.len() >= max {
+            return None;
+        }
+        self.next_cursor += 1;
+        self.cursors.insert(self.next_cursor, cursor);
+        Some(self.next_cursor)
+    }
+
+    /// Khula cursor (`None` = id galat, band ho chuka, ya expire).
+    pub fn cursor_mut(&mut self, id: u64) -> Option<&mut Cursor> {
+        self.cursors.get_mut(&id)
+    }
+
+    /// Cursor band karo; tha to `true`. Snapshot chhoot jaata hai.
+    pub fn close_cursor(&mut self, id: u64) -> bool {
+        self.cursors.remove(&id).is_some()
+    }
+
+    /// Khule cursors ki ginti.
+    pub fn cursor_count(&self) -> usize {
+        self.cursors.len()
+    }
+
+    /// Jo cursor `idle` se zyada der se use nahi hua ya `max_age` se purana hai use hatao (snapshot chhootte hain, GC
+    /// watermark aage badh sakta hai). Kitne hate wo ginti.
+    pub fn reap_cursors(
+        &mut self,
+        idle: std::time::Duration,
+        max_age: std::time::Duration,
+    ) -> usize {
+        let before = self.cursors.len();
+        self.cursors
+            .retain(|_, c| c.last_used.elapsed() < idle && c.created.elapsed() < max_age);
+        before - self.cursors.len()
     }
 
     /// Kya transaction khuli hai?

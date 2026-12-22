@@ -65,6 +65,59 @@ impl Ord for HeapItem {
     }
 }
 
+// Cells ke lazy stream ko "ek clustering = ek WideRow" mein jodta hai. Agla cell dekhne ke liye `peekable`.
+type CellDecoder<'a> = Box<dyn Fn(&Bytes, &Bytes) -> Result<(Vec<Datum>, (String, Datum))> + 'a>;
+
+struct WideGroups<'a, I: Iterator<Item = Result<(Bytes, Bytes)>>> {
+    inner: std::iter::Peekable<I>,
+    decode: CellDecoder<'a>,
+}
+
+impl<I: Iterator<Item = Result<(Bytes, Bytes)>>> Iterator for WideGroups<'_, I> {
+    type Item = Result<(Vec<u8>, WideRow)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        // Pehla cell nayi row shuru karta hai.
+        let (key, value) = match self.inner.next()? {
+            Ok(kv) => kv,
+            Err(e) => return Some(Err(e)),
+        };
+        let (clustering, cell) = match (self.decode)(&key, &value) {
+            Ok(x) => x,
+            Err(e) => return Some(Err(e)),
+        };
+        let mut row = WideRow {
+            clustering,
+            cells: vec![cell],
+        };
+        let mut last_key = key.to_vec();
+        // Jab tak agla cell isi clustering ka ho, usse row mein jodo.
+        loop {
+            let same = match self.inner.peek() {
+                Some(Ok((k, v))) => match (self.decode)(k, v) {
+                    Ok((c, _)) => c == row.clustering,
+                    Err(_) => false,
+                },
+                _ => false,
+            };
+            if !same {
+                break;
+            }
+            match self.inner.next() {
+                Some(Ok((k, v))) => match (self.decode)(&k, &v) {
+                    Ok((_, cell)) => {
+                        row.cells.push(cell);
+                        last_key = k.to_vec();
+                    }
+                    Err(e) => return Some(Err(e)),
+                },
+                _ => break,
+            }
+        }
+        Some(Ok((last_key, row)))
+    }
+}
+
 /// Teeno models ke operations (stateless; sab kuch `Txn` ke zariye).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ModelStore;
@@ -92,6 +145,37 @@ fn scan_prefix(txn: &Txn, prefix: &[u8], limit: Option<usize>) -> Result<Vec<(By
         out.push(item?);
     }
     Ok(out)
+}
+
+/// Lazy scan ka ek item: `(resume_key, value)`. `resume_key` wo raw storage key hai jiske BAAD se scan dobara shuru ho
+/// sakta hai (cursor ka "kahan tak padha" nishaan).
+pub type Keyed<'a, T> = Box<dyn Iterator<Item = Result<(Vec<u8>, T)>> + 'a>;
+
+// `[prefix, prefix_end)` ka lazy scan. `after = Some(k)` ho to key `k` ke BAAD se (k khud nahi): `k ++ 0x00` sabse chhoti
+// key hai jo `k` se badi ho. Ek bhi row pehle se padhi nahi jaati: iterator sirf maangne par aage badhta hai.
+fn scan_prefix_lazy<'a>(
+    txn: &'a Txn,
+    prefix: &[u8],
+    after: Option<&[u8]>,
+) -> Result<impl Iterator<Item = Result<(Bytes, Bytes)>> + 'a> {
+    let end = prefix_end(prefix)
+        .ok_or_else(|| ModelError::Decode("prefix ka upper bound nahi".into()))?;
+    let start = match after {
+        Some(a) => {
+            let mut s = a.to_vec();
+            s.push(0);
+            // Resume key prefix ke andar hi honi chahiye; baahar ki key se shuru karna cursor ki galti hai.
+            if s.as_slice() < prefix {
+                prefix.to_vec()
+            } else {
+                s
+            }
+        }
+        None => prefix.to_vec(),
+    };
+    Ok(txn
+        .scan(&start, &end)?
+        .map(|item| item.map_err(ModelError::from)))
 }
 
 fn encode_row(row: &[Datum]) -> Vec<u8> {
@@ -244,6 +328,54 @@ impl ModelStore {
         }
         txn.delete(&key)?;
         Ok(true)
+    }
+
+    /// `scan_rows` ka lazy roop: row tabhi decode hoti hai jab iterator se maangi jaaye, to `take(10)` sirf 10 rows
+    /// (aur unke blocks) padhta hai. `after` = pichhli row ki resume key (cursor ke liye).
+    pub fn scan_rows_iter<'a>(
+        txn: &'a Txn,
+        schema: &'a TableSchema,
+        after: Option<&[u8]>,
+    ) -> Result<Keyed<'a, Vec<Datum>>> {
+        require(schema, DataModel::Relational)?;
+        let n = schema.columns.len();
+        let it = scan_prefix_lazy(txn, &row_prefix(schema.id), after)?;
+        Ok(Box::new(it.map(move |item| {
+            let (k, v) = item?;
+            Ok((k.to_vec(), decode_row(&v, n)?))
+        })))
+    }
+
+    /// Index se `column == value` wali rows, lazy. Resume key = index entry ki key.
+    pub fn find_by_index_iter<'a>(
+        txn: &'a Txn,
+        schema: &'a TableSchema,
+        index_name: &str,
+        value: &Datum,
+        after: Option<&[u8]>,
+    ) -> Result<Keyed<'a, Vec<Datum>>> {
+        require(schema, DataModel::Relational)?;
+        let ix = schema
+            .indexes
+            .iter()
+            .find(|ix| ix.name == index_name)
+            .ok_or_else(|| ModelError::NotFound(format!("index `{index_name}`")))?;
+        if !schema.columns[ix.col].ty.accepts(value) && *value != Datum::Null {
+            return Err(ModelError::TypeMismatch(format!(
+                "index `{index_name}` ke type se value mel nahi khaati"
+            )));
+        }
+        let prefix = index_value_prefix(ix.id, value)?;
+        let plen = prefix.len();
+        let it = scan_prefix_lazy(txn, &prefix, after)?;
+        Ok(Box::new(it.map(move |item| {
+            let (key, _) = item?;
+            // key = prefix + enc(pk...): pk nikalo, phir asli row lao.
+            let pk = decode_key(&key[plen..])?;
+            let row = Self::get_row(txn, schema, &pk)?
+                .ok_or_else(|| ModelError::Decode("index entry ki row nahi mili".into()))?;
+            Ok((key.to_vec(), row))
+        })))
     }
 
     /// Table ki rows primary-key ke order mein, `limit` tak.
@@ -535,6 +667,44 @@ impl ModelStore {
         Ok(rows)
     }
 
+    /// `scan_partition` ka lazy roop: ek partition ki rows clustering order mein, ek-ek karke. Resume key = us row ke
+    /// AAKHRI cell ki key (agli row ka pehla cell uske baad hi aata hai). `after` ke baad se shuru karne par adhoori
+    /// row nahi milti, kyunki resume key hamesha poori row ke baad ki hoti hai.
+    pub fn scan_partition_iter<'a>(
+        txn: &'a Txn,
+        schema: &'a TableSchema,
+        partition: &[Datum],
+        after: Option<&[u8]>,
+    ) -> Result<Keyed<'a, WideRow>> {
+        require(schema, DataModel::WideColumn)?;
+        check_key_values(schema, &schema.partition_key, partition, "partition key")?;
+        let prefix = wide_partition_prefix(schema.id, partition)?;
+        let order = clustering_order(schema);
+        let plen = prefix.len();
+        let inner = scan_prefix_lazy(txn, &prefix, after)?;
+        // Ek cell ki key/value ko (clustering, (naam, value)) mein todne wala.
+        let decode = move |key: &Bytes, value: &Bytes| -> Result<(Vec<Datum>, (String, Datum))> {
+            let mut rest = &key[plen..];
+            let mut clustering = Vec::with_capacity(order.len());
+            for o in &order {
+                clustering.push(match o {
+                    SortOrder::Asc => decode_datum(&mut rest)?,
+                    SortOrder::Desc => decode_datum_desc(&mut rest)?,
+                });
+            }
+            let name = match decode_datum(&mut rest)? {
+                Datum::Text(t) if rest.is_empty() => t,
+                _ => return Err(ModelError::Decode("cell key ka naam kharab".into())),
+            };
+            let mut v = &value[..];
+            Ok((clustering, (name, decode_datum(&mut v)?)))
+        };
+        Ok(Box::new(WideGroups {
+            inner: inner.peekable(),
+            decode: Box::new(decode),
+        }))
+    }
+
     /// Ek wide row ke saare cells hatao. Kitne cells hate wo ginti.
     pub fn delete_wide_row(
         txn: &mut Txn,
@@ -589,6 +759,29 @@ impl ModelStore {
         }
         txn.delete(&key)?;
         Ok(true)
+    }
+
+    /// `scan_docs` ka lazy roop (dekho `scan_rows_iter`).
+    pub fn scan_docs_iter<'a>(
+        txn: &'a Txn,
+        schema: &'a TableSchema,
+        after: Option<&[u8]>,
+    ) -> Result<Keyed<'a, (Datum, Value)>> {
+        require(schema, DataModel::Document)?;
+        let prefix = doc_prefix(schema.id);
+        let plen = prefix.len();
+        let it = scan_prefix_lazy(txn, &prefix, after)?;
+        Ok(Box::new(it.map(move |item| {
+            let (k, v) = item?;
+            let ids = decode_key(&k[plen..])?;
+            let id = match <[Datum; 1]>::try_from(ids) {
+                Ok([id]) => id,
+                Err(_) => return Err(ModelError::Decode("doc key mein ek id honi chahiye".into())),
+            };
+            let doc = serde_json::from_slice(&v)
+                .map_err(|e| ModelError::Decode(format!("doc decode: {e}")))?;
+            Ok((k.to_vec(), (id, doc)))
+        })))
     }
 
     /// Collection ke documents (id ke order mein), `limit` tak.

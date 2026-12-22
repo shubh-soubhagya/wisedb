@@ -30,7 +30,7 @@ use crate::error::{ModelError, Result};
 use crate::hnsw::{Hnsw, HnswParams};
 use crate::keys::{kv_key, meta_key, prefix_end, vector_prefix, DATA_END};
 use crate::schema::{DataModel, HnswSettings, TableSchema, VectorColDef};
-use crate::store::{ModelStore, VectorHit, WideRow};
+use crate::store::{Keyed, ModelStore, VectorHit, WideRow};
 use crate::vector::{decode_vector, distance};
 
 // Lock poisoning se na ghabrao: andar ka data har step par consistent chhoda jaata hai.
@@ -452,6 +452,41 @@ impl ModelTxn {
     /// Rows, pk order mein.
     pub fn scan_rows(&self, schema: &TableSchema, limit: Option<usize>) -> Result<Vec<Vec<Datum>>> {
         ModelStore::scan_rows(&self.txn, schema, limit)
+    }
+    /// Rows ka lazy stream, pk order mein (dekho `ModelStore::scan_rows_iter`). Stream is transaction ko udhaar leta hai.
+    pub fn scan_rows_iter<'a>(
+        &'a self,
+        schema: &'a TableSchema,
+        after: Option<&[u8]>,
+    ) -> Result<Keyed<'a, Vec<Datum>>> {
+        ModelStore::scan_rows_iter(&self.txn, schema, after)
+    }
+    /// Secondary index se rows, lazy (dekho `ModelStore::find_by_index_iter`).
+    pub fn find_by_index_iter<'a>(
+        &'a self,
+        schema: &'a TableSchema,
+        index: &str,
+        value: &Datum,
+        after: Option<&[u8]>,
+    ) -> Result<Keyed<'a, Vec<Datum>>> {
+        ModelStore::find_by_index_iter(&self.txn, schema, index, value, after)
+    }
+    /// Wide partition ki rows, lazy (dekho `ModelStore::scan_partition_iter`).
+    pub fn scan_partition_iter<'a>(
+        &'a self,
+        schema: &'a TableSchema,
+        partition: &[Datum],
+        after: Option<&[u8]>,
+    ) -> Result<Keyed<'a, WideRow>> {
+        ModelStore::scan_partition_iter(&self.txn, schema, partition, after)
+    }
+    /// Documents ka lazy stream (dekho `ModelStore::scan_docs_iter`).
+    pub fn scan_docs_iter<'a>(
+        &'a self,
+        schema: &'a TableSchema,
+        after: Option<&[u8]>,
+    ) -> Result<Keyed<'a, (Datum, Value)>> {
+        ModelStore::scan_docs_iter(&self.txn, schema, after)
     }
     /// Secondary index se rows.
     pub fn find_by_index(
