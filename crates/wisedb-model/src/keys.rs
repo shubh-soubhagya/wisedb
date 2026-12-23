@@ -140,6 +140,18 @@ pub fn index_value_prefix(index_id: u32, col_val: &Datum) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Composite index ka prefix: `index_prefix ++ enc(v1) ++ enc(v2) ...`, har value apne column ki disha mein.
+/// `values` index ke pehle `values.len()` columns ke liye hain (poori key ya sirf prefix).
+pub fn index_values_prefix(index_id: u32, values: &[(&Datum, SortOrder)]) -> Result<Vec<u8>> {
+    // pehle index ka apna namespace
+    let mut out = index_prefix(index_id);
+    for (d, order) in values {
+        // har datum prefix-free hai, to jodne se tuple ka order bachta hai
+        encode_key_datum(&mut out, d, *order)?;
+    }
+    Ok(out)
+}
+
 /// Vector index ki saari entries ka prefix.
 pub fn vector_prefix(index_id: u32) -> Vec<u8> {
     start(kind::VECTOR, index_id)
