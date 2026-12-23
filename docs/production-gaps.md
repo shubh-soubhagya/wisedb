@@ -42,13 +42,16 @@ Note: list ke claims code padh kar the; P0 ke teeno maine pehle verify/reproduce
 
 ## P2: Query aur vector
 - [x] **Lazy pipeline, streaming, cursors** (Day 43): `limit` scan rokta hai (200k rows: 607 ms -> 0.14 ms), `ExecuteStream` bounded channel ke saath, `OpenCursor/FetchMore/CloseCursor` TTL ke saath. Decision 0029. Tests: `wisedb-exec/tests/stream.rs`, `wisedb-server/tests/streaming.rs`, `cluster.rs::streaming_and_cursors_follow_the_cluster_read_rules`. Baaki: `Remove`/`Modify`/hybrid filter abhi bhi sab RAM mein; in-process test mein scan window se bahut aage nikalne ki wajah samajh nahi aayi.
-- [ ] Index sirf `==`; ORDER BY, OFFSET, aggregates, `<=`/`>=`/`!=` nahi.
+- [ ] OFFSET, aggregates, `!=` nahi.
 - [ ] Schema change nahi; online index build.
 - [x] **Admission control v2** (Day 38): bounded queue, BUSY + retry-after, read/write lanes, cores x 4 default. Decision 0032. Test: `wisedb-server/tests/admission.rs`. Baaki: metrics endpoint; overload par throughput ~20% kam (naapa).
 - [x] **Commit pipeline** (Day 39): 64-shard conflict check, pipelined txns ek fsync baant-te hain. Decision 0033. Baaki: active-map lock, WAL append serial, cluster/stream pipelining nahi.
 - [x] **Memory budget, work_mem, max txn size** (Day 44): `--memory-budget`, `--work-mem`, `--max-txn-bytes`. Decision 0034. Baaki: disk spill, memtable flush/HNSW evict, cluster Remove/Modify ki seema, cgroup limit.
 - [x] **Clock-sweep block cache** (Day 45): hit par sirf atomics. Decision 0036. Baaki: slot table (~2%) memory budget mein nahi gini.
 - [x] **Compaction alag thread, L0 stall, rate limiter, checkpoint, manifest rewrite** (Day 46). Decision 0035. Baaki: parallel compaction, metrics endpoint.
+- [x] **Range + composite + unique index, ORDER BY via index** (Day 52). Decision 0039.
+- [ ] Index banate waqt chal rahe writes ki rows index se chhoot sakti hain (unique index duplicate miss kar sakta hai); DDL ko writers ke saath conflict detection chahiye.
+- [ ] Index range aur full scan ke beech cost-based chunaav nahi (Day 56).
 - [x] **Prepared statements + params** (Day 37): `Prepare`, `statement_id` + binary `params`, injection ka rasta band. Decision 0031. Tests: `wisedb-lang/tests/prepared.rs`, `wisedb-server/tests/prepared.rs`. Baaki: text parser khud dheema.
 - [x] **Async HNSW indexing** (Day 36): commit graph ko nahi chhoota; index log + background indexer + delta search; `--ann-max-delta`. Ingest ke dauran search p99 58.7 -> 17.6 ms. Decision 0030. Test: `wisedb-model/tests/ann_async.rs`. Baaki: kabhi-kabhi ~200 ms lock wait (wajah pata nahi).
 - [ ] HNSW persist nahi; deleted nodes kabhi nahi hatte; ek index par ek RwLock.
