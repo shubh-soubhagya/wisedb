@@ -195,6 +195,20 @@ Docs intent ke hisaab se folders mein baante gaye hain. Index: [docs/README.md](
 | [crates/wisedb-bench/src/bin/bench_range.rs](crates/wisedb-bench/src/bin/bench_range.rs) | Range / ORDER BY benchmark. | Bench. |
 | [docs/daily-log/day-52-range-index.md](docs/daily-log/day-52-range-index.md) | Day 52 record. | Roz ka record. |
 | [docs/decisions/0039-range-index.md](docs/decisions/0039-range-index.md) | Range + composite index faisle. | Docs. |
+| [crates/wisedb-storage/tests/durability.rs](crates/wisedb-storage/tests/durability.rs) | Async/Strict fsync, background syncer, drain. | Test. |
+| [crates/wisedb-txn/tests/durability.rs](crates/wisedb-txn/tests/durability.rs) | Level ka faisla, visibility, crash test. | Test. |
+| [crates/wisedb-exec/tests/durability.rs](crates/wisedb-exec/tests/durability.rs) | Session + table levels. | Test. |
+| [crates/wisedb-server/tests/durability.rs](crates/wisedb-server/tests/durability.rs) | `ExecuteRequest.durability`. | Test. |
+| [crates/wisedb-bench/src/bin/bench_durability.rs](crates/wisedb-bench/src/bin/bench_durability.rs) | Strict vs Async writes/s. | Bench. |
+| [crates/wisedb-model/src/merge.rs](crates/wisedb-model/src/merge.rs) | `MergeKind`, type checks, `RowMerge` operator. | Code. |
+| [crates/wisedb-storage/tests/merge.rs](crates/wisedb-storage/tests/merge.rs) | Merge versions, fold, compaction, old format. | Test. |
+| [crates/wisedb-txn/tests/merge.rs](crates/wisedb-txn/tests/merge.rs) | Conflict rules, append order, replay, hot keys. | Test. |
+| [crates/wisedb-exec/tests/merge.rs](crates/wisedb-exec/tests/merge.rs) | End-to-end merge aur conflict mode. | Test. |
+| [crates/wisedb-bench/src/bin/bench_merge.rs](crates/wisedb-bench/src/bin/bench_merge.rs) | Hot counter benchmark. | Bench. |
+| [docs/daily-log/day-40-durability.md](docs/daily-log/day-40-durability.md) | Day 40 record. | Roz ka record. |
+| [docs/decisions/0037-durability.md](docs/decisions/0037-durability.md) | Durability levels faisle. | Docs. |
+| [docs/daily-log/day-41-merge-operators.md](docs/daily-log/day-41-merge-operators.md) | Day 41 record. | Roz ka record. |
+| [docs/decisions/0038-merge-operators.md](docs/decisions/0038-merge-operators.md) | Merge operators faisle. | Docs. |
 | [docs/daily-log/day-43-streaming-cursors.md](docs/daily-log/day-43-streaming-cursors.md) | Day 43 record. | Roz ka record. |
 | [docs/decisions/0029-streaming-cursors.md](docs/decisions/0029-streaming-cursors.md) | Streaming/cursor faisle. | Docs. |
 | [crates/wisedb-exec/src/stream.rs](crates/wisedb-exec/src/stream.rs) | `execute_stream` aur `Cursor`. | Bade nateeje chunks mein. |

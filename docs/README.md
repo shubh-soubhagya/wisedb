@@ -123,6 +123,8 @@ Repo ki har file ka kaam [../FILES.md](../FILES.md) mein hai. Har din ke test co
 - [0034-memory-budget.md](decisions/0034-memory-budget.md): memory budget, work_mem, max txn size.
 - [0035-compaction-thread.md](decisions/0035-compaction-thread.md): alag compaction thread, checkpoint, L0 stall, manifest v2.
 - [0036-block-cache.md](decisions/0036-block-cache.md): clock-sweep block cache.
+- [0037-durability.md](decisions/0037-durability.md): Strict / Async / periodic durability levels.
+- [0038-merge-operators.md](decisions/0038-merge-operators.md): merge operators aur conflict mode.
 - [0039-range-index.md](decisions/0039-range-index.md): range + composite + unique index, ORDER BY via index.
 
 ## Likhne ke niyam
