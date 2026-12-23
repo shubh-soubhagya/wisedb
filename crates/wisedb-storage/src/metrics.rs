@@ -26,6 +26,8 @@ pub(crate) struct Metrics {
     pub compaction_bytes: AtomicU64,
     pub compaction_throttle_micros: AtomicU64,
     pub manifest_rewrites: AtomicU64,
+    pub strict_writes: AtomicU64,
+    pub async_writes: AtomicU64,
 }
 
 impl Metrics {
@@ -66,6 +68,10 @@ impl Metrics {
             compaction_bytes: Self::load(&self.compaction_bytes),
             compaction_throttle_micros: Self::load(&self.compaction_throttle_micros),
             manifest_rewrites: Self::load(&self.manifest_rewrites),
+            strict_writes: Self::load(&self.strict_writes),
+            async_writes: Self::load(&self.async_writes),
+            async_lag_ms: 0,
+            async_lag_max_ms: 0,
         }
     }
 }
@@ -115,6 +121,14 @@ pub struct MetricsSnapshot {
     pub compaction_throttle_micros: u64,
     /// Manifest kitni baar naya (chhota) likha gaya.
     pub manifest_rewrites: u64,
+    /// `Durability::Strict` level par WAL mein likhe records (put/delete/batch).
+    pub strict_writes: u64,
+    /// `Durability::Async` level par WAL mein likhe records.
+    pub async_writes: u64,
+    /// Abhi sabse purani bina-fsync Async write kitni purani hai (ms); 0 = koi pending nahi.
+    pub async_lag_ms: u64,
+    /// Ab tak ka sabse bada "Async append se fsync tak" ka waqt (ms).
+    pub async_lag_max_ms: u64,
 }
 
 impl std::fmt::Display for MetricsSnapshot {
@@ -125,7 +139,8 @@ impl std::fmt::Display for MetricsSnapshot {
             "puts={} deletes={} batches={} batch_ops={} gets={} get_hits={} scans={} flushes={} compactions={} \
              bloom_checks={} bloom_skips={} cache_hits={} cache_misses={} group_syncs={} write_slowdowns={} \
              write_stops={} stall_micros={} checkpoint_rotations={} compaction_bytes={} \
-             compaction_throttle_micros={} manifest_rewrites={}",
+             compaction_throttle_micros={} manifest_rewrites={} strict_writes={} async_writes={} async_lag_ms={} \
+             async_lag_max_ms={}",
             self.puts,
             self.deletes,
             self.batches,
@@ -147,6 +162,10 @@ impl std::fmt::Display for MetricsSnapshot {
             self.compaction_bytes,
             self.compaction_throttle_micros,
             self.manifest_rewrites,
+            self.strict_writes,
+            self.async_writes,
+            self.async_lag_ms,
+            self.async_lag_max_ms,
         )
     }
 }

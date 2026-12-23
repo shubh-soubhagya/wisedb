@@ -31,6 +31,7 @@ use crate::engine::{Engine, ScanIter, Value};
 use crate::error::{Result, StorageError};
 use crate::filter::{CompactionFilter, CompactionSession};
 use crate::memtable::Entry;
+use crate::wal::Durability;
 
 /// Ek logical timestamp. Bada ts = baad ka. Koi bhi `u64` valid hai.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -201,11 +202,22 @@ impl MvccDb {
     /// `write_batch_at` ka pipelined roop: fsync ka intezaar kiye bina ticket lautata hai (dekho
     /// [`Db::write_batch_deferred`]).
     pub fn write_batch_at_deferred(&self, batch: WriteBatch, commit_ts: Ts) -> Result<u64> {
+        self.write_batch_at_deferred_with(batch, commit_ts, Durability::Strict)
+    }
+
+    /// `write_batch_at_deferred`, durability level ke saath (dekho [`Db::write_batch_deferred_with`]).
+    pub fn write_batch_at_deferred_with(
+        &self,
+        batch: WriteBatch,
+        commit_ts: Ts,
+        durability: Durability,
+    ) -> Result<u64> {
         // Khaali batch: koi version nahi banta.
         if batch.is_empty() {
             return Ok(0);
         }
-        self.db.write_batch_deferred(versioned(&batch, commit_ts))
+        self.db
+            .write_batch_deferred_with(versioned(&batch, commit_ts), durability)
     }
 }
 

@@ -19,6 +19,7 @@ fn open(dir: &std::path::Path) -> Arc<ModelDb> {
 
 fn docs_schema() -> TableSchema {
     TableSchema {
+        durability: None,
         id: 0,
         name: "docs".into(),
         model: DataModel::Relational,

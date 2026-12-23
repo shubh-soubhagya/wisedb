@@ -20,6 +20,7 @@ fn col(name: &str, ty: ColType, nullable: bool) -> ColumnDef {
 
 fn users() -> TableSchema {
     TableSchema {
+        durability: None,
         id: 0,
         name: "users".into(),
         model: DataModel::Relational,
@@ -130,4 +131,26 @@ fn check_row_types() {
     assert!(s.check_row(&[Null, Null]).is_err());
     assert!(s.check_row(&[Text("x".into()), Null]).is_err());
     assert!(s.check_row(&[Int(1)]).is_err());
+}
+
+// Day 40: purana (v1) schema bytes bina `durability` ke padhe jaate hain; level wala schema v2 mein jaata hai.
+#[test]
+fn schema_format_keeps_old_bytes_readable_and_versions_durability() {
+    use wisedb_model::catalog::{decode_schema, encode_schema};
+    use wisedb_model::Durability;
+    // Day 39 tak ke binary ne jo likha tha, hu-ba-hu (version byte 1 + JSON).
+    let mut old = vec![1u8];
+    old.extend_from_slice(
+        br#"{"id":7,"name":"t","model":"Document","columns":[],"primary_key":[],"partition_key":[],"clustering_key":[],"vector_cols":[],"indexes":[],"clustering_desc":[]}"#,
+    );
+    let mut schema = decode_schema(&old.clone().into()).unwrap();
+    assert_eq!(schema.durability, None);
+    // Level na ho to bytes pehle jaise hi.
+    assert_eq!(encode_schema(&schema).unwrap(), old);
+    for level in [Durability::Strict, Durability::Async] {
+        schema.durability = Some(level);
+        let bytes = encode_schema(&schema).unwrap();
+        assert_eq!(bytes[0], 2);
+        assert_eq!(decode_schema(&bytes.into()).unwrap(), schema);
+    }
 }

@@ -23,10 +23,10 @@ use wisedb_server::{
     ServeConfig, ServeExit, ServiceConfig, SessionLimits, StreamConfig, WiseDbService,
     DEFAULT_MAX_TXN_BYTES, DEFAULT_WORK_MEM, STORAGE_USAGE,
 };
-use wisedb_storage::{Db, MemoryAccountant, MvccDb, SyncMode};
+use wisedb_storage::{Db, Durability, MemoryAccountant, MvccDb, SyncMode};
 use wisedb_txn::TxnManager;
 
-const USAGE: &str = "use: wisedb-server --data <dir> [--addr 127.0.0.1:7878] [--lang <file.lang.toml>] [--id N --peer-addr host:port (--peers 1=peer#client,2=peer#client,... | --join <leader-peer-addr>)] [--peer-tls-cert <pem> --peer-tls-key <pem> --peer-tls-ca <pem>] [--apply-sync batch|every] [--session-idle-secs 300] [--txn-max-secs 300] [--auth-token-file <file>] [--admin-token-file <file>] [--insecure] [--tls-cert <pem> --tls-key <pem>] [--request-timeout-secs 30] [--max-result-rows 100000] [--max-inflight cores*4] [--max-inflight-reads N] [--max-inflight-writes N] [--max-queued inflight*4] [--queue-timeout-ms 50] [--max-prepared 256] [--drain-secs 10] [--ann-max-delta 1000] [--memory-budget <RAM ka 50%>] [--work-mem 64M] [--max-txn-bytes 64M]";
+const USAGE: &str = "use: wisedb-server --data <dir> [--addr 127.0.0.1:7878] [--lang <file.lang.toml>] [--id N --peer-addr host:port (--peers 1=peer#client,2=peer#client,... | --join <leader-peer-addr>)] [--peer-tls-cert <pem> --peer-tls-key <pem> --peer-tls-ca <pem>] [--apply-sync batch|every] [--durability strict|periodic] [--session-idle-secs 300] [--txn-max-secs 300] [--auth-token-file <file>] [--admin-token-file <file>] [--insecure] [--tls-cert <pem> --tls-key <pem>] [--request-timeout-secs 30] [--max-result-rows 100000] [--max-inflight cores*4] [--max-inflight-reads N] [--max-inflight-writes N] [--max-queued inflight*4] [--queue-timeout-ms 50] [--max-prepared 256] [--drain-secs 10] [--ann-max-delta 1000] [--memory-budget <RAM ka 50%>] [--work-mem 64M] [--max-txn-bytes 64M]";
 
 // Chhota flag parser (bahari crate ki zaroorat nahi): `--naam value` jodiyan.
 fn arg(args: &[String], name: &str) -> Option<String> {
@@ -199,6 +199,17 @@ fn run() -> Result<(), String> {
             ))
         }
     };
+    // Bina level wale commits: `strict` (default) = har ack fsync ke baad; `periodic` = Cassandra jaisa, poora DB
+    // `--async-sync-ms` par sync (saaf `strict` maangne wale session/table phir bhi strict). Cluster mode mein asar nahi.
+    let default_durability = match arg(&args, "--durability").as_deref() {
+        None | Some("strict") => Durability::Strict,
+        Some("periodic") => Durability::Async,
+        Some(other) => {
+            return Err(format!(
+                "--durability `{other}`: `strict` ya `periodic` chahiye"
+            ))
+        }
+    };
     // Bytes wale flags: `64M`, `2G`, ya seedha number.
     let bytes = |name: &str, default: usize| -> Result<usize, String> {
         match arg(&args, name) {
@@ -224,6 +235,7 @@ fn run() -> Result<(), String> {
         .map(MvccDb::new)
         .map_err(|e| format!("data dir {}: {e}", db_dir.display()))?;
     let mgr = TxnManager::open(Arc::new(engine)).map_err(|e| e.to_string())?;
+    mgr.set_default_durability(default_durability);
     let db = ModelDb::new(mgr);
     // Async vector indexer ka backlog limit: isse upar naye vector commits dheere hote hain.
     if let Some(v) = arg(&args, "--ann-max-delta") {

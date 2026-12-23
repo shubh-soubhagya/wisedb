@@ -28,6 +28,7 @@ fn every_op_type_parses() {
         )
         .unwrap(),
         Op::CreateTable {
+            durability: None,
             name: "users".into(),
             model: DataModel::Relational,
             cols: vec![
@@ -740,4 +741,46 @@ fn admin_ops_parse() {
     // id negative nahi, addr string hona chahiye
     assert!(l.parse("kw_node_drop -1;").is_err());
     assert!(l.parse("kw_node_add 4 5;").is_err());
+}
+
+// Day 40: session command aur table option; purane Raft log ka `CreateTable` (bina field) bhi khulta hai.
+#[test]
+fn durability_command_and_table_option() {
+    use wisedb_model::Durability;
+    let lang = Language::from_toml(include_str!("../../../lang/test.lang.toml")).unwrap();
+    for (word, level) in [
+        ("lv_strict", Durability::Strict),
+        ("lv_async", Durability::Async),
+    ] {
+        assert_eq!(
+            lang.parse(&format!("kw_dura {word}")).unwrap(),
+            Op::SetDurability(level)
+        );
+        let op = lang
+            .parse(&format!("kw_make kw_doc d kw_durable {word}"))
+            .unwrap();
+        assert!(
+            matches!(op, Op::CreateTable { durability, .. } if durability == Some(level)),
+            "{word}"
+        );
+    }
+    let op = lang.parse("kw_make kw_doc d").unwrap();
+    assert!(matches!(
+        op,
+        Op::CreateTable {
+            durability: None,
+            ..
+        }
+    ));
+    assert!(lang.parse("kw_dura").is_err());
+    assert!(lang.parse("kw_make kw_doc d kw_durable").is_err());
+    // Level words naam nahi ban sakte.
+    assert!(lang.parse("kw_make kw_doc lv_async").is_err());
+
+    let mut json = serde_json::to_value(&op).unwrap();
+    json["CreateTable"]
+        .as_object_mut()
+        .unwrap()
+        .remove("durability");
+    assert_eq!(serde_json::from_value::<Op>(json).unwrap(), op);
 }

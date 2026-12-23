@@ -38,6 +38,7 @@ use crate::keys::{ann_log_prefix, kv_key, meta_key, prefix_end, vector_prefix, D
 use crate::schema::{DataModel, HnswSettings, TableSchema, VectorColDef};
 use crate::store::{Keyed, ModelStore, VectorHit, WideRow};
 use crate::vector::{decode_vector, distance};
+use crate::Durability;
 
 // Lock poisoning se na ghabrao: andar ka data har step par consistent chhoda jaata hai.
 pub(crate) fn rd<T>(l: &RwLock<T>) -> RwLockReadGuard<'_, T> {
@@ -387,6 +388,16 @@ impl ModelTxn {
         self.txn.write_bytes()
     }
 
+    /// Client (session/request) ka maanga durability level; `None` = kuch nahi. Dekho `Txn::set_durability`.
+    pub fn set_durability(&mut self, durability: Option<Durability>) {
+        self.txn.set_durability(durability);
+    }
+
+    /// Commit kis level par hoga. Dekho `Txn::durability`.
+    pub fn durability(&self) -> Durability {
+        self.txn.durability()
+    }
+
     /// Is transaction ke scans par deadline (server ka per-request timeout). Dekho `Txn::set_deadline`.
     pub fn set_deadline(&mut self, deadline: Option<std::time::Instant>) {
         self.txn.set_deadline(deadline);
@@ -440,6 +451,8 @@ impl ModelTxn {
     // ---- catalog
     /// Nayi table (dekho `Catalog::create_table`).
     pub fn create_table(&mut self, schema: TableSchema) -> Result<TableSchema> {
+        // Schema badlav kimti aur kam hote hain: hamesha Strict.
+        self.txn.note_table_durability(Some(Durability::Strict));
         Catalog::create_table(&mut self.txn, schema)
     }
     /// Table ka schema.
@@ -448,6 +461,8 @@ impl ModelTxn {
     }
     /// Secondary index (dekho `ModelStore::create_index`).
     pub fn create_index(&mut self, table: &str, index: &str, column: &str) -> Result<TableSchema> {
+        // Schema badlav kimti aur kam hote hain: hamesha Strict.
+        self.txn.note_table_durability(Some(Durability::Strict));
         ModelStore::create_index(&mut self.txn, table, index, column)
     }
 
@@ -456,6 +471,8 @@ impl ModelTxn {
     pub fn drop_table(&mut self, name: &str) -> Result<()> {
         let schema = Catalog::get_table(&self.txn, name)?
             .ok_or_else(|| ModelError::NotFound(format!("table `{name}`")))?;
+        // Schema badlav kimti aur kam hote hain: hamesha Strict.
+        self.txn.note_table_durability(Some(Durability::Strict));
         ModelStore::drop_table(&mut self.txn, &schema)?;
         // Is transaction ke pending vector badlav us table ke the: graph mein na lagao.
         let dead: Vec<u32> = schema.vector_cols.iter().map(|v| v.index_id).collect();
@@ -485,6 +502,8 @@ impl ModelTxn {
             .ok_or_else(|| ModelError::NotFound(format!("vector column `{column}`")))?;
         vc.hnsw = Some(settings);
         let id = vc.index_id;
+        // Schema badlav kimti aur kam hote hain: hamesha Strict.
+        self.txn.note_table_durability(Some(Durability::Strict));
         Catalog::put_schema(&mut self.txn, &schema)?;
         // Purana graph (agar tha) naye settings se nahi bana: hata do, agli search naya banayegi.
         self.db.indexer.remove(id);
@@ -505,6 +524,8 @@ impl ModelTxn {
 
     /// Raw key-value likho (model keys se alag namespace).
     pub fn kv_put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        // Raw key-value ki koi table nahi: level client / default se.
+        self.txn.note_table_durability(None);
         self.txn.put(&kv_key(key), value)?;
         Ok(())
     }
@@ -540,16 +561,22 @@ impl ModelTxn {
 
     /// Nayi row (dekho `ModelStore::insert_row`).
     pub fn insert_row(&mut self, schema: &TableSchema, row: Vec<Datum>) -> Result<()> {
+        // Is table ka durability level commit ke faisle mein jodo.
+        self.txn.note_table_durability(schema.durability);
         ModelStore::insert_row(&mut self.txn, schema, row.clone())?;
         self.record(schema, Some(&row), &Self::pk_of(schema, &row))
     }
     /// Row likho/badlo.
     pub fn upsert_row(&mut self, schema: &TableSchema, row: Vec<Datum>) -> Result<()> {
+        // Is table ka durability level commit ke faisle mein jodo.
+        self.txn.note_table_durability(schema.durability);
         ModelStore::upsert_row(&mut self.txn, schema, row.clone())?;
         self.record(schema, Some(&row), &Self::pk_of(schema, &row))
     }
     /// Row hatao.
     pub fn delete_row(&mut self, schema: &TableSchema, pk: &[Datum]) -> Result<bool> {
+        // Is table ka durability level commit ke faisle mein jodo.
+        self.txn.note_table_durability(schema.durability);
         let was = ModelStore::delete_row(&mut self.txn, schema, pk)?;
         if was {
             self.record(schema, None, pk)?;
@@ -750,6 +777,8 @@ impl ModelTxn {
         clustering: &[Datum],
         cells: &[(&str, Datum)],
     ) -> Result<()> {
+        // Is table ka durability level commit ke faisle mein jodo.
+        self.txn.note_table_durability(schema.durability);
         ModelStore::put_cells(&mut self.txn, schema, partition, clustering, cells)
     }
     /// Dekho `ModelStore::get_cells`.
@@ -777,10 +806,14 @@ impl ModelTxn {
         partition: &[Datum],
         clustering: &[Datum],
     ) -> Result<usize> {
+        // Is table ka durability level commit ke faisle mein jodo.
+        self.txn.note_table_durability(schema.durability);
         ModelStore::delete_wide_row(&mut self.txn, schema, partition, clustering)
     }
     /// Dekho `ModelStore::put_doc`.
     pub fn put_doc(&mut self, schema: &TableSchema, id: &Datum, doc: &Value) -> Result<()> {
+        // Is table ka durability level commit ke faisle mein jodo.
+        self.txn.note_table_durability(schema.durability);
         ModelStore::put_doc(&mut self.txn, schema, id, doc)
     }
     /// Dekho `ModelStore::get_doc`.
@@ -789,6 +822,8 @@ impl ModelTxn {
     }
     /// Dekho `ModelStore::delete_doc`.
     pub fn delete_doc(&mut self, schema: &TableSchema, id: &Datum) -> Result<bool> {
+        // Is table ka durability level commit ke faisle mein jodo.
+        self.txn.note_table_durability(schema.durability);
         ModelStore::delete_doc(&mut self.txn, schema, id)
     }
     /// Dekho `ModelStore::scan_docs`.

@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::datum::Datum;
 use crate::error::{ModelError, Result};
+use crate::Durability;
 
 /// Kis model ki table hai.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,6 +146,10 @@ pub struct TableSchema {
     /// Wide-column: har clustering column descending hai? (khaali / chhota = baaki ascending)
     #[serde(default)]
     pub clustering_desc: Vec<bool>,
+    /// Table ka durability level (Day 40). `None` = kuch nahi bataya (purane schemas): client ka level, na ho to default
+    /// `Strict`. `Some(Strict)` ko koi session `Async` nahi bana sakta.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub durability: Option<Durability>,
 }
 
 fn invalid(msg: impl Into<String>) -> ModelError {

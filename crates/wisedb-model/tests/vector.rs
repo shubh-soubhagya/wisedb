@@ -17,6 +17,7 @@ fn open(dir: &std::path::Path) -> Arc<TxnManager> {
 
 fn items(metric: Metric) -> TableSchema {
     TableSchema {
+        durability: None,
         id: 0,
         name: "items".into(),
         model: DataModel::Relational,

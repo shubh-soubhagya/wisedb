@@ -124,6 +124,16 @@ enum Consistency {
   EVENTUAL = 2;
 }
 
+// Commit ka durability level (Day 40).
+enum Durability {
+  // Session / table / server default jo ho wahi.
+  DURABILITY_DEFAULT = 0;
+  // Ack fsync ke baad.
+  DURABILITY_STRICT = 1;
+  // Ack WAL buffer mein pahunchte hi; fsync background mein.
+  DURABILITY_ASYNC = 2;
+}
+
 message ExecuteRequest {
   // Khaali = ek-baar ka session (sirf auto-commit). Warna wahi id = wahi session (Begin/Commit chal sakte hain).
   string session_id = 1;
@@ -134,6 +144,9 @@ message ExecuteRequest {
   uint64 statement_id = 4;
   // Param values, markers ke order mein. `statement_id` ke bina bhi chalte hain (text + params ek saath).
   repeated Value params = 5;
+  // Sirf isi request ke commits ka level (session ke level par bhaari). Table ka saaf `strict` phir bhi strict rehta hai.
+  // Cluster mode mein har commit Strict jaisa hi hai (Raft log fsync), ye field wahan asar nahi karta.
+  Durability durability = 6;
 }
 
 message PrepareRequest {

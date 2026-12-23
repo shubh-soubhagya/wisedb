@@ -31,7 +31,7 @@ mod db_tests;
 // **Stable** (Day 14 se freeze: sirf bug fix, signature/behaviour nahi badlega; dekho docs/decisions/0012-api-freeze.md):
 // `Db`, `DbOptions`, `DbStats`, `MetricsSnapshot`, `SyncMode`, `SsTableOptions`, `Engine`, `Key`, `Value`, `ScanIter`,
 // `WriteBatch`, `BatchOp`, `Entry`, `Result`, `StorageError`, `MvccDb`, `MvccEngine`, `Ts`, `encode_key`, `decode_key`,
-// `CompactionFilter`, `CompactionSession`.
+// `CompactionFilter`, `CompactionSession`, `Durability` (Day 40).
 //
 // **Internal** (`#[doc(hidden)]`): neeche ke building blocks (WAL, SSTable, MemTable, Bloom, cache, merge). Tools aur
 // tests ke liye pub hain, par bina soochna badal sakte hain.
@@ -61,8 +61,8 @@ pub use sstable::{
 };
 #[doc(hidden)]
 pub use sstable_reader::{SsTable, SsTableIter};
-pub use wal::SyncMode;
 #[doc(hidden)]
 pub use wal::{
     decode_record, encode_record, replay, replay_prefix, Decoded, ReplayOutcome, Wal, WalRecord,
 };
+pub use wal::{Durability, SyncMode};

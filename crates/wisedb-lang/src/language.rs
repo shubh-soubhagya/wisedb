@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use serde::Deserialize;
-use wisedb_model::DataModel;
+use wisedb_model::{DataModel, Durability};
 
 use crate::error::{LangError, Result};
 use crate::lexer::{Lexer, Tok};
@@ -110,6 +110,8 @@ pub enum OpKind {
     Rollback,
     /// `Op::SetConsistency`.
     SetConsistency,
+    /// `Op::SetDurability`.
+    SetDurability,
     /// `Op::AdminAddNode`.
     AdminAddNode,
     /// `Op::AdminRemoveNode`.
@@ -137,6 +139,7 @@ impl OpKind {
             "Commit" => Self::Commit,
             "Rollback" => Self::Rollback,
             "SetConsistency" => Self::SetConsistency,
+            "SetDurability" => Self::SetDurability,
             "AdminAddNode" => Self::AdminAddNode,
             "AdminRemoveNode" => Self::AdminRemoveNode,
             "AdminStatus" => Self::AdminStatus,
@@ -155,6 +158,7 @@ impl OpKind {
                 ("keys", IdentList, false),
                 ("partition", IdentList, false),
                 ("clustering", IdentList, false),
+                ("durability", Durability, false),
             ],
             Self::DropTable => &[("name", Ident, true)],
             Self::CreateIndex => &[
@@ -191,6 +195,7 @@ impl OpKind {
             Self::GetKv => &[("key", Literal, true)],
             Self::Begin | Self::Commit | Self::Rollback => &[],
             Self::SetConsistency => &[("level", Level, true)],
+            Self::SetDurability => &[("level", Durability, true)],
             // Node jodna: id (number) + address (string literal, jaise "10.0.0.5:7001").
             Self::AdminAddNode => &[("id", Int, true), ("addr", Literal, true)],
             Self::AdminRemoveNode => &[("id", Int, true)],
@@ -214,6 +219,8 @@ pub struct Command {
     pub hnsw: bool,
     /// `SetConsistency` ke level words.
     pub levels: Vec<(Vec<Tok>, Consistency)>,
+    /// Durability slot (`CreateTable`, `SetDurability`) ke level words.
+    pub durability_levels: Vec<(Vec<Tok>, Durability)>,
 }
 
 /// Operators ke token sequences.
@@ -533,9 +540,37 @@ impl Language {
                         "command `{name}`: levels mein strong aur eventual dono chahiye"
                     )));
                 }
-            } else if rc.levels.is_some() {
+            }
+            // Durability slot wale commands ko `strict` aur `async` dono ke words chahiye.
+            let mut durability_levels = Vec::new();
+            let has_durability = present
+                .iter()
+                .any(|(_, k, _)| *k == pattern::SlotKind::Durability);
+            if has_durability {
+                let lv = rc
+                    .levels
+                    .as_ref()
+                    .ok_or_else(|| invalid(format!("command `{name}`: `levels` chahiye")))?;
+                for (k, w) in lv {
+                    let d = match k.as_str() {
+                        "strict" => Durability::Strict,
+                        "async" => Durability::Async,
+                        _ => {
+                            return Err(invalid(format!(
+                                "command `{name}`: anjaana level `{k}` (strict/async)"
+                            )))
+                        }
+                    };
+                    durability_levels.push((toks(w, &format!("{name}.levels.{k}"))?, d));
+                }
+                if durability_levels.len() != 2 {
+                    return Err(invalid(format!(
+                        "command `{name}`: levels mein strict aur async dono chahiye"
+                    )));
+                }
+            } else if rc.levels.is_some() && kind != OpKind::SetConsistency {
                 return Err(invalid(format!(
-                    "command `{name}`: `levels` sirf SetConsistency par"
+                    "command `{name}`: `levels` sirf SetConsistency ya durability slot ke saath"
                 )));
             }
             commands.push(Command {
@@ -545,6 +580,7 @@ impl Language {
                 model,
                 hnsw,
                 levels,
+                durability_levels,
             });
         }
         if commands.is_empty() {
@@ -609,6 +645,9 @@ impl Language {
         for c in &self.commands {
             words(&c.nodes, &mut all);
             for (t, _) in &c.levels {
+                all.extend(t.iter().cloned());
+            }
+            for (t, _) in &c.durability_levels {
                 all.extend(t.iter().cloned());
             }
         }

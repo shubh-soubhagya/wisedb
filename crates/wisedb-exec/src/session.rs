@@ -1,7 +1,7 @@
 //! Session: ek client ka halat (khuli transaction, consistency level) aur `QueryResult`.
 
 use wisedb_lang::{Consistency, PreparedCache};
-use wisedb_model::{Datum, ModelTxn};
+use wisedb_model::{Datum, Durability, ModelTxn};
 use wisedb_storage::Reservation;
 
 use crate::stream::Cursor;
@@ -13,6 +13,10 @@ pub struct Session {
     pub(crate) txn: Option<ModelTxn>,
     /// Abhi ka consistency level (single-node mein sirf yaad rakha jaata hai, sab strong hai; cluster mein asli asar server ke `ClusterBackend` mein).
     pub consistency: Option<Consistency>,
+    /// Session ka durability level (`SetDurability`); `None` = kuch nahi (table / default tay kare).
+    pub durability: Option<Durability>,
+    /// Sirf abhi wali request ka level (server har request par lagata aur hatata hai); session wale par bhaari.
+    pub request_durability: Option<Durability>,
     // Khuli txn ke write set ke bytes memory accountant mein (Day 44); txn jaate hi `None`.
     pub(crate) txn_mem: Option<Reservation>,
     // `Begin` kab hua (txn khuli ho tabhi maayne rakhta hai).
@@ -101,6 +105,11 @@ impl Session {
         self.cursors
             .retain(|_, c| c.last_used.elapsed() < idle && c.created.elapsed() < max_age);
         before - self.cursors.len()
+    }
+
+    // Is waqt ke commit par client ka maanga level: request > session.
+    pub(crate) fn requested_durability(&self) -> Option<Durability> {
+        self.request_durability.or(self.durability)
     }
 
     /// Kya transaction khuli hai?

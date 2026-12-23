@@ -34,6 +34,7 @@ fn vector(seed: u64) -> Vec<f32> {
 
 fn schema() -> TableSchema {
     TableSchema {
+        durability: None,
         id: 0,
         name: "items".into(),
         model: DataModel::Relational,

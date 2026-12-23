@@ -1,7 +1,7 @@
 //! `Op`: database **kya** kar sakta hai (logical operations). Isme koi keyword nahi hai: `Fetch`, `Remove`, `Nearest`
 //! sirf Rust ke andar ke naam hain. User kaise likhta hai, wo language file tay karti hai.
 
-use wisedb_model::{ColumnDef, DataModel, Datum};
+use wisedb_model::{ColumnDef, DataModel, Datum, Durability};
 
 /// Table ki keys. Relational mein `primary`; wide-column mein `partition` + `clustering`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -90,6 +90,9 @@ pub enum Op {
         cols: Vec<ColumnDef>,
         /// Keys.
         keys: KeySpec,
+        /// Table ka durability level (Day 40); `None` = nahi bataya. `default`: purane Raft log entries bina field ke.
+        #[serde(default)]
+        durability: Option<Durability>,
     },
     /// Table hatao.
     DropTable {
@@ -174,6 +177,8 @@ pub enum Op {
     Rollback,
     /// Session ki read consistency badlo.
     SetConsistency(Consistency),
+    /// Session ke aage ke commits ka durability level badlo (Day 40).
+    SetDurability(Durability),
     /// Cluster mein naya node jodo (learner banakar catch-up, phir voter). Sirf cluster server chalata hai; leader par.
     AdminAddNode {
         /// Naye node ka Raft id.

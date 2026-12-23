@@ -697,6 +697,8 @@ impl ClusterBackend {
                 s.consistency = Some(c);
                 Ok(vec![QueryResult::Ok])
             }
+            // Cluster mein har ack Raft log fsync ke baad hi hota hai (Strict se kam nahi): maan lo, kuch badalta nahi.
+            Op::SetDurability(_) => Ok(vec![QueryResult::Ok]),
             Op::AdminAddNode { .. } | Op::AdminRemoveNode { .. } | Op::AdminStatus => {
                 if s.buffer.is_some() {
                     return Err(err("transaction ke andar admin command nahi chalta"));
