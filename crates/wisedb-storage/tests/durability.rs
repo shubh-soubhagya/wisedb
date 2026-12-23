@@ -90,7 +90,16 @@ fn clean_shutdown_drains_the_async_buffer() {
 #[test]
 fn a_full_async_buffer_forces_a_sync() {
     let dir = TempDir::new().unwrap();
-    let db = open(&dir, NEVER);
+    // MemTable rotation bhi sync karta hai: use door rakho, taaki fsync sirf buffer seema se aaye.
+    let db = Db::open_with_options(
+        dir.path(),
+        DbOptions {
+            async_sync_ms: NEVER,
+            memtable_size_limit: 64 << 20,
+            ..DbOptions::default()
+        },
+    )
+    .unwrap();
     for i in 0..10 {
         db.write_batch_with(batch(&format!("k{i}"), vec![0; 1 << 20]), Durability::Async)
             .unwrap();
