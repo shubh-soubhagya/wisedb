@@ -3,7 +3,7 @@
 #
 # Pattern mein:
 #   <naam:kind>   slot, parser yahan value pakadta hai.
-#                 kinds: ident, ident_list, row_list, coldefs, expr, vector, int, literal,
+#                 kinds: order_list (naam [{{KW_ASC}}|{{KW_DESC}}], ...), ident, ident_list, row_list, coldefs, expr, vector, int, literal,
 #                        projection (naam list ya {{STAR}}), assignments (naam OP_EQ value, ...), level
 #   [ ... ]       optional hissa (agar [ ke baad pehla piece keyword hai to wo mila to aage ka poora hona chahiye)
 #   baaki         literal word/symbol jo input mein aise hi aaye. Multi-word keyword ke liye pieces alag likho
@@ -25,6 +25,14 @@ gt = "{{OP_GT}}"
 and = "{{OP_AND}}"
 or = "{{OP_OR}}"
 not = "{{OP_NOT}}"
+le = "{{OP_LE}}"                    # chhota ya barabar
+ge = "{{OP_GE}}"                    # bada ya barabar
+between = "{{KW_BETWEEN}}"          # use: <col> {{KW_BETWEEN}} a {{OP_AND}} b
+
+# ORDER BY aur index columns ki disha: <col> {{KW_ASC}} / <col> {{KW_DESC}} (kuch na likho to ascending)
+[ordering]
+asc = "{{KW_ASC}}"
+desc = "{{KW_DESC}}"
 
 [literals]
 true = "{{LIT_TRUE}}"
@@ -65,7 +73,12 @@ pattern = "{{KW_DROP_TABLE}} <name:ident>"
 [commands.create_index]
 op = "CreateIndex"
 index = "secondary"
-pattern = "{{KW_CREATE_INDEX}} <table:ident> . <col:ident>"
+pattern = "{{KW_CREATE_INDEX}} <table:ident> . <cols:order_list>"
+
+[commands.create_unique_index]
+op = "CreateIndex"
+index = "unique"
+pattern = "{{KW_CREATE_INDEX}} {{KW_UNIQUE}} <table:ident> . <cols:order_list>"
 
 [commands.create_vector_index]
 op = "CreateIndex"
@@ -78,7 +91,7 @@ pattern = "{{KW_INSERT}} <table:ident> ( <cols:ident_list> ) {{KW_VALUES}} <rows
 
 [commands.fetch]
 op = "Fetch"
-pattern = "{{KW_FETCH}} <cols:projection> {{KW_FROM}} <table:ident> [ {{KW_FILTER}} <filter:expr> ] [ {{KW_LIMIT}} <limit:int> ]"
+pattern = "{{KW_FETCH}} <cols:projection> {{KW_FROM}} <table:ident> [ {{KW_FILTER}} <filter:expr> ] [ {{KW_ORDER_BY}} <order:order_list> ] [ {{KW_LIMIT}} <limit:int> ]"
 
 [commands.remove]
 op = "Remove"

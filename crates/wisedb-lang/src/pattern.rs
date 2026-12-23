@@ -33,6 +33,8 @@ pub enum SlotKind {
     Level,
     /// Durability level ka word (Day 40).
     Durability,
+    /// `naam [asc|desc]`, ...
+    OrderList,
 }
 
 impl SlotKind {
@@ -50,6 +52,7 @@ impl SlotKind {
             "assignments" => Self::Assignments,
             "level" => Self::Level,
             "durability" => Self::Durability,
+            "order_list" => Self::OrderList,
             _ => return None,
         })
     }

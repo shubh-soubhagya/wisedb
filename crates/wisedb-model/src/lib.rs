@@ -12,6 +12,7 @@ pub mod hnsw;
 pub mod hybrid;
 mod indexer;
 pub mod keys;
+pub mod range;
 pub mod schema;
 pub mod store;
 pub mod vector;
@@ -26,6 +27,7 @@ pub use error::{ModelError, Result};
 pub use hnsw::{FlatIndex, Hnsw, HnswParams};
 pub use hybrid::{Filter, HybridHit, HybridOptions, HybridResult, HybridStrategy};
 pub use indexer::{AnnStats, DEFAULT_MAX_DELTA};
+pub use range::{Bound, KeyRange};
 pub use schema::{
     ColType, ColumnDef, DataModel, HnswSettings, IndexDef, Metric, TableSchema, VectorColDef,
 };

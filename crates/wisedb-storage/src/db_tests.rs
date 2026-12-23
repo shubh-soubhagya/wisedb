@@ -1508,6 +1508,10 @@ fn metrics_include_block_cache() {
     let m = db.metrics();
     assert_eq!(m.block_cache_misses, 1);
     assert_eq!(m.block_cache_hits, 2);
+    // Day 45: capacity 0 karne par bhari hui block nikalti hai aur eviction metrics mein dikhti hai.
+    assert_eq!(m.block_cache_evictions, 0);
+    db.set_block_cache_capacity(0);
+    assert_eq!(db.metrics().block_cache_evictions, 1);
 }
 
 // Galat options par open Err (config se bachi huyi galti bhi).
