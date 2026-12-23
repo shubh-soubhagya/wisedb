@@ -25,6 +25,11 @@ gt = "{{OP_GT}}"
 and = "{{OP_AND}}"
 or = "{{OP_OR}}"
 not = "{{OP_NOT}}"
+# Merge operators (modify mein): <column> {{KW_ADD}} 1
+add = "{{KW_ADD}}"                  # int column mein jodo
+max = "{{KW_MAX}}"                  # bada wala rakho
+min = "{{KW_MIN}}"                  # chhota wala rakho
+append = "{{KW_SET_APPEND}}"        # JSON array mein unique add
 le = "{{OP_LE}}"                    # chhota ya barabar
 ge = "{{OP_GE}}"                    # bada ya barabar
 between = "{{KW_BETWEEN}}"          # use: <col> {{KW_BETWEEN}} a {{OP_AND}} b
@@ -150,3 +155,11 @@ pattern = "{{KW_MEMORY_STATS}}"
 op = "SetDurability"
 pattern = "{{KW_SET_DURABILITY}} <level:durability>"
 levels = { strict = "{{KW_STRICT}}", async = "{{KW_ASYNC}}" }
+[commands.conflict_mode]
+op = "SetConflictMode"
+pattern = "{{KW_CONFLICT_MODE}} <table:ident> <mode:level>"
+levels = { strict = "{{MODE_STRICT}}", last_writer_wins = "{{MODE_LAST_WRITER_WINS}}" }
+
+[commands.show_conflicts]
+op = "ShowConflicts"
+pattern = "{{KW_CONFLICT_STATS}}"

@@ -1016,3 +1016,51 @@ async fn an_oversized_transaction_is_refused_before_raft() {
     let r = exec(&c, 0, "", "kw_get id kw_from t;").await;
     assert_eq!(rows(&r), 0, "{r:?}");
 }
+
+// Day 41: merge ops Raft se normal Op ki tarah jaate hain; teeno nodes par ek hi jod (fold order = log order).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn merges_converge_to_the_same_sum_on_every_node() {
+    let c = start(3).await;
+    let r = exec(
+        &c,
+        0,
+        "",
+        "kw_make kw_tbl t ( id t_int, n t_int ) kw_key ( id ); kw_put t ( id, n ) kw_rows (1, 0);",
+    )
+    .await;
+    assert!(r.error.is_empty(), "{}", r.error);
+    for _ in 0..40 {
+        let r = exec(&c, 0, "", "kw_chg t kw_set n kw_add 1 kw_when id == 1;").await;
+        assert!(r.error.is_empty(), "{}", r.error);
+    }
+    let end = Instant::now() + Duration::from_secs(30);
+    for addr in &c.addrs {
+        loop {
+            // Eventual read: isi node ka apna data.
+            let session = open_session_on(&c, addr).await;
+            let mut client = connect(addr, c.ca_pem.as_deref()).await;
+            let resp = client
+                .execute(with_token(
+                    &c,
+                    ExecuteRequest {
+                        session_id: session,
+                        text: "kw_level lv_eventual; kw_get n kw_from t kw_when id == 1;".into(),
+                        ..Default::default()
+                    },
+                ))
+                .await
+                .unwrap()
+                .into_inner();
+            let got = resp
+                .results
+                .last()
+                .and_then(|r| r.rows.first())
+                .map(|row| format!("{row:?}"));
+            if got.as_ref().is_some_and(|g| g.contains("Int(40)")) {
+                break;
+            }
+            assert!(Instant::now() < end, "{addr}: {got:?} {}", resp.error);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+}

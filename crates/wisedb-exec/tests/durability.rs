@@ -167,3 +167,24 @@ fn set_durability_is_refused_inside_an_atomic_batch() {
             .unwrap_err();
     assert!(matches!(err, ExecError::Unsupported(_)), "{err:?}");
 }
+
+// Day 40 + Day 41 ka jod: merge write aur conflict-mode badlav bhi table/DDL ka level maanein.
+#[test]
+fn a_merge_on_a_strict_table_stays_strict_in_an_async_session() {
+    let mut e = Env::new();
+    e.run("kw_make kw_tbl cs ( id t_int, n t_int ) kw_key ( id ) kw_durable lv_strict");
+    e.run("kw_make kw_tbl ca ( id t_int, n t_int ) kw_key ( id ) kw_durable lv_async");
+    e.run("kw_put cs ( id, n ) kw_rows (1, 0)");
+    e.run("kw_put ca ( id, n ) kw_rows (1, 0)");
+    e.run("kw_dura lv_async");
+    assert_eq!(
+        e.level(&["kw_chg cs kw_set n kw_add 1 kw_when id == 1"]),
+        Strict
+    );
+    assert_eq!(
+        e.level(&["kw_chg ca kw_set n kw_add 1 kw_when id == 1"]),
+        Async
+    );
+    // Conflict mode schema badlav hai: hamesha Strict.
+    assert_eq!(e.level(&["kw_mode ca md_lww"]), Strict);
+}

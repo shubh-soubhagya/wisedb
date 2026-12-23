@@ -2,7 +2,7 @@
 //! tracker (`Prefix`). Faisle aur proof: `docs/decisions/0033-commit-pipeline.md`.
 
 use std::collections::hash_map::RandomState;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, TryLockError};
@@ -102,12 +102,22 @@ pub(crate) type Plan = Vec<(usize, Vec<Bytes>)>;
 pub(crate) struct Locked<'a>(Vec<MutexGuard<'a, Shard>>);
 
 impl Locked<'_> {
-    /// Kya meri kisi key ko `read_ts` ke baad kisi aur ne commit kiya? (Saath mein purani history saaf.)
-    pub(crate) fn conflicts(&mut self, plan: &Plan, read_ts: u64, horizon: u64) -> bool {
-        self.0.iter_mut().zip(plan).any(|(shard, (_, keys))| {
+    /// Meri pehli key jise `read_ts` ke baad kisi aur ne commit kiya (`skip` wali keys jaanchi nahi jaati, par `record`
+    /// hoti hain, taaki doosre unhe dekhein). Saath mein purani history saaf.
+    pub(crate) fn conflicts(
+        &mut self,
+        plan: &Plan,
+        read_ts: u64,
+        horizon: u64,
+        skip: &HashSet<Bytes>,
+    ) -> Option<Bytes> {
+        self.0.iter_mut().zip(plan).find_map(|(shard, (_, keys))| {
             shard.prune(horizon);
             keys.iter()
-                .any(|key| shard.recent.get(key).is_some_and(|&ts| ts > read_ts))
+                .find(|key| {
+                    !skip.contains(*key) && shard.recent.get(*key).is_some_and(|&ts| ts > read_ts)
+                })
+                .cloned()
         })
     }
 

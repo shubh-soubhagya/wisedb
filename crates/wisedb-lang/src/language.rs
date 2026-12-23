@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use serde::Deserialize;
-use wisedb_model::{DataModel, Durability};
+use wisedb_model::{ConflictMode, DataModel, Durability, MergeKind};
 
 use crate::error::{LangError, Result};
 use crate::lexer::{Lexer, Tok};
@@ -34,6 +34,11 @@ struct RawOperators {
     and: String,
     or: String,
     not: String,
+    // Day 41 merge operators: optional, taaki purani language files load hoti rahein.
+    add: Option<String>,
+    max: Option<String>,
+    min: Option<String>,
+    append: Option<String>,
     // neeche ke teeno optional: purani language files bina badle load hoti hain
     le: Option<String>,
     ge: Option<String>,
@@ -132,6 +137,10 @@ pub enum OpKind {
     AdminStatus,
     /// `Op::ShowMemory`.
     ShowMemory,
+    /// `Op::SetConflictMode`.
+    SetConflictMode,
+    /// `Op::ShowConflicts`.
+    ShowConflicts,
 }
 
 impl OpKind {
@@ -156,6 +165,8 @@ impl OpKind {
             "AdminRemoveNode" => Self::AdminRemoveNode,
             "AdminStatus" => Self::AdminStatus,
             "ShowMemory" => Self::ShowMemory,
+            "SetConflictMode" => Self::SetConflictMode,
+            "ShowConflicts" => Self::ShowConflicts,
             _ => return None,
         })
     }
@@ -214,7 +225,8 @@ impl OpKind {
             // Node jodna: id (number) + address (string literal, jaise "10.0.0.5:7001").
             Self::AdminAddNode => &[("id", Int, true), ("addr", Literal, true)],
             Self::AdminRemoveNode => &[("id", Int, true)],
-            Self::AdminStatus | Self::ShowMemory => &[],
+            Self::SetConflictMode => &[("table", Ident, true), ("mode", Level, true)],
+            Self::AdminStatus | Self::ShowMemory | Self::ShowConflicts => &[],
         }
     }
 }
@@ -238,6 +250,8 @@ pub struct Command {
     pub levels: Vec<(Vec<Tok>, Consistency)>,
     /// Durability slot (`CreateTable`, `SetDurability`) ke level words.
     pub durability_levels: Vec<(Vec<Tok>, Durability)>,
+    /// `SetConflictMode` ke mode words.
+    pub modes: Vec<(Vec<Tok>, ConflictMode)>,
 }
 
 /// Operators ke token sequences.
@@ -261,6 +275,8 @@ pub struct Operators {
     pub ge: Option<Vec<Tok>>,
     /// `col between a <and> b`.
     pub between: Option<Vec<Tok>>,
+    /// Assignment mein merge operators (jo language mein diye hain).
+    pub merges: Vec<(Vec<Tok>, MergeKind)>,
 }
 
 /// Literal words.
@@ -389,6 +405,12 @@ impl Language {
         if let Some(d) = &raw.ordering {
             all.extend([d.asc.clone(), d.desc.clone()]);
         }
+        all.extend(
+            [&o.add, &o.max, &o.min, &o.append]
+                .into_iter()
+                .flatten()
+                .cloned(),
+        );
         let l = &raw.literals;
         all.extend([l.true_.clone(), l.false_.clone(), l.null.clone()]);
         let t = &raw.types;
@@ -468,7 +490,19 @@ impl Language {
             &raw.ordering.as_ref().map(|d| d.desc.clone()),
             "ordering.desc",
         )?;
+        let mut merges = Vec::new();
+        for (word, what, kind) in [
+            (&o.add, "operators.add", MergeKind::AddInt),
+            (&o.max, "operators.max", MergeKind::Max),
+            (&o.min, "operators.min", MergeKind::Min),
+            (&o.append, "operators.append", MergeKind::SetAppend),
+        ] {
+            if let Some(word) = word {
+                merges.push((toks(word, what)?, kind));
+            }
+        }
         let operators = Operators {
+            merges,
             eq: toks(&o.eq, "operators.eq")?,
             lt: toks(&o.lt, "operators.lt")?,
             gt: toks(&o.gt, "operators.gt")?,
@@ -610,6 +644,7 @@ impl Language {
             let has_durability = present
                 .iter()
                 .any(|(_, k, _)| *k == pattern::SlotKind::Durability);
+            let mut modes = Vec::new();
             if has_durability {
                 let lv = rc
                     .levels
@@ -632,9 +667,31 @@ impl Language {
                         "command `{name}`: levels mein strict aur async dono chahiye"
                     )));
                 }
+            } else if kind == OpKind::SetConflictMode {
+                let lv = rc
+                    .levels
+                    .as_ref()
+                    .ok_or_else(|| invalid(format!("command `{name}`: `levels` chahiye")))?;
+                for (k, w) in lv {
+                    let mode = match k.as_str() {
+                        "strict" => ConflictMode::Strict,
+                        "last_writer_wins" => ConflictMode::LastWriterWins,
+                        _ => {
+                            return Err(invalid(format!(
+                                "command `{name}`: anjaana mode `{k}` (strict/last_writer_wins)"
+                            )))
+                        }
+                    };
+                    modes.push((toks(w, &format!("{name}.levels.{k}"))?, mode));
+                }
+                if modes.len() != 2 {
+                    return Err(invalid(format!(
+                        "command `{name}`: levels mein strict aur last_writer_wins dono chahiye"
+                    )));
+                }
             } else if rc.levels.is_some() && kind != OpKind::SetConsistency {
                 return Err(invalid(format!(
-                    "command `{name}`: `levels` sirf SetConsistency ya durability slot ke saath"
+                    "command `{name}`: `levels` sirf SetConsistency, SetConflictMode ya durability slot ke saath"
                 )));
             }
             commands.push(Command {
@@ -646,6 +703,7 @@ impl Language {
                 unique,
                 levels,
                 durability_levels,
+                modes,
             });
         }
         if commands.is_empty() {
@@ -717,6 +775,9 @@ impl Language {
             for (t, _) in &c.durability_levels {
                 all.extend(t.iter().cloned());
             }
+            for (t, _) in &c.modes {
+                all.extend(t.iter().cloned());
+            }
         }
         let (o, l, t) = (&self.operators, &self.literals, &self.types);
         for v in [
@@ -742,6 +803,9 @@ impl Language {
         }
         for v in [&o.le, &o.ge, &o.between, &self.asc, &self.desc] {
             all.extend(v.iter().flatten().cloned());
+        }
+        for (t, _) in &o.merges {
+            all.extend(t.iter().cloned());
         }
         all.extend(self.star.iter().flatten().cloned());
         all

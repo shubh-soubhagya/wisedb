@@ -39,6 +39,7 @@ fn table() -> TableSchema {
         partition_key: vec![],
         clustering_key: vec![],
         durability: None,
+        conflict_mode: Default::default(),
         vector_cols: vec![],
         indexes: vec![],
         clustering_desc: vec![],

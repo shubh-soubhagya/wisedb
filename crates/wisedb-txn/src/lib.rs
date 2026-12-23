@@ -31,7 +31,7 @@
 //! # Seema
 //! Ek `MvccDb` par ek hi `TxnManager` banao (dusra manager ts aur conflicts ek doosre ke nahi dekhega).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::iter::Peekable;
 use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -47,9 +47,12 @@ pub use wisedb_storage::Durability;
 mod metrics;
 mod pipeline;
 
-pub use metrics::CommitMetrics;
-use metrics::Meters;
+pub use metrics::{CommitMetrics, ConflictStats, TOP_KEYS};
+use metrics::{Hot, Meters};
 use pipeline::{Prefix, Shards, DEFAULT_WINDOW};
+
+// `await_applied` ke condvars.
+const TURNS: u64 = 64;
 
 /// Is prefix wali keys WiseDB ke andar ki hain; user inhe nahi likh sakta.
 const RESERVED_PREFIX: &[u8] = b"\0wisedb\0";
@@ -163,6 +166,11 @@ pub struct TxnManager {
     horizon: AtomicU64,
     counters: Counters,
     meters: Meters,
+    // Day 41: kaunsi keys / tables par conflict ho rahe hain (sirf conflict ke raaste par chhua jaata hai).
+    hot: Hot,
+    // Append-order ka intezaar (`await_applied`): target % TURNS wale condvar par, `order` lock ke saath.
+    order: Mutex<()>,
+    turns: [Condvar; TURNS as usize],
     // Sirf tests: agla disk write fail karo / har write se pehle (ts ke saath) ek hook chalao (jaise ek ts ko rok kar
     // doosre ko aage nikalne dena).
     fail_next_write: AtomicBool,
@@ -204,10 +212,13 @@ impl TxnManager {
             default_async: AtomicBool::new(false),
             pending: Mutex::new(BTreeMap::new()),
             progress: Condvar::new(),
+            order: Mutex::new(()),
+            turns: std::array::from_fn(|_| Condvar::new()),
             poisoned: OnceLock::new(),
             horizon: AtomicU64::new(last),
             counters: Counters::default(),
             meters: Meters::default(),
+            hot: Hot::default(),
             fail_next_write: AtomicBool::new(false),
             waiting: AtomicU64::new(0),
             before_write_hook: Mutex::new(None),
@@ -243,17 +254,8 @@ impl TxnManager {
     /// aata hai.
     pub fn begin_after(self: &Arc<Self>, after: Ts) -> Txn {
         // `after` se chhote kisi doosre thread ke commit abhi append ho rahe hon to unka intezaar (fsync ka nahi).
-        if self.applied.upto() < after.0 {
-            let mut pending = lock(&self.pending);
-            while self.applied.upto() < after.0 && self.poisoned.get().is_none() {
-                self.waiting.fetch_add(1, Ordering::SeqCst);
-                pending = self
-                    .progress
-                    .wait(pending)
-                    .unwrap_or_else(PoisonError::into_inner);
-                self.waiting.fetch_sub(1, Ordering::SeqCst);
-            }
-        }
+        // Poisoned ho to `begin_at` applied tak hi simat jaata hai.
+        self.await_applied(after.0);
         self.begin_at(after.0)
     }
 
@@ -270,6 +272,9 @@ impl TxnManager {
             read_ts: Ts(read_ts),
             writes: BTreeMap::new(),
             logs: BTreeMap::new(),
+            reads: Mutex::default(),
+            track_reads: true,
+            blind_prefixes: Vec::new(),
             finished: false,
             deadline: None,
             write_bytes: 0,
@@ -326,6 +331,10 @@ impl TxnManager {
     // Manager poison karo aur sab intezaar karne walon ko jagao.
     fn poison(&self, why: &str) {
         let _ = self.poisoned.set(why.to_string());
+        {
+            let _order = lock(&self.order);
+            self.turns.iter().for_each(Condvar::notify_all);
+        }
         let _pending = lock(&self.pending);
         self.progress.notify_all();
     }
@@ -336,7 +345,16 @@ impl TxnManager {
 
     // Commit `ts` ka batch WAL mein `ticket` par pahunch gaya: applied mark karo aur durable hone ki line mein daalo.
     fn register(&self, ticket: u64, ts: u64, durability: Durability) {
+        let before = self.applied.upto();
         self.applied.mark(ts);
+        let after = self.applied.upto();
+        // Jo ts is mark se prefix mein aaye, unka intezaar karne walon ko jagao.
+        if after > before {
+            let _order = lock(&self.order);
+            for t in (before + 1..=after).take(TURNS as usize) {
+                self.turns[(t % TURNS) as usize].notify_all();
+            }
+        }
         let mut pending = lock(&self.pending);
         match durability {
             // Fsync ke baad hi ack layak: ticket ki line mein.
@@ -436,7 +454,10 @@ impl TxnManager {
     /// Read-only snapshot: ab tak ke committed data ka ek sthir nazaara, jab tak `Snapshot` zinda hai.
     /// Lambi padhai ke dauran compaction chale to bhi snapshot ko apne purane versions milte rehte hain.
     pub fn snapshot(self: &Arc<Self>) -> Snapshot {
-        Snapshot { txn: self.begin() }
+        let mut txn = self.begin();
+        // Read-only: read set jama karne ka koi fayda nahi.
+        txn.set_read_tracking(false);
+        Snapshot { txn }
     }
 
     /// Counters ki tasveer (commits, conflicts, rollbacks).
@@ -454,6 +475,33 @@ impl TxnManager {
     /// Commit pipeline ke counters: phase 1 latency, fsync wait, shard lock contention.
     pub fn commit_metrics(&self) -> CommitMetrics {
         self.meters.snapshot()
+    }
+
+    /// Conflict ki tasveer: table-group ke hisaab se ginti aur sabse garam keys (count-min sketch ka andaaza).
+    pub fn conflict_stats(&self) -> ConflictStats {
+        self.hot.snapshot()
+    }
+
+    /// Conflict wali key ko group (jaise table id) mein daalne ka niyam. Ek hi baar asar.
+    pub fn set_conflict_grouper(&self, grouper: fn(&[u8]) -> Option<u32>) {
+        self.hot.set_grouper(grouper);
+    }
+
+    // `target` tak ke saare commits WAL + MemTable mein hone tak ruko (fsync ka nahi). `false` = poisoned.
+    fn await_applied(&self, target: u64) -> bool {
+        if self.applied.upto() >= target {
+            return true;
+        }
+        // Apne target ke hisaab se alag condvar: ek append sirf unhe jagata hai jinka target poora hua, saare 64
+        // sote threads ko nahi.
+        let turn = &self.turns[(target % TURNS) as usize];
+        let mut order = lock(&self.order);
+        while self.applied.upto() < target && self.poisoned.get().is_none() {
+            self.waiting.fetch_add(1, Ordering::SeqCst);
+            order = turn.wait(order).unwrap_or_else(PoisonError::into_inner);
+            self.waiting.fetch_sub(1, Ordering::SeqCst);
+        }
+        self.applied.upto() >= target
     }
 
     /// Aakhri committed ts.
@@ -542,8 +590,8 @@ impl Drop for CommitHandle {
 pub struct Txn {
     manager: Arc<TxnManager>,
     read_ts: Ts,
-    // Local buffer: `Some(value)` = put, `None` = delete. BTreeMap: dobara likhne par aakhri jeete.
-    writes: BTreeMap<Bytes, Option<Bytes>>,
+    // Local buffer: put / delete / merge operands. BTreeMap: dobara likhne par aakhri jeete (merge judte hain).
+    writes: BTreeMap<Bytes, Write>,
     // Append-only log entries: (prefix, suffix) -> value. Asli key commit par `prefix ++ commit_ts ++ suffix` banti hai.
     logs: BTreeMap<(Vec<u8>, Vec<u8>), Bytes>,
     // commit ho chuka (Drop dobara finish na kare).
@@ -560,6 +608,49 @@ pub struct Txn {
     table_level: Option<Durability>,
     // Koi aisi write hui jiski table ne level nahi bataya.
     unlabelled_write: bool,
+    // Database se kya-kya padha: merge wali key padhi gayi ho to uska conflict check chalta hai.
+    reads: Mutex<Reads>,
+    // `false` = abhi ke reads hisaab mein nahi (sirf maujoodgi dekhne wale, jinpar nateeja nirbhar nahi).
+    track_reads: bool,
+    // In prefix wali keys par write-write conflict check nahi (last-writer-wins tables).
+    blind_prefixes: Vec<Vec<u8>>,
+}
+
+// Ek key ka pending write.
+#[derive(Debug, Clone)]
+enum Write {
+    Put(Bytes),
+    Delete,
+    // Operands likhne ke order mein; base commit/read ke waqt storage se.
+    Merge(Vec<Bytes>),
+}
+
+impl Write {
+    // `work_mem` / seema ke liye payload bytes.
+    fn payload(&self) -> usize {
+        match self {
+            Write::Put(v) => v.len(),
+            Write::Delete => 0,
+            Write::Merge(ops) => ops.iter().map(Bytes::len).sum(),
+        }
+    }
+}
+
+// Transaction ka read set: point keys aur scan ranges.
+#[derive(Debug, Default)]
+struct Reads {
+    keys: HashSet<Bytes>,
+    ranges: Vec<(Bytes, Bytes)>,
+}
+
+impl Reads {
+    fn contains(&self, key: &[u8]) -> bool {
+        self.keys.contains(key)
+            || self
+                .ranges
+                .iter()
+                .any(|(s, e)| &s[..] <= key && key < &e[..])
+    }
 }
 
 // Scan kitne items ke baad ek baar deadline dekhe (har item par `Instant::now()` mehnga hai).
@@ -621,9 +712,9 @@ impl Txn {
 
     // `key` write set mein pehle se ho to uske bytes (overwrite double na gine).
     fn write_size(&self, key: &[u8]) -> usize {
-        self.writes.get(key).map_or(0, |v| {
-            key.len() + v.as_ref().map_or(0, Bytes::len) + WRITE_OVERHEAD
-        })
+        self.writes
+            .get(key)
+            .map_or(0, |w| key.len() + w.payload() + WRITE_OVERHEAD)
     }
 
     /// Is commit ke liye client (session ya request) ka maanga level; `None` = kuch nahi bataya.
@@ -660,16 +751,79 @@ impl Txn {
         self.read_ts
     }
 
-    /// `key` padhta hai: pehle apni likhi hui (local buffer), warna snapshot se.
-    pub fn get(&self, key: &[u8]) -> TxnResult<Option<Bytes>> {
-        if let Some(local) = self.writes.get(key) {
-            return Ok(local.clone());
+    /// Aage ke `get`/`scan` read set mein jaayein ya nahi (default: haan). `false` sirf tab jab padhi value par koi
+    /// faisla **nirbhar nahi** (jaise blind merge se pehle "row hai ya nahi"), warna lost update ho sakta hai.
+    pub fn set_read_tracking(&mut self, on: bool) {
+        self.track_reads = on;
+    }
+
+    /// Is `prefix` se shuru hone wali meri writes par write-write conflict check mat karo (last-writer-wins).
+    pub fn skip_conflict_check(&mut self, prefix: &[u8]) {
+        if !self.blind_prefixes.iter().any(|p| p == prefix) {
+            self.blind_prefixes.push(prefix.to_vec());
         }
+    }
+
+    // `key` read set mein daalo.
+    fn note_read(&self, key: &[u8]) {
+        if self.track_reads {
+            let mut reads = lock(&self.reads);
+            if !reads.keys.contains(key) {
+                reads.keys.insert(Bytes::copy_from_slice(key));
+            }
+        }
+    }
+
+    /// `key` padhta hai: pehle apni likhi hui (local buffer), warna snapshot se. Pending merge ho to snapshot ki value
+    /// par lagakar (aur ye ek read hai: us key ka conflict check ab hoga).
+    pub fn get(&self, key: &[u8]) -> TxnResult<Option<Bytes>> {
+        let pending = match self.writes.get(key) {
+            Some(Write::Put(v)) => return Ok(Some(v.clone())),
+            Some(Write::Delete) => return Ok(None),
+            Some(Write::Merge(ops)) => Some(ops),
+            None => None,
+        };
         // Reserved key user ko nahi dikhti.
         if key.starts_with(RESERVED_PREFIX) {
             return Err(TxnError::ReservedKey);
         }
-        Ok(self.manager.engine.get_at(key, self.read_ts)?)
+        self.note_read(key);
+        let base = self.manager.engine.get_at(key, self.read_ts)?;
+        match (base, pending) {
+            (Some(base), Some(ops)) => Ok(Some(self.manager.engine.apply_merge(base, ops)?)),
+            (base, _) => Ok(base),
+        }
+    }
+
+    /// `key` par merge operand jodo (bina padhe). Jis transaction ne ye key padhi nahi, uska is key par conflict check
+    /// nahi hota: do merges commute karte hain (commit order hi fold order hai).
+    pub fn merge(&mut self, key: &[u8], operand: &[u8]) -> TxnResult<()> {
+        if key.starts_with(RESERVED_PREFIX) {
+            return Err(TxnError::ReservedKey);
+        }
+        let operand = Bytes::copy_from_slice(operand);
+        let next = match self.writes.get(key) {
+            // Apni hi put ke baad: seedha us value par lagao (normal write hi rehta hai).
+            Some(Write::Put(v)) => Write::Put(
+                self.manager
+                    .engine
+                    .apply_merge(v.clone(), std::slice::from_ref(&operand))?,
+            ),
+            // Apne delete ke baad: row hai hi nahi.
+            Some(Write::Delete) => Write::Delete,
+            Some(Write::Merge(ops)) => {
+                let mut ops = ops.clone();
+                ops.push(operand);
+                Write::Merge(ops)
+            }
+            None => Write::Merge(vec![operand]),
+        };
+        self.account(
+            self.write_size(key),
+            key.len() + next.payload() + WRITE_OVERHEAD,
+        )?;
+        self.writes.insert(Bytes::copy_from_slice(key), next);
+        Ok(())
     }
 
     /// `[start, end)` ke live key-value jode, sorted: snapshot ka data **aur** is transaction ki apni likhi hui
@@ -677,6 +831,14 @@ impl Txn {
     pub fn scan(&self, start: &[u8], end: &[u8]) -> TxnResult<SnapshotScan<'_>> {
         if start >= end {
             return Ok(Box::new(std::iter::empty()));
+        }
+        // Range read set mein (is range ki merge keys ka conflict check hoga).
+        if self.track_reads {
+            let range = (Bytes::copy_from_slice(start), Bytes::copy_from_slice(end));
+            let mut reads = lock(&self.reads);
+            if reads.ranges.last() != Some(&range) {
+                reads.ranges.push(range);
+            }
         }
         let base = self.manager.engine.scan_at(start, end, self.read_ts)?;
         // Snapshot ki reserved keys chhupao, errors `TxnError` mein.
@@ -692,6 +854,7 @@ impl Txn {
         let merged = MergeLocal {
             base: base.peekable(),
             local: local.peekable(),
+            engine: &self.manager.engine,
         };
         match self.deadline {
             None => Ok(Box::new(merged)),
@@ -715,7 +878,7 @@ impl Txn {
         )?;
         self.writes.insert(
             Bytes::copy_from_slice(key),
-            Some(Bytes::copy_from_slice(value)),
+            Write::Put(Bytes::copy_from_slice(value)),
         );
         Ok(())
     }
@@ -727,7 +890,8 @@ impl Txn {
         }
         // Delete bhi write set mein jagah leta hai (tombstone).
         self.account(self.write_size(key), key.len() + WRITE_OVERHEAD)?;
-        self.writes.insert(Bytes::copy_from_slice(key), None);
+        self.writes
+            .insert(Bytes::copy_from_slice(key), Write::Delete);
         Ok(())
     }
 
@@ -793,14 +957,28 @@ impl Txn {
             });
         }
 
+        // Kin keys par conflict check nahi: last-writer-wins prefix, ya bina padhe sirf merge.
+        let skip: HashSet<Bytes> = {
+            let reads = lock(&self.reads);
+            self.writes
+                .iter()
+                .filter(|(key, write)| {
+                    self.blind_prefixes.iter().any(|p| key.starts_with(p))
+                        || (matches!(write, Write::Merge(_)) && !reads.contains(key))
+                })
+                .map(|(key, _)| key.clone())
+                .collect()
+        };
+
         // ---- Charan 1: sirf apni keys ke shards lock karke faisla.
         let plan = manager.shards.plan(self.writes.keys());
         let commit_ts = loop {
             let mut locked = manager.shards.lock(&plan, &manager.meters);
             let horizon = manager.horizon.load(Ordering::SeqCst);
-            if locked.conflicts(&plan, read_ts, horizon) {
+            if let Some(key) = locked.conflicts(&plan, read_ts, horizon, &skip) {
                 drop(locked);
                 Counters::inc(&manager.counters.conflicts);
+                manager.hot.record(&key);
                 tracing::debug!(
                     read_ts,
                     "commit conflict: kisi aur ne likhi key commit kar di"
@@ -829,11 +1007,18 @@ impl Txn {
         manager.meters.phase1(started.elapsed());
 
         // ---- Charan 2 (bina shard locks): batch banana aur WAL append (fsync yahan nahi).
+        // Bina conflict check wali writes ka append order = ts order hona zaroori: ek hi key ke do aise commits saath
+        // chal sakte hain, aur ulta append materialize/compaction ko aadhi chain dikhata. Isliye pehle chhote ts append hon.
+        if !skip.is_empty() && !manager.await_applied(commit_ts - 1) {
+            return Err(manager.poisoned_error());
+        }
         let mut batch = WriteBatch::new();
-        for (key, value) in &self.writes {
-            match value {
-                Some(value) => batch.put(key.clone(), value.clone()),
-                None => batch.delete(key.clone()),
+        let mut merges = Vec::new();
+        for (key, write) in &self.writes {
+            match write {
+                Write::Put(value) => batch.put(key.clone(), value.clone()),
+                Write::Delete => batch.delete(key.clone()),
+                Write::Merge(ops) => merges.push((key.clone(), ops.clone())),
             }
         }
         // Log entries: ts ab pata hai, to asli key yahin banti hai.
@@ -860,7 +1045,7 @@ impl Txn {
         } else {
             manager
                 .engine
-                .write_batch_at_deferred_with(batch, Ts(commit_ts), durability)
+                .write_merge_batch_deferred(batch, &merges, Ts(commit_ts), durability)
         };
         match wrote {
             Ok(ticket) => {
@@ -886,7 +1071,9 @@ impl Txn {
 /// Snapshot scan aur local writes ka lazy merge. Barabari par local jeet-ta hai (wo naya hai); local delete key ko hata deta hai.
 struct MergeLocal<'a, B: Iterator<Item = TxnResult<(Bytes, Bytes)>>> {
     base: Peekable<B>,
-    local: Peekable<std::collections::btree_map::Range<'a, Bytes, Option<Bytes>>>,
+    local: Peekable<std::collections::btree_map::Range<'a, Bytes, Write>>,
+    // Pending merge ko base value par lagane ke liye.
+    engine: &'a MvccDb,
 }
 
 impl<B: Iterator<Item = TxnResult<(Bytes, Bytes)>>> Iterator for MergeLocal<'_, B> {
@@ -903,6 +1090,8 @@ impl<B: Iterator<Item = TxnResult<(Bytes, Bytes)>>> Iterator for MergeLocal<'_, 
                 _ => None,
             };
             let local_key = self.local.peek().map(|(k, _)| (*k).clone());
+            // Barabar key par base ki value (pending merge ko chahiye).
+            let mut under = None;
             let take_local = match (&base_key, &local_key) {
                 (None, None) => return None,
                 (Some(_), None) => false,
@@ -910,7 +1099,7 @@ impl<B: Iterator<Item = TxnResult<(Bytes, Bytes)>>> Iterator for MergeLocal<'_, 
                 (Some(b), Some(l)) => {
                     if b == l {
                         // Dono mein ek hi key: base wali chhodo, local lagu.
-                        self.base.next();
+                        under = self.base.next().and_then(Result::ok).map(|(_, v)| v);
                     }
                     l <= b
                 }
@@ -918,8 +1107,20 @@ impl<B: Iterator<Item = TxnResult<(Bytes, Bytes)>>> Iterator for MergeLocal<'_, 
             if take_local {
                 let (k, v) = self.local.next()?;
                 match v {
-                    Some(v) => return Some(Ok((k.clone(), v.clone()))),
-                    None => continue, // local delete
+                    Write::Put(v) => return Some(Ok((k.clone(), v.clone()))),
+                    Write::Delete => continue, // local delete
+                    Write::Merge(ops) => match under {
+                        Some(base) => {
+                            return Some(
+                                self.engine
+                                    .apply_merge(base, ops)
+                                    .map(|v| (k.clone(), v))
+                                    .map_err(TxnError::Storage),
+                            )
+                        }
+                        // Base row hi nahi: merge ka koi asar nahi.
+                        None => continue,
+                    },
                 }
             }
             return self.base.next();

@@ -151,6 +151,23 @@ impl IndexDef {
     }
 }
 
+/// Table ke write-write conflicts ka niyam.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConflictMode {
+    /// Snapshot Isolation: ek row ko do transactions badlein to doosra `Conflict` paata hai.
+    #[default]
+    Strict,
+    /// Aakhri commit jeetta hai, write-write conflict check hota hi nahi (jaise "last_seen", cache).
+    LastWriterWins,
+}
+
+impl ConflictMode {
+    // Default ho to stored schema mein field likhte hi nahi (purana format hi rahe).
+    fn is_strict(&self) -> bool {
+        *self == ConflictMode::Strict
+    }
+}
+
 /// Table / collection ka poora schema.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TableSchema {
@@ -180,6 +197,9 @@ pub struct TableSchema {
     /// `Strict`. `Some(Strict)` ko koi session `Async` nahi bana sakta.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub durability: Option<Durability>,
+    /// Conflict ka niyam (Day 41). Purane stored schemas mein nahi: `Strict`.
+    #[serde(default, skip_serializing_if = "ConflictMode::is_strict")]
+    pub conflict_mode: ConflictMode,
 }
 
 fn invalid(msg: impl Into<String>) -> ModelError {
@@ -274,6 +294,12 @@ impl TableSchema {
                     ));
                 }
             }
+        }
+        // LWW mein do writers ek row badlein to purani index entry dono hatate aur dono apni jodte: ek baasi bach jaati.
+        if self.conflict_mode == ConflictMode::LastWriterWins && !self.indexes.is_empty() {
+            return Err(invalid(
+                "last-writer-wins table par secondary index mana hai",
+            ));
         }
         if !self.indexes.is_empty() && self.model != DataModel::Relational {
             return Err(invalid("secondary index sirf relational table par"));

@@ -17,8 +17,9 @@ use crate::keys::{
     doc_key, doc_prefix, index_prefix, prefix_end, row_key, row_prefix, vector_key, vector_prefix,
     wide_cell_key, wide_partition_prefix, wide_prefix,
 };
+use crate::merge::{check_merge, encode_operand, MergeKind};
 use crate::range::{index_entry, KeyRange};
-use crate::schema::{DataModel, IndexDef, TableSchema};
+use crate::schema::{ConflictMode, DataModel, IndexDef, TableSchema};
 use crate::vector::{decode_vector, distance, encode_vector, is_finite};
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
@@ -239,7 +240,44 @@ fn clustering_order(schema: &TableSchema) -> Vec<SortOrder> {
         .collect()
 }
 
+// Last-writer-wins table: is transaction ki is table wali writes par conflict check nahi.
+fn apply_conflict_mode(txn: &mut Txn, schema: &TableSchema) {
+    if schema.conflict_mode != ConflictMode::LastWriterWins {
+        return;
+    }
+    for prefix in [
+        row_prefix(schema.id),
+        wide_prefix(schema.id),
+        doc_prefix(schema.id),
+    ] {
+        txn.skip_conflict_check(&prefix);
+    }
+    for vc in &schema.vector_cols {
+        txn.skip_conflict_check(&vector_prefix(vc.index_id));
+    }
+}
+
 impl ModelStore {
+    // ---------------------------------------------------------------- merge (Day 41)
+
+    /// Relational row par merge changes `(column, op, value)` (bina row padhe). Indexed/key column mana; type schema se
+    /// jaancha jaata hai. Row na ho to commit par koi asar nahi.
+    pub fn merge_row(
+        txn: &mut Txn,
+        schema: &TableSchema,
+        pk: &[Datum],
+        changes: &[(usize, MergeKind, Datum)],
+    ) -> Result<()> {
+        require(schema, DataModel::Relational)?;
+        check_key_values(schema, &schema.primary_key, pk, "primary key")?;
+        for (col, kind, value) in changes {
+            check_merge(schema, *col, *kind, value)?;
+        }
+        apply_conflict_mode(txn, schema);
+        txn.merge(&row_key(schema.id, pk)?, &encode_operand(changes)?)?;
+        Ok(())
+    }
+
     // ---------------------------------------------------------------- drop
 
     /// Table ka sab kuch hatao: rows / wide cells / docs, secondary index entries, vectors, aur schema.
@@ -276,6 +314,7 @@ impl ModelStore {
     fn write_row(txn: &mut Txn, schema: &TableSchema, row: Vec<Datum>, upsert: bool) -> Result<()> {
         require(schema, DataModel::Relational)?;
         schema.check_row(&row)?;
+        apply_conflict_mode(txn, schema);
         let pk: Vec<Datum> = schema.primary_key.iter().map(|&i| row[i].clone()).collect();
         let key = row_key(schema.id, &pk)?;
         let old = txn.get(&key)?;
@@ -333,6 +372,7 @@ impl ModelStore {
     pub fn delete_row(txn: &mut Txn, schema: &TableSchema, pk: &[Datum]) -> Result<bool> {
         require(schema, DataModel::Relational)?;
         check_key_values(schema, &schema.primary_key, pk, "primary key")?;
+        apply_conflict_mode(txn, schema);
         let key = row_key(schema.id, pk)?;
         let Some(old) = txn.get(&key)? else {
             return Ok(false);
@@ -606,6 +646,7 @@ impl ModelStore {
         cells: &[(&str, Datum)],
     ) -> Result<()> {
         Self::wide_row_prefix(schema, partition, clustering)?;
+        apply_conflict_mode(txn, schema);
         let order = clustering_order(schema);
         for (name, value) in cells {
             let idx = schema
@@ -742,6 +783,7 @@ impl ModelStore {
         partition: &[Datum],
         clustering: &[Datum],
     ) -> Result<usize> {
+        apply_conflict_mode(txn, schema);
         let prefix = Self::wide_row_prefix(schema, partition, clustering)?;
         let keys: Vec<Bytes> = scan_prefix(txn, &prefix, None)?
             .into_iter()
@@ -757,6 +799,7 @@ impl ModelStore {
 
     /// Document likho (JSON object). `id` key-able hona chahiye. Pehle se ho to badal jaata hai.
     pub fn put_doc(txn: &mut Txn, schema: &TableSchema, id: &Datum, doc: &Value) -> Result<()> {
+        apply_conflict_mode(txn, schema);
         require(schema, DataModel::Document)?;
         if !doc.is_object() {
             return Err(ModelError::TypeMismatch(
@@ -782,6 +825,7 @@ impl ModelStore {
 
     /// Document hatao; tha to `true`.
     pub fn delete_doc(txn: &mut Txn, schema: &TableSchema, id: &Datum) -> Result<bool> {
+        apply_conflict_mode(txn, schema);
         require(schema, DataModel::Document)?;
         let key = doc_key(schema.id, id)?;
         if txn.get(&key)?.is_none() {

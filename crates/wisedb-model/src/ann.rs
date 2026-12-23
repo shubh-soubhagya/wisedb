@@ -26,7 +26,7 @@ use std::sync::atomic::Ordering;
 use wisedb_storage::Ts;
 use wisedb_txn::{CommitHandle, Txn, TxnManager};
 
-use crate::catalog::Catalog;
+use crate::catalog::{decode_schema, Catalog};
 use crate::datum::Datum;
 use crate::encoding::{decode_key, encode_key};
 use crate::error::{ModelError, Result};
@@ -34,9 +34,12 @@ use crate::hnsw::{Hnsw, HnswParams};
 use crate::indexer::{
     decode_log_value, encode_log_value, log_from, split_log_key, AnnStats, Indexer, Slot,
 };
-use crate::keys::{ann_log_prefix, kv_key, meta_key, prefix_end, vector_prefix, DATA_END};
+use crate::keys::{
+    ann_log_prefix, catalog_prefix, kind, kv_key, meta_key, prefix_end, vector_prefix, DATA_END,
+};
+use crate::merge::{MergeKind, RowMerge};
 use crate::range::KeyRange;
-use crate::schema::{DataModel, HnswSettings, TableSchema, VectorColDef};
+use crate::schema::{ConflictMode, DataModel, HnswSettings, TableSchema, VectorColDef};
 use crate::store::{Keyed, ModelStore, VectorHit, WideRow};
 use crate::vector::{decode_vector, distance};
 use crate::Durability;
@@ -156,6 +159,9 @@ impl ModelDb {
 
     /// Apne HNSW params ke saath.
     pub fn with_params(manager: Arc<TxnManager>, params: HnswParams) -> Arc<Self> {
+        // Day 41: storage ko row merge karna sikhao, aur conflicts ko table id se group karo.
+        manager.engine().set_merge_operator(Arc::new(RowMerge));
+        manager.set_conflict_grouper(table_of_key);
         let (indexer, thread) = Indexer::start(manager, params);
         Arc::new(Self { indexer, thread })
     }
@@ -181,6 +187,42 @@ impl ModelDb {
             txn: self.manager().begin_after(after),
             pending: Vec::new(),
         }
+    }
+
+    /// Conflict ki tasveer: pehle har table ka kul (key = `None`), phir sabse garam rows. Naam catalog se.
+    pub fn conflict_report(self: &Arc<Self>) -> Result<Vec<ConflictRow>> {
+        let stats = self.manager().conflict_stats();
+        let mut txn = self.begin();
+        txn.txn.set_read_tracking(false);
+        // Table id -> naam (catalog scan).
+        let mut names = std::collections::HashMap::new();
+        let prefix = catalog_prefix();
+        let end = prefix_end(&prefix).unwrap_or_default();
+        for item in txn.txn.scan(&prefix, &end)? {
+            let schema = decode_schema(&item?.1)?;
+            names.insert(schema.id, schema.name);
+        }
+        let name = |id: Option<u32>| {
+            id.and_then(|id| names.get(&id).cloned())
+                .unwrap_or_else(|| "(other)".to_string())
+        };
+        let mut rows: Vec<ConflictRow> = stats
+            .by_group
+            .iter()
+            .map(|&(group, conflicts)| ConflictRow {
+                table: name(group),
+                key: None,
+                conflicts,
+            })
+            .collect();
+        for (key, conflicts) in &stats.hot_keys {
+            rows.push(ConflictRow {
+                table: name(table_of_key(key)),
+                key: Some(describe_key(key)),
+                conflicts: *conflicts,
+            });
+        }
+        Ok(rows)
     }
 
     /// Saare bane hue ANN graphs ki RAM ka andaaza (graph lock nahi leta: indexer har batch ke baad number likhta hai).
@@ -369,6 +411,35 @@ impl Drop for ModelCommitHandle {
     }
 }
 
+/// [`ModelDb::conflict_report`] ki ek line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConflictRow {
+    /// Table ka naam (`(other)` = kisi table ki row nahi).
+    pub table: String,
+    /// `None` = is table ka kul; `Some` = ek garam row ki primary key.
+    pub key: Option<String>,
+    /// Conflicts (hot key par andaaza: kabhi asli se kam nahi).
+    pub conflicts: u64,
+}
+
+// Conflict wali key kis table ki hai (row / wide cell / document).
+fn table_of_key(key: &[u8]) -> Option<u32> {
+    match key.first() {
+        Some(&(kind::ROW | kind::WIDE_CELL | kind::DOCUMENT)) => {
+            key.get(1..5)?.try_into().ok().map(u32::from_be_bytes)
+        }
+        _ => None,
+    }
+}
+
+// Key ka insaan-padhne layak roop: table id ke baad ke encoded datums.
+fn describe_key(key: &[u8]) -> String {
+    match table_of_key(key).and_then(|_| decode_key(&key[5..]).ok()) {
+        Some(datums) => format!("{datums:?}"),
+        None => format!("{key:02x?}"),
+    }
+}
+
 /// Ek transaction jo vectors ka graph bhi sambhalta hai. Vector wali table ke liye `ModelStore` seedha mat chalao;
 /// is wrapper se chalao, warna graph storage se alag ho jayega (`drop_ann_indexes` se theek hota hai).
 #[derive(Debug)]
@@ -407,6 +478,34 @@ impl ModelTxn {
     /// Snapshot ts.
     pub fn read_ts(&self) -> Ts {
         self.txn.read_ts()
+    }
+
+    /// Aage ke reads conflict ke read set mein jaayein ya nahi (dekho `Txn::set_read_tracking`).
+    pub fn set_read_tracking(&mut self, on: bool) {
+        self.txn.set_read_tracking(on);
+    }
+
+    /// Row par merge changes (dekho `ModelStore::merge_row`). Vector columns merge nahi hote, to graph ka kuch nahi.
+    pub fn merge_row(
+        &mut self,
+        schema: &TableSchema,
+        pk: &[Datum],
+        changes: &[(usize, MergeKind, Datum)],
+    ) -> Result<()> {
+        // Merge bhi table ka write hai: us table ka durability level commit par laagu ho.
+        self.txn.note_table_durability(schema.durability);
+        ModelStore::merge_row(&mut self.txn, schema, pk, changes)
+    }
+
+    /// Table ka conflict mode badlo (schema dobara likha jaata hai).
+    pub fn set_conflict_mode(&mut self, table: &str, mode: ConflictMode) -> Result<()> {
+        let mut schema = Catalog::get_table(&self.txn, table)?
+            .ok_or_else(|| ModelError::NotFound(format!("table `{table}`")))?;
+        schema.conflict_mode = mode;
+        // Schema badlav: hamesha Strict (baaki DDL jaisa).
+        self.txn.note_table_durability(Some(Durability::Strict));
+        schema.validate()?;
+        Catalog::put_schema(&mut self.txn, &schema)
     }
 
     /// Sirf-padhne ke liye neeche ka `Txn`.

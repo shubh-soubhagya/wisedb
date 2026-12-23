@@ -34,6 +34,7 @@ fn users() -> TableSchema {
         vector_cols: vec![],
         indexes: vec![],
         clustering_desc: vec![],
+        conflict_mode: Default::default(),
     }
 }
 
@@ -153,4 +154,22 @@ fn schema_format_keeps_old_bytes_readable_and_versions_durability() {
         assert_eq!(bytes[0], 2);
         assert_eq!(decode_schema(&bytes.into()).unwrap(), schema);
     }
+}
+
+// Day 41: purana stored schema (format 1, `conflict_mode` field ke bina) Strict padha jaata hai; strict schema aaj bhi
+// format 1 hi likhta hai; last-writer-wins format 2.
+#[test]
+fn old_schema_bytes_decode_as_strict_and_lww_bumps_the_version() {
+    use wisedb_model::catalog::{decode_schema, encode_schema};
+    use wisedb_model::ConflictMode;
+    let old = br#"{"id":3,"name":"t","model":"Relational","columns":[{"name":"id","ty":"Int","nullable":false}],"primary_key":[0],"partition_key":[],"clustering_key":[],"vector_cols":[]}"#;
+    let mut bytes = vec![1u8];
+    bytes.extend_from_slice(old);
+    let mut schema = decode_schema(&bytes.into()).unwrap();
+    assert_eq!(schema.conflict_mode, ConflictMode::Strict);
+    assert_eq!(encode_schema(&schema).unwrap()[0], 1);
+    schema.conflict_mode = ConflictMode::LastWriterWins;
+    let new = encode_schema(&schema).unwrap();
+    assert_eq!(new[0], 2);
+    assert_eq!(decode_schema(&new.into()).unwrap(), schema);
 }
