@@ -14,8 +14,10 @@ use crate::error::{ModelError, Result};
 use crate::keys::{catalog_key, table_id_seq_key};
 use crate::schema::TableSchema;
 
-/// Stored schema ka format version.
-const SCHEMA_FORMAT: u8 = 1;
+/// Stored schema ka purana format version (single-column, non-unique indexes).
+const SCHEMA_FORMAT_V1: u8 = 1;
+/// Version 2: index ke `more` / `desc` / `unique` fields (Day 52).
+const SCHEMA_FORMAT_V2: u8 = 2;
 
 /// Catalog operations (state nahi: sab kuch transaction ke zariye storage mein).
 #[derive(Debug, Clone, Copy, Default)]
@@ -73,7 +75,17 @@ impl Catalog {
 
 /// Schema ko stored bytes mein (version + JSON).
 pub fn encode_schema(schema: &TableSchema) -> Result<Vec<u8>> {
-    let mut out = vec![SCHEMA_FORMAT];
+    // v2 sirf tab jab naye index features hon: baaki schemas purane binary bhi padh sakein. Purana binary v2 par
+    // saaf error deta hai (fields chupchap ignore karke composite index kharab nahi karta).
+    let v2 = schema
+        .indexes
+        .iter()
+        .any(|ix| ix.unique || !ix.more.is_empty() || !ix.desc.is_empty());
+    let mut out = vec![if v2 {
+        SCHEMA_FORMAT_V2
+    } else {
+        SCHEMA_FORMAT_V1
+    }];
     serde_json::to_writer(&mut out, schema)
         .map_err(|e| ModelError::Decode(format!("schema encode: {e}")))?;
     Ok(out)
@@ -82,7 +94,8 @@ pub fn encode_schema(schema: &TableSchema) -> Result<Vec<u8>> {
 /// Stored bytes se schema. Anjaana version ya kharab JSON par `Decode`.
 pub fn decode_schema(bytes: &Bytes) -> Result<TableSchema> {
     match bytes.first() {
-        Some(&SCHEMA_FORMAT) => serde_json::from_slice(&bytes[1..])
+        // dono versions ka JSON ek hi struct mein: v1 mein naye fields default ho jaate hain
+        Some(&(SCHEMA_FORMAT_V1 | SCHEMA_FORMAT_V2)) => serde_json::from_slice(&bytes[1..])
             .map_err(|e| ModelError::Decode(format!("schema decode: {e}"))),
         Some(v) => Err(ModelError::Decode(format!(
             "anjaana schema format version {v}"

@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 
 use crate::datum::Datum;
+use crate::encoding::SortOrder;
 use crate::error::{ModelError, Result};
 
 /// Kis model ki table hai.
@@ -114,10 +115,39 @@ pub struct VectorColDef {
 pub struct IndexDef {
     /// Index ka naam (table mein unique).
     pub name: String,
-    /// `columns` mein indexed column ka index.
+    /// `columns` mein pehle (leading) indexed column ka index.
     pub col: usize,
     /// Key space ka id (catalog counter se).
     pub id: u32,
+    /// Composite index ke baaki columns, order mein (khaali = single column).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub more: Vec<usize>,
+    /// Har index column descending hai? (`col`, phir `more`; khaali / chhota = baaki ascending)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub desc: Vec<bool>,
+    /// Unique index: ek hi value (saare columns non-null) do rows mein nahi ho sakti.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unique: bool,
+}
+
+impl IndexDef {
+    /// Index ke saare columns (`columns` ke indices), key ke order mein.
+    pub fn columns(&self) -> Vec<usize> {
+        // leading column pehle, phir baaki
+        std::iter::once(self.col)
+            .chain(self.more.iter().copied())
+            .collect()
+    }
+
+    /// Index ke `i`-ve column ki disha.
+    pub fn order(&self, i: usize) -> SortOrder {
+        // list chhoti ho to ascending maano (purane schemas mein list hoti hi nahi)
+        if self.desc.get(i).copied().unwrap_or(false) {
+            SortOrder::Desc
+        } else {
+            SortOrder::Asc
+        }
+    }
 }
 
 /// Table / collection ka poora schema.
@@ -245,15 +275,28 @@ impl TableSchema {
         }
         let mut index_names = HashSet::new();
         for ix in &self.indexes {
-            let col = self
-                .columns
-                .get(ix.col)
-                .ok_or_else(|| invalid(format!("index `{}`: column range ke bahar", ix.name)))?;
-            if !col.ty.is_keyable() {
-                return Err(invalid(format!(
-                    "index `{}`: `{}` ka type key nahi ban sakta",
-                    ix.name, col.name
-                )));
+            // composite index mein ek column do baar nahi aa sakta
+            let mut in_index = HashSet::new();
+            for i in ix.columns() {
+                let col = self.columns.get(i).ok_or_else(|| {
+                    invalid(format!("index `{}`: column range ke bahar", ix.name))
+                })?;
+                if !col.ty.is_keyable() {
+                    return Err(invalid(format!(
+                        "index `{}`: `{}` ka type key nahi ban sakta",
+                        ix.name, col.name
+                    )));
+                }
+                if !in_index.insert(i) {
+                    return Err(invalid(format!(
+                        "index `{}`: column `{}` do baar",
+                        ix.name, col.name
+                    )));
+                }
+            }
+            // direction list columns se lambi = galat schema
+            if ix.desc.len() > ix.columns().len() {
+                return Err(invalid(format!("index `{}`: desc list lambi", ix.name)));
             }
             if !index_names.insert(ix.name.as_str()) {
                 return Err(invalid(format!("index `{}` do baar", ix.name)));
