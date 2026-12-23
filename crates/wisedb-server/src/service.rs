@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use tonic::{Request, Response, Status};
 use wisedb_exec::{ExecLimits, Executor, Session};
 use wisedb_lang::{Consistency, Language, Op};
+use wisedb_model::Durability;
 use wisedb_raft::RaftNode;
 
 use crate::cluster::ClusterBackend;
@@ -287,6 +288,16 @@ fn parse_consistency(v: i32) -> Result<Option<Consistency>, Status> {
     }
 }
 
+// Wire durability ko level mein (`None` = request ne kuch nahi maanga).
+fn parse_durability(v: i32) -> Result<Option<Durability>, Status> {
+    match pb::Durability::try_from(v) {
+        Ok(pb::Durability::Strict) => Ok(Some(Durability::Strict)),
+        Ok(pb::Durability::Async) => Ok(Some(Durability::Async)),
+        Ok(pb::Durability::Default) => Ok(None),
+        Err(_) => Err(Status::invalid_argument("anjaana durability")),
+    }
+}
+
 // Gate ki class request ke consistency field se (dekho `gate` module docs).
 fn class_of(consistency: i32) -> Class {
     if consistency == pb::Consistency::Eventual as i32 {
@@ -332,6 +343,8 @@ impl WiseDb for WiseDbService {
             Ok(pb::Consistency::Default) => None,
             Err(_) => return Err(Status::invalid_argument("anjaana consistency")),
         };
+        // Galat value cluster mode mein bhi galti hai (asar wahan nahi hota).
+        let durability = parse_durability(req.durability)?;
         if let Some(cluster) = &self.cluster {
             let resp = cluster
                 .run_text(
@@ -374,7 +387,10 @@ impl WiseDb for WiseDbService {
             // Deadline thread shuru hone se gino (queue ka waqt isme nahi).
             limits.deadline = Some(Instant::now() + timeout);
             s.limits = limits;
+            // Request ka level sirf is request ke liye.
+            s.request_durability = durability;
             let resp = run_text(&lang, &exec, &mut s, &input, consistency);
+            s.request_durability = None;
             s.limits = ExecLimits::default();
             resp
         });
@@ -474,6 +490,7 @@ impl WiseDb for WiseDbService {
             )));
         }
         let consistency = parse_consistency(req.consistency)?;
+        let durability = parse_durability(req.durability)?;
         let st = self.cfg.stream;
         // Bounded channel = backpressure (dekho `stream` module docs).
         let (tx, rx) = tokio::sync::mpsc::channel(st.buffer_chunks.max(1));
@@ -527,6 +544,7 @@ impl WiseDb for WiseDbService {
             // Streaming mein max_rows nahi (bade nateeje hi iska maqsad hain); poore stream par deadline.
             limits.deadline = Some(Instant::now() + st.timeout);
             s.limits = limits;
+            s.request_durability = durability;
             if let Some(c) = consistency {
                 let _ = exec.execute(&mut s, Op::SetConsistency(c));
             }
@@ -553,6 +571,7 @@ impl WiseDb for WiseDbService {
                     Ok(()) => {}
                 }
             }
+            s.request_durability = None;
             s.limits = ExecLimits::default();
         });
         Ok(Response::new(out))

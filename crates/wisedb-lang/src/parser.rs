@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use wisedb_model::{ColType, ColumnDef, Datum};
+use wisedb_model::{ColType, ColumnDef, Datum, Durability};
 
 use crate::error::{LangError, Result};
 use crate::language::{Command, Language, OpKind};
@@ -28,6 +28,7 @@ enum Value {
     Projection(Projection),
     Assignments(Vec<(String, Datum)>),
     Level(Consistency),
+    Durability(Durability),
 }
 
 // Match fail: kahan (token index) aur kya chahiye tha.
@@ -401,6 +402,20 @@ impl Language {
                     .collect();
                 return cur.fail(format!("consistency level ({})", all.join(" ya ")));
             }
+            SlotKind::Durability => {
+                // Language file ke words mein se jo mile.
+                for (toks, level) in &cmd.durability_levels {
+                    if self.eat_seq(cur, toks) {
+                        return Ok(Value::Durability(*level));
+                    }
+                }
+                let all: Vec<String> = cmd
+                    .durability_levels
+                    .iter()
+                    .map(|(t, _)| format!("`{}`", describe(t)))
+                    .collect();
+                return cur.fail(format!("durability level ({})", all.join(" ya ")));
+            }
         })
     }
 
@@ -608,6 +623,11 @@ impl Language {
                     model: cmd.model,
                     cols,
                     keys,
+                    // Optional slot: na likha ho to table ka apna level nahi.
+                    durability: match c.remove("durability") {
+                        Some(Value::Durability(d)) => Some(d),
+                        _ => None,
+                    },
                 }
             }
             OpKind::DropTable => Op::DropTable {
@@ -701,6 +721,10 @@ impl Language {
             OpKind::Rollback => Op::Rollback,
             OpKind::SetConsistency => match c.remove("level") {
                 Some(Value::Level(l)) => Op::SetConsistency(l),
+                _ => return Err("slot `level` nahi mila".into()),
+            },
+            OpKind::SetDurability => match c.remove("level") {
+                Some(Value::Durability(d)) => Op::SetDurability(d),
                 _ => return Err("slot `level` nahi mila".into()),
             },
             OpKind::AdminAddNode => Op::AdminAddNode {

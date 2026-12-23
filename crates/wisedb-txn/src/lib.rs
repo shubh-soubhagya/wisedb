@@ -13,6 +13,9 @@
 //!   le jaata hai. `last_committed` (naye readers ka `read_ts`) tab hi aage badhta hai jab us ts tak ke **saare** commits
 //!   durable ho chuke hon (ring buffer + atomic, `pipeline` module); ack usse pehle nahi. Isse: commit order = ts order,
 //!   koi reader aadha/chhed wala snapshot nahi dekhta.
+//! - **Durability levels (Day 40):** har commit ka ek level ([`Durability`]). `Strict` (default) ka `wait` fsync ke baad.
+//!   `Async` commit WAL buffer mein pahunchte hi "pakka" gina jaata hai; par visibility/ack prefix wahi rehta hai, isliye
+//!   uska `wait` apne se pehle ke Strict commits ke fsync ka intezaar karta hai (read-your-writes bina chhed ke).
 //! - **Write fail ho to manager poisoned (fail-stop):** ek ts ka write fail hua to uske baad ke ts durable hokar bhi
 //!   `last_committed` us ts se aage nahi badh sakte (chhed). Isliye sab aage ke `commit` `Poisoned` dete hain; process restart par
 //!   storage se sahi state aati hai (dekho `docs/decisions/0028-group-commit.md`).
@@ -37,6 +40,9 @@ use std::time::Instant;
 
 use bytes::Bytes;
 use wisedb_storage::{MvccDb, MvccEngine, StorageError, Ts, WriteBatch};
+
+/// Commit ka durability level (storage ka type; Day 40).
+pub use wisedb_storage::Durability;
 
 mod metrics;
 mod pipeline;
@@ -142,8 +148,11 @@ pub struct TxnManager {
     last_allotted: AtomicU64,
     // `upto` tak ke saare commits WAL + MemTable mein hain (fsync shayad baaki): pipelined client ka snapshot yahan tak.
     applied: Prefix,
-    // `upto` tak ke saare commits durable hain: naye readers ka `read_ts` (= `last_committed`) yahi hai.
+    // `upto` tak ke saare commits apne level ke hisaab se ack layak hain (Strict = fsync ho chuka, Async = WAL buffer mein):
+    // naye readers ka `read_ts` (= `last_committed`) yahi hai.
     durable: Prefix,
+    // `true` = jis commit ne level nahi bataya wo Async (server ka `--durability periodic`).
+    default_async: AtomicBool,
     // WAL ticket -> commit ts: append ho chuke par durable mark hona baaki. Yahi Mutex `progress` condvar ka bhi hai.
     pending: Mutex<BTreeMap<u64, u64>>,
     // Append hua, durable prefix aage badha, ya manager poison hua: intezaar karne walon ko jagao.
@@ -192,6 +201,7 @@ impl TxnManager {
             last_allotted: AtomicU64::new(last),
             applied: Prefix::new(last, window),
             durable: Prefix::new(last, window),
+            default_async: AtomicBool::new(false),
             pending: Mutex::new(BTreeMap::new()),
             progress: Condvar::new(),
             poisoned: OnceLock::new(),
@@ -202,6 +212,22 @@ impl TxnManager {
             waiting: AtomicU64::new(0),
             before_write_hook: Mutex::new(None),
         }))
+    }
+
+    /// Jab session ya table kuch na bataye tab ka level. Default `Strict`; `Async` = poore DB par periodic fsync
+    /// (Cassandra ke `periodic` jaisa). Saaf-saaf `Strict` maangne wale session/table phir bhi `Strict` hi rehte hain.
+    pub fn set_default_durability(&self, durability: Durability) {
+        self.default_async
+            .store(durability == Durability::Async, Ordering::SeqCst);
+    }
+
+    /// Abhi ka default level.
+    pub fn default_durability(&self) -> Durability {
+        if self.default_async.load(Ordering::SeqCst) {
+            Durability::Async
+        } else {
+            Durability::Strict
+        }
     }
 
     /// Naya transaction shuru karta hai. Snapshot = ab tak ke saare committed writes.
@@ -248,6 +274,9 @@ impl TxnManager {
             deadline: None,
             write_bytes: 0,
             max_write_bytes: None,
+            requested: None,
+            table_level: None,
+            unlabelled_write: false,
         }
     }
 
@@ -306,10 +335,18 @@ impl TxnManager {
     }
 
     // Commit `ts` ka batch WAL mein `ticket` par pahunch gaya: applied mark karo aur durable hone ki line mein daalo.
-    fn register(&self, ticket: u64, ts: u64) {
+    fn register(&self, ticket: u64, ts: u64, durability: Durability) {
         self.applied.mark(ts);
         let mut pending = lock(&self.pending);
-        pending.insert(ticket, ts);
+        match durability {
+            // Fsync ke baad hi ack layak: ticket ki line mein.
+            Durability::Strict => {
+                pending.insert(ticket, ts);
+            }
+            // WAL buffer mein pahunchna hi kaafi: abhi mark. (Prefix niyam ab bhi laagu: chhota Strict ts baaki ho to
+            // `upto` wahin ruka rahega.)
+            Durability::Async => self.durable.mark(ts),
+        }
         self.progress.notify_all();
         drop(pending);
         // Fsync is beech kisi aur ne kar diya ho (ya mode fsync wala hai hi nahi) to abhi mark kar do.
@@ -517,6 +554,12 @@ pub struct Txn {
     write_bytes: usize,
     // Write set ki seema (None = koi seema nahi).
     max_write_bytes: Option<usize>,
+    // Session/request ka maanga durability level.
+    requested: Option<Durability>,
+    // Likhi gayi tables ke saaf-saaf bataye levels mein sabse strict.
+    table_level: Option<Durability>,
+    // Koi aisi write hui jiski table ne level nahi bataya.
+    unlabelled_write: bool,
 }
 
 // Scan kitne items ke baad ek baar deadline dekhe (har item par `Instant::now()` mehnga hai).
@@ -581,6 +624,35 @@ impl Txn {
         self.writes.get(key).map_or(0, |v| {
             key.len() + v.as_ref().map_or(0, Bytes::len) + WRITE_OVERHEAD
         })
+    }
+
+    /// Is commit ke liye client (session ya request) ka maanga level; `None` = kuch nahi bataya.
+    pub fn set_durability(&mut self, durability: Option<Durability>) {
+        self.requested = durability;
+    }
+
+    /// Likhne wali layer batati hai: is transaction ne ek table likhi jiska apna level `table` hai (`None` = table ne
+    /// kuch nahi bataya, jaise purane schema ya raw key-value).
+    pub fn note_table_durability(&mut self, table: Option<Durability>) {
+        match table {
+            // `max`: kai tables mein se sabse strict.
+            Some(level) => self.table_level = self.table_level.max(Some(level)),
+            None => self.unlabelled_write = true,
+        }
+    }
+
+    /// Commit kis level par hoga: client ke level aur likhi gayi tables ke levels mein se **sabse strict**.
+    ///
+    /// Jis table ka apna level nahi wo client ke level (na ho to manager ke default) par chalti hai; isliye session
+    /// `Async` sirf wahan strict banta hai jahan table ne saaf `Strict` kaha.
+    pub fn durability(&self) -> Durability {
+        let default = self.manager.default_durability();
+        // Client ne na bataya ho to bina-level wali writes default maangti hain.
+        let base = self
+            .requested
+            .or_else(|| self.unlabelled_write.then_some(default));
+        // `None < Some(Async) < Some(Strict)`, to `max` hi "sabse strict" hai.
+        self.table_level.max(base).unwrap_or(default)
     }
 
     /// Is transaction ka snapshot ts.
@@ -701,6 +773,8 @@ impl Txn {
         let started = Instant::now();
         let manager = Arc::clone(&self.manager);
         let read_ts = self.read_ts.0;
+        // Level ab tay: iske baad writes nahi badalte.
+        let durability = self.durability();
         // Ab `Drop` dobara finish na kare; neeche har raaste par `finish` khud bulate hain.
         self.finished = true;
 
@@ -784,11 +858,13 @@ impl Txn {
                 "nakli write failure (test)",
             )))
         } else {
-            manager.engine.write_batch_at_deferred(batch, Ts(commit_ts))
+            manager
+                .engine
+                .write_batch_at_deferred_with(batch, Ts(commit_ts), durability)
         };
         match wrote {
             Ok(ticket) => {
-                manager.register(ticket, commit_ts);
+                manager.register(ticket, commit_ts, durability);
                 Ok(CommitHandle {
                     manager,
                     ts: Ts(commit_ts),

@@ -75,6 +75,7 @@ fn option_and_stats_shapes_are_frozen() {
         l0_slowdown_micros: 0,
         compaction_rate_bytes: 0,
         max_manifest_bytes: 0,
+        async_sync_ms: 1,
     };
     assert!(options.validate().is_ok());
     let _: fn(&str) -> Result<DbOptions> = DbOptions::from_toml_str;
@@ -110,6 +111,10 @@ fn option_and_stats_shapes_are_frozen() {
         compaction_bytes: _,
         compaction_throttle_micros: _,
         manifest_rewrites: _,
+        strict_writes: _,
+        async_writes: _,
+        async_lag_ms: _,
+        async_lag_max_ms: _,
     } = MetricsSnapshot::default();
 }
 

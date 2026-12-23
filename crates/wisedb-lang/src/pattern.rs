@@ -31,6 +31,8 @@ pub enum SlotKind {
     Assignments,
     /// Consistency level ka word.
     Level,
+    /// Durability level ka word (Day 40).
+    Durability,
 }
 
 impl SlotKind {
@@ -47,6 +49,7 @@ impl SlotKind {
             "projection" => Self::Projection,
             "assignments" => Self::Assignments,
             "level" => Self::Level,
+            "durability" => Self::Durability,
             _ => return None,
         })
     }

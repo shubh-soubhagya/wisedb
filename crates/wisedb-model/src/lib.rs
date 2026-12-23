@@ -30,3 +30,5 @@ pub use schema::{
     ColType, ColumnDef, DataModel, HnswSettings, IndexDef, Metric, TableSchema, VectorColDef,
 };
 pub use store::{Keyed, ModelStore, VectorHit, WideRow};
+/// Commit / table ka durability level (Day 40).
+pub use wisedb_storage::Durability;

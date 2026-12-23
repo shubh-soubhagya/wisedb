@@ -17,6 +17,7 @@
 //! l0_slowdown_micros = 1000
 //! compaction_rate_bytes = 0        # bytes/sec, 0 = koi limit nahi
 //! max_manifest_bytes = 4194304     # 0 = rewrite band
+//! async_sync_ms = 10               # Async writes kitni der mein fsync hon
 //! sync_mode = "every_write"        # ya "os_decides", ya { every_n = 1000 }
 //!
 //! [sstable]
@@ -74,6 +75,10 @@ impl DbOptions {
             return Err(invalid(
                 "l0_stop_trigger l0_slowdown_trigger se chhota nahi ho sakta",
             ));
+        }
+        // 0 = syncer bina ruke ghoomta; ek ghante se bada = "Async" ka matlab hi nahi bachta.
+        if !(1..=3_600_000).contains(&self.async_sync_ms) {
+            return Err(invalid("async_sync_ms 1 se 3600000 ke beech hona chahiye"));
         }
         // Bahut chhota block har entry ko apna block bana deta hai; bahut bada ek lookup mein MBs padhwata hai.
         if !(64..=16 * 1024 * 1024).contains(&self.sstable.block_size) {

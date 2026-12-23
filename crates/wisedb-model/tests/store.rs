@@ -25,6 +25,7 @@ fn col(name: &str, ty: ColType, nullable: bool) -> ColumnDef {
 
 fn base(name: &str, model: DataModel) -> TableSchema {
     TableSchema {
+        durability: None,
         id: 0,
         name: name.into(),
         model,

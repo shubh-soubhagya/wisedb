@@ -259,7 +259,9 @@ impl Executor {
                 Ok(QueryResult::Ok)
             }
             Op::Commit => {
-                let txn = session.txn.take().ok_or(ExecError::NoTransaction)?;
+                let mut txn = session.txn.take().ok_or(ExecError::NoTransaction)?;
+                // Commit ke waqt jo level laagu hai wahi (statement ke beech badla ho to aakhri).
+                txn.set_durability(session.requested_durability());
                 // Write set commit ke poora hone tak RAM mein hai: reservation uske baad chhodo.
                 let held = session.txn_mem.take();
                 self.commit(txn, pipeline)?;
@@ -277,6 +279,10 @@ impl Executor {
             }
             Op::SetConsistency(level) => {
                 session.consistency = Some(level);
+                Ok(QueryResult::Ok)
+            }
+            Op::SetDurability(level) => {
+                session.durability = Some(level);
                 Ok(QueryResult::Ok)
             }
             op => {
@@ -312,6 +318,7 @@ impl Executor {
                 txn.set_deadline(limits.deadline);
                 txn.set_max_write_bytes(limits.max_txn_bytes);
                 let out = self.run(&mut txn, op, &mut work)?;
+                txn.set_durability(session.requested_durability());
                 // Commit se PEHLE: bade nateeje wala statement kuch likhta bhi nahi.
                 check_rows(&out, limits.max_rows)?;
                 let mut held = Reservation::new(Arc::clone(&self.memory), Component::TxnBuffers);
@@ -344,6 +351,7 @@ impl Executor {
                     | Op::Commit
                     | Op::Rollback
                     | Op::SetConsistency(_)
+                    | Op::SetDurability(_)
                     | Op::AdminAddNode { .. }
                     | Op::AdminRemoveNode { .. }
                     | Op::AdminStatus
@@ -389,8 +397,10 @@ impl Executor {
                 model,
                 cols,
                 keys,
+                durability,
             } => {
-                let schema = self.build_schema(name, model, cols, &keys)?;
+                let mut schema = self.build_schema(name, model, cols, &keys)?;
+                schema.durability = durability;
                 txn.create_table(schema)?;
                 Ok(QueryResult::Ok)
             }
@@ -460,10 +470,12 @@ impl Executor {
             Op::GetKv { key } => Ok(QueryResult::Value(txn.kv_get(&key)?)),
             // Atomic batch ke andar bhi chal sakta hai (sirf padhta hai).
             Op::ShowMemory => Ok(self.memory_rows()),
-            // Ye chaaron `execute` mein pehle hi sambhal liye jaate hain.
-            Op::Begin | Op::Commit | Op::Rollback | Op::SetConsistency(_) => {
-                Err(ExecError::Unsupported("control op run() mein".into()))
-            }
+            // Ye sab `execute` mein pehle hi sambhal liye jaate hain.
+            Op::Begin
+            | Op::Commit
+            | Op::Rollback
+            | Op::SetConsistency(_)
+            | Op::SetDurability(_) => Err(ExecError::Unsupported("control op run() mein".into())),
             // Admin ops cluster server (Raft node) ka kaam hain; akela executor unhe nahi chala sakta.
             Op::AdminAddNode { .. } | Op::AdminRemoveNode { .. } | Op::AdminStatus => Err(
                 ExecError::Unsupported("admin command sirf cluster mode mein chalta hai".into()),
@@ -521,6 +533,8 @@ impl Executor {
             vector_cols,
             indexes: vec![],
             clustering_desc,
+            // Caller (`CreateTable`) bharta hai.
+            durability: None,
         })
     }
 

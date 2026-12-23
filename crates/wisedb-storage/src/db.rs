@@ -52,7 +52,7 @@ use crate::metrics::{Metrics, MetricsSnapshot};
 use crate::rate_limiter::RateLimiter;
 use crate::sstable::{write_memtable_with, SsTableBuilder, SsTableOptions};
 use crate::sstable_reader::SsTable;
-use crate::wal::{encode_record, replay_prefix, SyncMode, Wal, WalRecord};
+use crate::wal::{encode_record, replay_prefix, Durability, SyncMode, Wal, WalRecord};
 
 /// Directory lock file ka naam.
 const LOCK_FILE: &str = "LOCK";
@@ -62,6 +62,8 @@ const WAIT_SLICE: Duration = Duration::from_millis(200);
 const FLUSH_IDLE: Duration = Duration::from_millis(500);
 /// Compaction thread bina signal ke bhi itni der mein ek baar dekhta hai.
 const COMPACT_IDLE: Duration = Duration::from_secs(1);
+/// Async writes ka bina-fsync buffer itne bytes paar kare to likhne wala khud sync karwata hai (memory ki seema).
+const ASYNC_BUFFER_LIMIT: usize = 4 * 1024 * 1024;
 
 /// Db ki settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
@@ -100,6 +102,9 @@ pub struct DbOptions {
     pub compaction_rate_bytes: u64,
     /// Manifest is size se bada ho to naya likha jaata hai. Default 4 MiB; 0 = band.
     pub max_manifest_bytes: u64,
+    /// `Durability::Async` writes ko background thread itne milliseconds ke andar fsync karta hai. Default 10. Crash mein
+    /// lagbhag itni der ke Async writes ja sakte hain. Sirf `SyncMode::EveryWrite` mein maayne rakhta hai.
+    pub async_sync_ms: u64,
 }
 
 impl DbOptions {
@@ -130,6 +135,7 @@ impl Default for DbOptions {
             l0_slowdown_micros: 1000,
             compaction_rate_bytes: 0,
             max_manifest_bytes: 4 * 1024 * 1024,
+            async_sync_ms: 10,
         }
     }
 }
@@ -236,6 +242,11 @@ struct Group {
     sync_calls: u64,
     // Sync fail hua to wajah (sticky: fsync error ke baad data par bharosa nahi).
     err: Option<String>,
+    // `pending` mein abhi padi sabse purani Async write ka waqt (`None` = koi Async write fsync ka intezaar nahi kar rahi).
+    // Background syncer isi se apni deadline nikalta hai, aur lag metric bhi.
+    async_since: Option<Instant>,
+    // Ab tak ka sabse bada "Async append -> fsync poora" antar, milliseconds.
+    async_lag_max_ms: u64,
 }
 
 // Saare threads (writers, readers, flusher) ki saanjhi cheezein.
@@ -500,9 +511,10 @@ impl Inner {
     }
 
     // Ek record likho aur (EveryWrite mein) durable hone tak ruko.
-    fn write(&self, record: &WalRecord) -> Result<()> {
-        let seq = self.append(record)?;
-        if self.options.sync_mode == SyncMode::EveryWrite {
+    fn write(&self, record: &WalRecord, durability: Durability) -> Result<()> {
+        let seq = self.append(record, durability)?;
+        // Sirf Strict write fsync ka intezaar karti hai; Async ko background syncer pakka karega.
+        if durability == Durability::Strict && self.options.sync_mode == SyncMode::EveryWrite {
             self.wait_durable(seq)?;
         }
         Ok(())
@@ -510,7 +522,7 @@ impl Inner {
 
     // Append hissa: backpressure -> WAL -> MemTable -> (bhar gaya to) rotate. EveryWrite mein fsync ka intezaar NAHI:
     // lautaya hua `seq` `wait_durable` ko do (commit pipeline isi se kai commits ek fsync mein daalta hai).
-    fn append(&self, record: &WalRecord) -> Result<u64> {
+    fn append(&self, record: &WalRecord, durability: Durability) -> Result<u64> {
         self.slow_down_if_needed();
         let mut ws = self.lock_write()?;
         // Flush ya compaction bahut peeche ho to yahin ruko, warna memory / L0 badhte jaayenge.
@@ -540,6 +552,8 @@ impl Inner {
         // EveryWrite mein sync yahan nahi: lock chhodne ke baad group commit mein (kai writers ek sync baantte hain).
         let group_commit = self.options.sync_mode == SyncMode::EveryWrite;
         let seq = ws.next_seq + 1;
+        // Async write ne buffer seema paar kar di: lock chhodne ke baad khud sync karwana hai.
+        let mut buffer_full = false;
         if group_commit {
             // Sirf encode + buffer mein; file mein likhna aur sync leader ka kaam hai. Pehle ka koi sticky error ho
             // to yahin (MemTable chhue bina) Err.
@@ -550,12 +564,25 @@ impl Inner {
             }
             g.pending.extend_from_slice(&bytes);
             g.appended = seq;
+            if durability == Durability::Async {
+                // Pehli bina-fsync Async write: syncer so raha ho to jagao, uski deadline yahin se shuru.
+                if g.async_since.is_none() {
+                    g.async_since = Some(Instant::now());
+                    self.group_cv.notify_all();
+                }
+                buffer_full = g.pending.len() >= ASYNC_BUFFER_LIMIT;
+            }
             drop(g);
             ws.group_bytes += bytes.len() as u64;
         } else {
             ws.wal.append(record)?;
         }
         ws.next_seq = seq;
+        // Level ke hisaab se ginti (metrics).
+        Metrics::inc(match durability {
+            Durability::Strict => &self.ctx.metrics.strict_writes,
+            Durability::Async => &self.ctx.metrics.async_writes,
+        });
         ws.first_write.get_or_insert_with(Instant::now);
         // Hum `write` lock pakde hain, isliye jo MemTable abhi active hai wahi rotation tak active rahega.
         let state = self.snapshot();
@@ -575,6 +602,10 @@ impl Inner {
         }
         // Lock chhodo (doosre writers likh sakein); durable hone ka intezaar caller ka kaam hai.
         drop(ws);
+        // Backpressure: disk se tez Async writers RAM ko bina seema na bharein.
+        if buffer_full {
+            self.wait_durable(seq)?;
+        }
         Ok(seq)
     }
 
@@ -612,6 +643,8 @@ impl Inner {
     // hota hai, to doosre writers agle batch mein daalte rehte hain. Error sticky `g.err` mein jaata hai.
     fn lead<'a>(&'a self, mut g: MutexGuard<'a, Group>) -> MutexGuard<'a, Group> {
         g.syncing = true;
+        // Is batch ki Async writes ab leader ke zimme; aage aane wali nayi `async_since` banayengi.
+        let async_since = g.async_since.take();
         let batch = std::mem::take(&mut g.pending);
         let target = g.appended;
         let handle = Arc::clone(&g.handle);
@@ -625,7 +658,14 @@ impl Inner {
         g.syncing = false;
         g.sync_calls += 1;
         match result {
-            Ok(()) => g.synced = g.synced.max(target),
+            Ok(()) => {
+                g.synced = g.synced.max(target);
+                // Sabse purani Async write ko disk tak pahunchne mein kitna laga.
+                if let Some(since) = async_since {
+                    let lag = since.elapsed().as_millis() as u64;
+                    g.async_lag_max_ms = g.async_lag_max_ms.max(lag);
+                }
+            }
             Err(e) => {
                 let err = StorageError::Io(e);
                 g.err = Some(err.to_string());
@@ -634,6 +674,38 @@ impl Inner {
         }
         self.group_cv.notify_all();
         g
+    }
+
+    // `wisedb-walsync` ka loop: koi Async write padi ho to use `async_sync_ms` ke andar fsync karwao. Strict writes ka
+    // leader beech mein sync kar de to Async bhi saath chali jaati hain (WAL ek hi sequence hai), tab yahan kaam nahi.
+    fn syncer_loop(&self) {
+        let interval = Duration::from_millis(self.options.async_sync_ms);
+        let mut g = self.lock_group();
+        while !self.shutdown.load(Ordering::SeqCst) {
+            // Disk error sticky hai: aage sync karne ka matlab nahi.
+            if g.err.is_some() {
+                return;
+            }
+            let Some(since) = g.async_since else {
+                // Kuch pending nahi: pehli Async write ya shutdown ka signal (ya timeout) aane tak so jao.
+                g = self.wait_group(g);
+                continue;
+            };
+            let left = interval.saturating_sub(since.elapsed());
+            if !left.is_zero() {
+                // Window abhi baaki: is beech aur writes isi batch mein judti hain.
+                g = self
+                    .group_cv
+                    .wait_timeout(g, left.min(WAIT_SLICE))
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+            } else if g.syncing {
+                // Koi leader pehle se chal raha hai: uske khatam hone ka intezaar.
+                g = self.wait_group(g);
+            } else {
+                g = self.lead(g);
+            }
+        }
     }
 
     // Abhi tak ke saare records disk par pakke karo (caller `write` lock pakde hai, to naye records nahi aa rahe).
@@ -1321,6 +1393,8 @@ impl Db {
                 sync_calls: 0,
                 handle: Arc::new(wal.clone_file()?),
                 err: None,
+                async_since: None,
+                async_lag_max_ms: 0,
             }),
             group_cv: Condvar::new(),
             write: Mutex::new(WriteState {
@@ -1360,6 +1434,14 @@ impl Db {
             "wisedb-flush".into(),
             Inner::flusher_loop,
         )?);
+        // Background fsync sirf group-commit mode mein chahiye (baaki modes ka apna sync niyam hai).
+        if options.sync_mode == SyncMode::EveryWrite {
+            db.workers.push(spawn_worker(
+                &db.inner,
+                "wisedb-walsync".into(),
+                Inner::syncer_loop,
+            )?);
+        }
         for n in 1..=options.compaction_threads {
             db.workers.push(spawn_worker(
                 &db.inner,
@@ -1409,13 +1491,34 @@ impl Db {
     /// [`Db::wait_durable`] ko do. Tab tak data MemTable mein (padha ja sakta hai) hai par disk par pakka NAHI: caller use
     /// ack na kare. Khaali batch par ticket `0` (hamesha durable).
     pub fn write_batch_deferred(&self, batch: WriteBatch) -> Result<u64> {
+        self.write_batch_deferred_with(batch, Durability::Strict)
+    }
+
+    /// `write_batch_deferred`, durability level ke saath. `Async` ticket ka `wait_durable` zaroori nahi: background
+    /// thread use `async_sync_ms` ke andar fsync karta hai.
+    pub fn write_batch_deferred_with(
+        &self,
+        batch: WriteBatch,
+        durability: Durability,
+    ) -> Result<u64> {
         // Khaali batch: kuch likhna nahi, to intezaar bhi nahi.
         if batch.is_empty() {
             return Ok(0);
         }
         Metrics::inc(&self.inner.ctx.metrics.batches);
         Metrics::add(&self.inner.ctx.metrics.batch_ops, batch.len() as u64);
-        self.inner.append(&WalRecord::Batch(batch))
+        self.inner.append(&WalRecord::Batch(batch), durability)
+    }
+
+    /// `write_batch` jaisa, apne durability level ke saath: `Strict` fsync tak rukta hai, `Async` turant lautta hai.
+    pub fn write_batch_with(&self, batch: WriteBatch, durability: Durability) -> Result<()> {
+        // Khaali batch par WAL mein record likhna bekaar hai.
+        if batch.is_empty() {
+            return Ok(());
+        }
+        Metrics::inc(&self.inner.ctx.metrics.batches);
+        Metrics::add(&self.inner.ctx.metrics.batch_ops, batch.len() as u64);
+        self.inner.write(&WalRecord::Batch(batch), durability)
     }
 
     /// `ticket` tak ke saare records disk par pakke hone tak ruko (zaroorat ho to khud fsync leader bano; ek fsync tab
@@ -1484,7 +1587,13 @@ impl Db {
             snapshot.block_cache_hits = cache.hits();
             snapshot.block_cache_misses = cache.misses();
         }
-        snapshot.group_syncs = self.inner.lock_group().sync_calls;
+        let g = self.inner.lock_group();
+        snapshot.group_syncs = g.sync_calls;
+        // Abhi ka lag: sabse purani bina-fsync Async write ki umar.
+        snapshot.async_lag_ms = g
+            .async_since
+            .map_or(0, |since| since.elapsed().as_millis() as u64);
+        snapshot.async_lag_max_ms = g.async_lag_max_ms;
         snapshot
     }
 
@@ -1535,8 +1644,18 @@ impl Drop for Db {
         self.inner.shutdown.store(true, Ordering::SeqCst);
         self.inner.notify_flusher();
         self.inner.notify_compactors();
+        // Syncer ko bhi jagao (lock ke andar notify, warna "check ke baad, wait se pehle" wala signal kho sakta).
+        {
+            let _g = self.inner.lock_group();
+            self.inner.group_cv.notify_all();
+        }
         for handle in self.workers.drain(..) {
             let _ = handle.join();
+        }
+        // Saaf band hote waqt bache hue Async records disk par: sirf crash mein hi wo kho sakte hain.
+        let g = self.inner.lock_group();
+        if !g.pending.is_empty() && g.err.is_none() {
+            drop(self.inner.lead(g));
         }
     }
 }
@@ -1544,7 +1663,8 @@ impl Drop for Db {
 impl Engine for Db {
     fn put(&self, key: Key, value: Value) -> Result<()> {
         Metrics::inc(&self.inner.ctx.metrics.puts);
-        self.inner.write(&WalRecord::Put { key, value })
+        self.inner
+            .write(&WalRecord::Put { key, value }, Durability::Strict)
     }
 
     fn get(&self, key: &[u8]) -> Result<Option<Value>> {
@@ -1563,7 +1683,8 @@ impl Engine for Db {
 
     fn delete(&self, key: Key) -> Result<()> {
         Metrics::inc(&self.inner.ctx.metrics.deletes);
-        self.inner.write(&WalRecord::Delete { key })
+        self.inner
+            .write(&WalRecord::Delete { key }, Durability::Strict)
     }
 
     fn scan(&self, start: &[u8], end: &[u8]) -> Result<ScanIter<'_>> {
@@ -1608,6 +1729,7 @@ impl Engine for Db {
         }
         Metrics::inc(&self.inner.ctx.metrics.batches);
         Metrics::add(&self.inner.ctx.metrics.batch_ops, batch.len() as u64);
-        self.inner.write(&WalRecord::Batch(batch))
+        self.inner
+            .write(&WalRecord::Batch(batch), Durability::Strict)
     }
 }

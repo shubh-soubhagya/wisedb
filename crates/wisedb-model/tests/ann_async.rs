@@ -23,6 +23,7 @@ fn create(db: &Arc<ModelDb>) -> TableSchema {
     let mut t = db.begin();
     let s = t
         .create_table(TableSchema {
+            durability: None,
             id: 0,
             name: "items".into(),
             model: DataModel::Relational,

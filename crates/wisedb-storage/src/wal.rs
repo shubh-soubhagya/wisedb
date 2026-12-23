@@ -83,6 +83,33 @@ pub enum SyncMode {
     OsDecides,
 }
 
+/// Ek write batch ka durability level (Day 40): ack se pehle kitna pakka hona chahiye.
+///
+/// Order jaan-boojh kar `Async < Strict` hai: kai levels mein se "sabse strict" = `max`.
+/// Sirf `SyncMode::EveryWrite` (group commit) mein farq padta hai; baaki modes mein ack waise bhi fsync par nahi tika.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum Durability {
+    /// Ack WAL buffer mein pahunchte hi; background thread `async_sync_ms` ke andar fsync karta hai. Crash mein aakhri
+    /// window ke writes ja sakte hain.
+    Async,
+    /// Ack fsync ke baad (default). Ack hua to disk par hai.
+    #[default]
+    Strict,
+}
+
 /// `encode_record`/`decode_record` ke beech ka naap: `usize` length ko `u32` mein badalna.
 fn len_u32(n: usize) -> Result<u32> {
     // 4 GiB se bada key/value format mein samaa hi nahi sakta, isliye saaf error do.
