@@ -35,6 +35,7 @@ fn base(name: &str, model: DataModel) -> TableSchema {
         vector_cols: vec![],
         indexes: vec![],
         clustering_desc: vec![],
+        conflict_mode: Default::default(),
     }
 }
 
@@ -61,6 +62,7 @@ fn events() -> TableSchema {
         partition_key: vec![0],
         clustering_key: vec![1],
         clustering_desc: vec![true], // latest pehle
+        conflict_mode: Default::default(),
         ..base("events", DataModel::WideColumn)
     }
 }

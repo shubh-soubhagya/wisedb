@@ -15,13 +15,21 @@
 //!
 //! # Value
 //! Pehla byte tag: `1` = Put (baaki bytes value), `0` = Delete (MVCC tombstone, ye ek asli version hai
-//! jo purane versions ko us ts ke baad chhupata hai).
+//! jo purane versions ko us ts ke baad chhupata hai), `2` = **Merge** (Day 41).
+//!
+//! # Merge version (format version 1)
+//! `[2][1][count u32 LE] ([len u32 LE][operand])*`. Operand opaque bytes hain; unka matlab upar ki layer ka
+//! [`MergeOperator`] jaanta hai. Padhne par: sabse naye merge versions se neeche pehle Put tak jao (base), phir
+//! operands **purane se naye** order mein lagao. Base na ho (key kabhi bani nahi / delete ho chuki) to merge ka koi
+//! asar nahi. Purane data mein sirf tag 0/1 the, wo waise hi padhe jaate hain.
+//!
+//! Lambi chain read ko mehenga na kare isliye likhte waqt [`MAX_SUCCESSIVE_MERGES`] par poori value (Put) likh di jaati hai.
 //!
 //! # Seemayein
 //! Purane versions abhi kabhi nahi hatte (compaction version-unaware hai). Garbage collection Day 11 mein, watermark ke saath.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
 
@@ -40,6 +48,25 @@ pub struct Ts(pub u64);
 const TAG_DELETE: u8 = 0;
 /// Value ka tag: asli value.
 const TAG_PUT: u8 = 1;
+/// Value ka tag: merge operands.
+const TAG_MERGE: u8 = 2;
+/// Merge version ke andar ka format version.
+const MERGE_FORMAT: u8 = 1;
+/// Ek key par itne lagataar merge versions ke baad agla write operand ki jagah poori (folded) value likhta hai, taaki
+/// read kabhi isse zyada versions na chale.
+pub const MAX_SUCCESSIVE_MERGES: usize = 16;
+
+/// Merge operand ko value par lagane ka niyam, upar ki layer deti hai (storage ko row format nahi pata).
+///
+/// **Deterministic** hona zaroori: wahi base + wahi operand = wahi nateeja (replay, compaction, cluster).
+pub trait MergeOperator: Send + Sync {
+    /// `base` par `operand` lagakar nayi value.
+    fn apply(&self, base: &[u8], operand: &[u8]) -> Result<Vec<u8>>;
+}
+
+// Registered operator (na ho to merge padhna error).
+type Merger = Arc<OnceLock<Arc<dyn MergeOperator>>>;
+
 /// Key ke aakhir mein ts ke bytes.
 const TS_LEN: usize = 8;
 
@@ -144,12 +171,68 @@ fn decode_value(stored: &Bytes) -> Result<Option<Value>> {
     }
 }
 
+// Operands ko merge version ki stored value mein.
+fn encode_merge(operands: &[Bytes]) -> Result<Bytes> {
+    let too_big = |_| StorageError::Corruption("merge operand bahut bada".into());
+    let mut out = vec![TAG_MERGE, MERGE_FORMAT];
+    out.extend_from_slice(
+        &u32::try_from(operands.len())
+            .map_err(too_big)?
+            .to_le_bytes(),
+    );
+    for op in operands {
+        out.extend_from_slice(&u32::try_from(op.len()).map_err(too_big)?.to_le_bytes());
+        out.extend_from_slice(op);
+    }
+    Ok(Bytes::from(out))
+}
+
+// Merge version ki stored value se operands (likhe hue order mein).
+fn decode_merge(stored: &Bytes) -> Result<Vec<Bytes>> {
+    let bad = || StorageError::Corruption("merge version ka format galat".into());
+    // Byte 0 tag hai (caller dekh chuka); byte 1 format version.
+    if stored.get(1) != Some(&MERGE_FORMAT) {
+        return Err(bad());
+    }
+    let mut r = crate::codec::Reader::new(&stored[2..]);
+    let count = r.u32()?;
+    let mut out = Vec::new();
+    for _ in 0..count {
+        out.push(r.bytes()?);
+    }
+    if !r.is_done() {
+        return Err(bad());
+    }
+    Ok(out)
+}
+
+// `versions` = merge versions ke operands, **naye pehle** (scan ka order). `base` par purane se naye lagao.
+fn fold(merger: &Merger, base: Value, versions: &[Vec<Bytes>]) -> Result<Value> {
+    let op = merger.get().ok_or_else(|| {
+        StorageError::Corruption("merge version mila par MergeOperator set nahi".into())
+    })?;
+    let mut value = base;
+    // Sabse purana version pehle; ek version ke andar likhne ka order.
+    for operand in versions.iter().rev().flatten() {
+        value = Bytes::from(op.apply(&value, operand)?);
+    }
+    Ok(value)
+}
+
+// Ek key ki `ts` par dikhti chain: merge versions (naye pehle) aur unke neeche ka base.
+struct Chain {
+    merges: Vec<Vec<Bytes>>,
+    base: Option<Value>,
+}
+
 /// `Db` ke upar multi-version layer.
 pub struct MvccDb {
     db: Db,
     // GC watermark: is ts se purane, ab kisi ko na dikhne wale versions compaction hata sakti hai.
     // 0 (default) = kuch nahi hatta. Transaction layer ise chalte transactions ke hisaab se badhati hai.
     watermark: Arc<AtomicU64>,
+    // Merge operator (compaction filter ke saath shared; baad mein register hota hai).
+    merger: Merger,
 }
 
 impl std::fmt::Debug for MvccDb {
@@ -162,11 +245,79 @@ impl MvccDb {
     /// Ek khule `Db` ko MVCC wrapper deta hai. Us `Db` mein sirf MVCC keys honi chahiye.
     pub fn new(db: Db) -> Self {
         let watermark = Arc::new(AtomicU64::new(0));
+        let merger: Merger = Arc::default();
         // Compaction ko MVCC ka niyam sikhao.
         db.set_compaction_filter(Arc::new(MvccGc {
             watermark: Arc::clone(&watermark),
+            merger: Arc::clone(&merger),
         }));
-        Self { db, watermark }
+        Self {
+            db,
+            watermark,
+            merger,
+        }
+    }
+
+    /// Merge operator register karo (ek hi baar asar; dobara bulana chup-chaap ignore). Jab tak na ho, merge versions
+    /// padhe nahi ja sakte aur compaction unhe fold nahi karti.
+    pub fn set_merge_operator(&self, operator: Arc<dyn MergeOperator>) {
+        let _ = self.merger.set(operator);
+    }
+
+    /// `base` par `operands` (likhne ke order mein) lagao: transaction ke apne pending merges padhne ke liye.
+    pub fn apply_merge(&self, base: Value, operands: &[Bytes]) -> Result<Value> {
+        fold(&self.merger, base, std::slice::from_ref(&operands.to_vec()))
+    }
+
+    // `ts <= read_ts` wale versions naye se purane: merge jama karo, pehle Put/Delete par ruko.
+    fn chain(&self, key: &[u8], read_ts: Ts) -> Result<Chain> {
+        // Scan lazy hai: sirf utne versions padhe jaate hain jitne chahiye. Range is key ke versions tak seemit.
+        let start = encode_key(key, read_ts);
+        let end = after_versions(key);
+        let mut merges = Vec::new();
+        for item in self.db.scan(&start, &end)? {
+            let stored = item?.1;
+            if stored.first() == Some(&TAG_MERGE) {
+                merges.push(decode_merge(&stored)?);
+                continue;
+            }
+            return Ok(Chain {
+                merges,
+                base: decode_value(&stored)?,
+            });
+        }
+        Ok(Chain { merges, base: None })
+    }
+
+    /// `batch` aur `merges` (key, operands) ek hi `commit_ts` par, ek atomic record mein, fsync ka intezaar kiye bina.
+    ///
+    /// **Zimmedari caller ki:** `commit_ts` se chhote saare commits pehle hi append ho chuke hon (warna materialize
+    /// hote waqt koi operand chhoot sakta hai, aur compaction base ke bina fold kar sakti hai).
+    pub fn write_merge_batch_deferred(
+        &self,
+        batch: WriteBatch,
+        merges: &[(Bytes, Vec<Bytes>)],
+        commit_ts: Ts,
+    ) -> Result<u64> {
+        let mut out = versioned(&batch, commit_ts);
+        for (key, operands) in merges {
+            let chain = self.chain(key, Ts(commit_ts.0.saturating_sub(1)))?;
+            // Base hi nahi (row delete ho chuki): merge ka koi asar nahi, kuch likhne ki zaroorat nahi.
+            let Some(base) = chain.base else { continue };
+            let stored = if chain.merges.len() + 1 >= MAX_SUCCESSIVE_MERGES {
+                // Chain lambi ho gayi: poori value likho taaki agle reads chhote rahein.
+                let value = fold(&self.merger, base, &chain.merges)?;
+                let value = self.apply_merge(value, operands)?;
+                encode_put(&value)
+            } else {
+                encode_merge(operands)?
+            };
+            out.put(Bytes::from(encode_key(key, commit_ts)), stored);
+        }
+        if out.is_empty() {
+            return Ok(0);
+        }
+        self.db.write_batch_deferred(out)
     }
 
     /// GC watermark set karta hai: `ts <= watermark` par har key ka sirf sabse naya version (aur wo bhi
@@ -230,14 +381,14 @@ fn versioned(batch: &WriteBatch, commit_ts: Ts) -> WriteBatch {
 
 impl MvccEngine for MvccDb {
     fn get_at(&self, key: &[u8], read_ts: Ts) -> Result<Option<Value>> {
-        // `key` ke versions mein se `ts <= read_ts` wala sabse naya: seek `(key, read_ts)` se, pehla item.
-        // Scan lazy hai, isliye sirf pehla item padhna sasta hai. Range is key ke versions tak seemit hai.
-        let start = encode_key(key, read_ts);
-        let end = after_versions(key);
-        let mut found = self.db.scan(&start, &end)?;
-        match found.next() {
-            None => Ok(None),
-            Some(item) => decode_value(&item?.1),
+        // `ts <= read_ts` wala sabse naya version; wo merge ho to neeche base tak jaakar fold.
+        let chain = self.chain(key, read_ts)?;
+        match chain.base {
+            Some(base) if !chain.merges.is_empty() => {
+                Ok(Some(fold(&self.merger, base, &chain.merges)?))
+            }
+            // Merge nahi tha, ya base nahi (tab merge bekaar).
+            base => Ok(base),
         }
     }
 
@@ -247,6 +398,8 @@ impl MvccEngine for MvccDb {
             inner,
             read_ts,
             resolved: None,
+            merger: Arc::clone(&self.merger),
+            merging: None,
         }))
     }
 
@@ -261,6 +414,7 @@ impl MvccEngine for MvccDb {
 // MVCC ka compaction niyam.
 struct MvccGc {
     watermark: Arc<AtomicU64>,
+    merger: Merger,
 }
 
 impl CompactionFilter for MvccGc {
@@ -284,6 +438,8 @@ impl CompactionFilter for MvccGc {
             watermark: self.watermark.load(Ordering::SeqCst),
             current_key: None,
             resolved: false,
+            merger: Arc::clone(&self.merger),
+            pending: None,
         })
     }
 }
@@ -295,9 +451,78 @@ struct GcSession {
     current_key: Option<Vec<u8>>,
     // Is key ka "sabse naya version jo watermark par ya usse purana ho" mil chuka.
     resolved: bool,
+    merger: Merger,
+    // Wo version merge tha: base milne tak roka hua.
+    pending: Option<PendingFold>,
+}
+
+// Watermark par/neeche ka merge jo abhi base dhoondh raha hai.
+struct PendingFold {
+    // Sabse naye (watermark ke andar) merge ki internal key: folded value isi ts par likhi jaayegi.
+    key: Bytes,
+    // Merge versions ke operands, naye pehle.
+    merges: Vec<Vec<Bytes>>,
 }
 
 impl CompactionSession for GcSession {
+    fn process(&mut self, key: &[u8], entry: Entry, out: &mut Vec<(Bytes, Entry)>) -> Result<()> {
+        let (user, ts) = decode_key(key)?;
+        let same = self.current_key.as_deref() == Some(&user[..]);
+        if !same {
+            // Pichhli key ka base mila hi nahi: merge ka koi asar nahi, chhod do (`expand_range`: aur koi version nahi).
+            self.pending = None;
+        }
+        let stored = match &entry {
+            Entry::Put(stored) => Some(stored),
+            Entry::Delete => None,
+        };
+        let is_merge = stored.is_some_and(|s| s.first() == Some(&TAG_MERGE));
+        // Roka hua fold: is purane version se base ya aur operands.
+        if let Some(pending) = self.pending.as_mut() {
+            match stored {
+                Some(s) if is_merge => pending.merges.push(decode_merge(s)?),
+                Some(s) => {
+                    if let (Some(base), Some(p)) = (decode_value(s)?, self.pending.take()) {
+                        let value = fold(&self.merger, base, &p.merges)?;
+                        out.push((p.key, Entry::Put(encode_put(&value))));
+                    }
+                    // Base tombstone tha to kuch nahi; dono surat mein fold khatam.
+                    self.pending = None;
+                }
+                None => self.pending = None,
+            }
+            return Ok(());
+        }
+        // Watermark par/neeche ka pehla (visible) version merge hai aur operator hai: use roko.
+        if is_merge && ts.0 <= self.watermark && !(same && self.resolved) {
+            if self.merger.get().is_some() {
+                let merges = stored.map(decode_merge).transpose()?;
+                self.current_key = Some(user);
+                self.resolved = true;
+                self.pending = Some(PendingFold {
+                    key: Bytes::copy_from_slice(key),
+                    merges: merges.into_iter().collect(),
+                });
+            } else {
+                // Operator nahi: fold nahi kar sakte, to is key ka kuch mat hatao (base tak sab chahiye).
+                self.current_key = Some(user);
+                self.resolved = false;
+                out.push((Bytes::copy_from_slice(key), entry));
+            }
+            return Ok(());
+        }
+        if self.keep(key, &entry)? {
+            out.push((Bytes::copy_from_slice(key), entry));
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, _out: &mut Vec<(Bytes, Entry)>) -> Result<()> {
+        // Aakhri key ka base nahi mila: merge gira do.
+        self.pending = None;
+        Ok(())
+    }
+
     fn keep(&mut self, key: &[u8], entry: &Entry) -> Result<bool> {
         let (user, ts) = decode_key(key)?;
         if self.current_key.as_deref() != Some(&user[..]) {
@@ -329,6 +554,9 @@ struct VisibleScan<'a> {
     read_ts: Ts,
     // Jis user key ka visible version mil chuka (value ho ya tombstone), uske baaki versions skip.
     resolved: Option<Vec<u8>>,
+    merger: Merger,
+    // Visible version merge tha: is user key ka base abhi dhoondh rahe hain (operands naye pehle).
+    merging: Option<(Vec<u8>, Vec<Vec<Bytes>>)>,
 }
 
 impl Iterator for VisibleScan<'_> {
@@ -352,8 +580,28 @@ impl Iterator for VisibleScan<'_> {
             if ts > self.read_ts {
                 continue;
             }
+            // Pichhli key merge karte-karte khatam ho gayi (base nahi mila): use bhool jao.
+            if self.merging.as_ref().is_some_and(|(key, _)| *key != user) {
+                self.merging = None;
+            }
+            if stored.first() == Some(&TAG_MERGE) {
+                let operands = match decode_merge(&stored) {
+                    Ok(o) => o,
+                    Err(e) => return Some(Err(e)),
+                };
+                self.merging
+                    .get_or_insert_with(|| (user, Vec::new()))
+                    .1
+                    .push(operands);
+                continue;
+            }
             self.resolved = Some(user.clone());
-            match decode_value(&stored) {
+            let merges = self.merging.take();
+            let value = decode_value(&stored).and_then(|base| match (base, merges) {
+                (Some(base), Some((_, merges))) => fold(&self.merger, base, &merges).map(Some),
+                (base, _) => Ok(base),
+            });
+            match value {
                 Ok(Some(value)) => return Some(Ok((Bytes::from(user), value))),
                 // Tombstone: ye key is ts par delete thi.
                 Ok(None) => {}

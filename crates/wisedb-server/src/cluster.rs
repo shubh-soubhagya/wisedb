@@ -90,6 +90,8 @@ fn is_write(op: &Op) -> bool {
             | Op::Insert { .. }
             | Op::Remove { .. }
             | Op::Modify { .. }
+            | Op::Merge { .. }
+            | Op::SetConflictMode { .. }
             | Op::PutKv { .. }
     )
 }
@@ -103,6 +105,7 @@ fn op_bytes(op: &Op) -> usize {
             Op::Insert { rows, .. } => rows.iter().map(|r| row(r)).sum(),
             Op::PutKv { key, value } => key.len() + value.len(),
             Op::Modify { set, .. } => set.iter().map(|(n, v)| n.len() + v.mem_bytes()).sum(),
+            Op::Merge { set, .. } => set.iter().map(|(n, _, v)| n.len() + v.mem_bytes()).sum(),
             _ => 0,
         }
 }
@@ -704,9 +707,9 @@ impl ClusterBackend {
                 self.admin_op(op, admin).await
             }
             // Stats isi node ke hain: read-gate (leader/barrier) ki zaroorat nahi.
-            Op::ShowMemory => self
+            stats @ (Op::ShowMemory | Op::ShowConflicts) => self
                 .exec
-                .execute(&mut Session::new(), Op::ShowMemory)
+                .execute(&mut Session::new(), stats)
                 .map(|r| vec![r])
                 .map_err(|e| Stop::Error(e.to_string(), code_of(e.kind()))),
             op if is_write(&op) => {

@@ -16,6 +16,10 @@ gt = ">"
 and = "kw_and"
 or = "kw_or"
 not = "kw_not"
+add = "kw_add"
+max = "kw_max"
+min = "kw_min"
+append = "kw_push"
 
 [literals]
 true = "kw_yes"
@@ -120,3 +124,12 @@ pattern = "kw_node_status"
 [commands.show_memory]
 op = "ShowMemory"
 pattern = "kw_memstats"
+
+[commands.conflict_mode]
+op = "SetConflictMode"
+pattern = "kw_mode <table:ident> <mode:level>"
+levels = { strict = "md_strict", last_writer_wins = "md_lww" }
+
+[commands.show_conflicts]
+op = "ShowConflicts"
+pattern = "kw_conflicts"

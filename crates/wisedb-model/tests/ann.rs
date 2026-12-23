@@ -45,6 +45,7 @@ fn schema(dim: u16) -> TableSchema {
         }],
         indexes: vec![],
         clustering_desc: vec![],
+        conflict_mode: Default::default(),
     }
 }
 
