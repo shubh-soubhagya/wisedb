@@ -188,6 +188,13 @@ Docs intent ke hisaab se folders mein baante gaye hain. Index: [docs/README.md](
 | [docs/decisions/0036-block-cache.md](docs/decisions/0036-block-cache.md) | Block cache faisle. | Docs. |
 | [docs/daily-log/day-46-checkpoint-compaction.md](docs/daily-log/day-46-checkpoint-compaction.md) | Day 46 record. | Roz ka record. |
 | [docs/decisions/0035-compaction-thread.md](docs/decisions/0035-compaction-thread.md) | Compaction thread faisle. | Docs. |
+| [crates/wisedb-model/src/range.rs](crates/wisedb-model/src/range.rs) | `KeyRange`, pk/index range scans, index entry encoding. | Code. |
+| [crates/wisedb-exec/src/plan.rs](crates/wisedb-exec/src/plan.rs) | Planner (access path, ORDER BY) aur top-k sort. | Code. |
+| [crates/wisedb-model/tests/range.rs](crates/wisedb-model/tests/range.rs) | Day 52 model tests. | Test. |
+| [crates/wisedb-exec/tests/range.rs](crates/wisedb-exec/tests/range.rs) | Day 52 exec tests. | Test. |
+| [crates/wisedb-bench/src/bin/bench_range.rs](crates/wisedb-bench/src/bin/bench_range.rs) | Range / ORDER BY benchmark. | Bench. |
+| [docs/daily-log/day-52-range-index.md](docs/daily-log/day-52-range-index.md) | Day 52 record. | Roz ka record. |
+| [docs/decisions/0039-range-index.md](docs/decisions/0039-range-index.md) | Range + composite index faisle. | Docs. |
 | [docs/daily-log/day-43-streaming-cursors.md](docs/daily-log/day-43-streaming-cursors.md) | Day 43 record. | Roz ka record. |
 | [docs/decisions/0029-streaming-cursors.md](docs/decisions/0029-streaming-cursors.md) | Streaming/cursor faisle. | Docs. |
 | [crates/wisedb-exec/src/stream.rs](crates/wisedb-exec/src/stream.rs) | `execute_stream` aur `Cursor`. | Bade nateeje chunks mein. |
