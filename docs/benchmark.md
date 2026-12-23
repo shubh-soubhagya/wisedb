@@ -92,3 +92,56 @@
 
 - 64 clients: chhota inflight p99 aadha karta hai, throughput ~8% kam.
 - 256 clients: queue (64) chhoti padti hai, bahut BUSY; retries samet p99 bade inflight se kharab aur throughput ~20% kam. Fayda sirf tab hai jab client doosre node par ja sake.
+
+## Days 39-52: merged code par (Dec 2026)
+Sab release build, ek-ek karke, us waqt koi aur build/test nahi. Zyadatar ek hi run; laptop hai, to 10-20% farak shor maano.
+
+### Day 39: commit pipeline (`bench_pipeline`, 3 runs; "pehle" = bd4e97b)
+| scenario | pehle txn/s | baad txn/s | fsync/txn pehle -> baad |
+|---|---|---|---|
+| 1 client, sequential | 125*, 336, 347 | 330, 327, 328 | 1.000 -> 1.000 |
+| 1 client, pipelined (100 per Execute) | 356, 357, 268 | 5584, 5675, 5692 | 1.000 -> 0.010 |
+| 64 threads, alag keys | 10490, 10253, 10395 | 10415, 10748, 10680 | 0.031-0.033 -> 0.031 |
+
+\* pehla run outlier tha. Fayda sirf pipelined client ko (~16x); sequential aur 64-thread jaise the.
+
+### Day 40: durability (`bench_durability`, writes/s)
+| threads | Strict | Async | Async max lag |
+|---|---|---|---|
+| 1 | 382 | 108,120 | 28 ms |
+| 16 | 1,388 | 36,111 | **401 ms** |
+| 64 | 7,850 | 29,952 | 36 ms |
+
+**Dhyan:** `--async-sync-ms 10` hone par bhi lag 401 ms tak gaya, to crash mein jaane wali window 10 ms se badi ho sakti hai. Wajah abhi nahi pata.
+
+### Day 41: ek hot row, 64 threads, 6400 increments (`bench_merge`)
+| tareeka | txn/s | conflicts |
+|---|---|---|
+| read-modify-write (turant retry, koi backoff nahi) | 33 | 6,291,597 |
+| merge | 8,660 | 0 |
+
+### Day 44: memory accounting overhead (`bench_memory`)
+100k rows scan: 296.6 ms bina seema, 293.0 ms seema ke saath. 1000 inserts ki txn: 73.1 / 71.7 ms. Overhead shor ke andar. `memory_pressure()` 141 ns.
+
+### Day 45: block cache, ops/s (p99) (`bench_cache`)
+| load, threads | LRU (pehle) | clock (baad) |
+|---|---|---|
+| hot-key, 1 | 5.7M (400 ns) | 18.3M (200 ns) |
+| hot-key, 32 | 1.9M (132 us) | 8.5M (5.4 us) |
+| uniform, 32 | 3.3M (209 us) | 19.9M (2.8 us) |
+| churn, 32 | 2.2M (275 us) | 2.9M (28 us) |
+
+### Day 46: 1M random overwrites (`bench_compaction`)
+| | writes/s | put p99 | put max | aakhir mein L0 |
+|---|---|---|---|---|
+| pehle (bd4e97b, 1 run) | 70,330 | 35 us | 495 ms | 2 |
+| baad, default (2 runs) | 73,643 / 75,416 | 41 / 31 us | 192 / 80 ms | 7 |
+| baad, rate limit 32 MiB/s | 72,666 / 71,731 | 47 / 33 us | 105 / 88 ms | 7 |
+
+Throughput lagbhag same, sabse bura stall kam. Par naya compaction aakhir mein L0 mein zyada files chhodta hai (7 vs 2): reads par asar napa nahi.
+
+### Day 52: 100k rows, 100 users (`bench_range`, median)
+| query | index nahi | (user, at desc) |
+|---|---|---|
+| user == + order by at desc + limit 10 | 266 ms (100k rows padhi) | 0.47 ms (10) |
+| user == + at range | 232 ms (100k) | 4.1 ms (100) |
