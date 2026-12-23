@@ -4,6 +4,14 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Day 45: purana mutex wala LRU block cache (sirf before/after benchmark ke liye; default clock cache hai).
+cache-lru = []
+
+[lints.rust]
+# `--cfg loom` wale tests ke liye.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)"] }
+
 [dependencies]
 bytes.workspace = true
 crc32fast.workspace = true
@@ -19,6 +27,10 @@ criterion.workspace = true
 proptest.workspace = true
 tempfile.workspace = true
 tracing-subscriber.workspace = true
+
+# Sirf `RUSTFLAGS="--cfg loom"` ke saath: normal build mein loom compile bhi nahi hota.
+[target.'cfg(loom)'.dev-dependencies]
+loom = "0.7"
 
 [[bench]]
 name = "engine"

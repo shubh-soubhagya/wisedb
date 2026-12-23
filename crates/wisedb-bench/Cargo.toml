@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 description = "Day 28: benchmark (bench) aur demo app (demo), dono poore text -> parse -> execute raste se."
 
+[features]
+# Day 45: `bench_cache` ko purane LRU block cache par chalane ke liye.
+cache-lru = ["wisedb-storage/cache-lru"]
+
 [dependencies]
 tempfile.workspace = true
 wisedb-exec.workspace = true

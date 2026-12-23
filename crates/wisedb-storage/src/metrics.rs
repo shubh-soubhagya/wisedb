@@ -51,6 +51,8 @@ impl Metrics {
             bloom_skips: Self::load(&self.bloom_skips),
             block_cache_hits: 0,
             block_cache_misses: 0,
+            block_cache_evictions: 0,
+            block_cache_insert_retries: 0,
             group_syncs: 0,
         }
     }
@@ -85,6 +87,10 @@ pub struct MetricsSnapshot {
     pub block_cache_hits: u64,
     /// Block cache misses (disk se padhna pada).
     pub block_cache_misses: u64,
+    /// Block cache se jagah banane ke liye nikli entries.
+    pub block_cache_evictions: u64,
+    /// Block cache insert mein jhagde (haare CAS aur chhode gaye inserts).
+    pub block_cache_insert_retries: u64,
     /// Group commit ke `sync_all` kitne chale.
     pub group_syncs: u64,
 }
@@ -95,7 +101,8 @@ impl std::fmt::Display for MetricsSnapshot {
         write!(
             f,
             "puts={} deletes={} batches={} batch_ops={} gets={} get_hits={} scans={} flushes={} compactions={} \
-             bloom_checks={} bloom_skips={} cache_hits={} cache_misses={} group_syncs={}",
+             bloom_checks={} bloom_skips={} cache_hits={} cache_misses={} \
+             cache_evictions={} cache_insert_retries={} group_syncs={}",
             self.puts,
             self.deletes,
             self.batches,
@@ -109,6 +116,8 @@ impl std::fmt::Display for MetricsSnapshot {
             self.bloom_skips,
             self.block_cache_hits,
             self.block_cache_misses,
+            self.block_cache_evictions,
+            self.block_cache_insert_retries,
             self.group_syncs,
         )
     }

@@ -4,6 +4,9 @@
 mod batch;
 mod bloom;
 mod cache;
+// Day 45: lock-free clock cache (default); `cache-lru` feature par sirf purana LRU banta hai.
+#[cfg(not(feature = "cache-lru"))]
+mod clock_cache;
 mod codec;
 mod config;
 mod db;
@@ -11,6 +14,8 @@ mod engine;
 mod error;
 mod filter;
 mod fsutil;
+#[cfg(feature = "cache-lru")]
+mod lru_cache;
 mod manifest;
 mod memory;
 mod memtable;
