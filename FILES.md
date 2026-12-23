@@ -162,6 +162,32 @@ Docs intent ke hisaab se folders mein baante gaye hain. Index: [docs/README.md](
 | [docs/decisions/0031-prepared-statements.md](docs/decisions/0031-prepared-statements.md) | Prepared statement faisle. | Docs. |
 | [docs/daily-log/day-38-admission-control.md](docs/daily-log/day-38-admission-control.md) | Day 38 record. | Roz ka record. |
 | [docs/decisions/0032-admission-control-v2.md](docs/decisions/0032-admission-control-v2.md) | Admission faisle. | Docs. |
+| [crates/wisedb-txn/src/pipeline.rs](crates/wisedb-txn/src/pipeline.rs) | Conflict shards aur ring-buffer prefix tracker (Day 39). | Code. |
+| [crates/wisedb-txn/src/metrics.rs](crates/wisedb-txn/src/metrics.rs) | `CommitMetrics`. | Code. |
+| [crates/wisedb-txn/tests/pipeline.rs](crates/wisedb-txn/tests/pipeline.rs) | Model, ordering, fsync, window, poison tests. | Test. |
+| [crates/wisedb-exec/tests/pipeline.rs](crates/wisedb-exec/tests/pipeline.rs) | `execute_script` tests. | Test. |
+| [crates/wisedb-server/tests/pipeline.rs](crates/wisedb-server/tests/pipeline.rs) | gRPC pipelining test. | Test. |
+| [crates/wisedb-server/examples/bench_pipeline.rs](crates/wisedb-server/examples/bench_pipeline.rs) | Commit pipeline benchmark. | Bench. |
+| [crates/wisedb-storage/src/memory.rs](crates/wisedb-storage/src/memory.rs) | `MemoryAccountant`, `Reservation`, `WorkMem`. | Memory ka bahi-khata. |
+| [crates/wisedb-server/src/memory.rs](crates/wisedb-server/src/memory.rs) | Size flags, default budget, budget se storage settings. | Code. |
+| [crates/wisedb-exec/tests/memory.rs](crates/wisedb-exec/tests/memory.rs) | Day 44 tests. | Test. |
+| [crates/wisedb-server/tests/memory.rs](crates/wisedb-server/tests/memory.rs) | Day 44 server tests. | Test. |
+| [crates/wisedb-bench/src/bin/bench_memory.rs](crates/wisedb-bench/src/bin/bench_memory.rs) | Memory accounting overhead benchmark. | Bench. |
+| [crates/wisedb-storage/src/clock_cache.rs](crates/wisedb-storage/src/clock_cache.rs) | Lock-free clock-sweep block cache (default). | Code. |
+| [crates/wisedb-storage/src/lru_cache.rs](crates/wisedb-storage/src/lru_cache.rs) | Purana sharded LRU, sirf `cache-lru` feature par. | Code. |
+| [crates/wisedb-bench/src/bin/bench_cache.rs](crates/wisedb-bench/src/bin/bench_cache.rs) | Multi-threaded cache read benchmark. | Bench. |
+| [crates/wisedb-storage/src/compaction.rs](crates/wisedb-storage/src/compaction.rs) | `CompactionPicker` trait aur L0 picker. | Code. |
+| [crates/wisedb-storage/src/rate_limiter.rs](crates/wisedb-storage/src/rate_limiter.rs) | Compaction I/O token bucket. | Code. |
+| [crates/wisedb-server/src/storage_flags.rs](crates/wisedb-server/src/storage_flags.rs) | Storage CLI flags -> `DbOptions`. | Code. |
+| [crates/wisedb-bench/src/bin/bench_compaction.rs](crates/wisedb-bench/src/bin/bench_compaction.rs) | Write latency aur stall benchmark. | Bench. |
+| [docs/daily-log/day-39-commit-pipeline.md](docs/daily-log/day-39-commit-pipeline.md) | Day 39 record. | Roz ka record. |
+| [docs/decisions/0033-commit-pipeline.md](docs/decisions/0033-commit-pipeline.md) | Commit pipeline faisle. | Docs. |
+| [docs/daily-log/day-44-memory-budget.md](docs/daily-log/day-44-memory-budget.md) | Day 44 record. | Roz ka record. |
+| [docs/decisions/0034-memory-budget.md](docs/decisions/0034-memory-budget.md) | Memory budget faisle. | Docs. |
+| [docs/daily-log/day-45-block-cache.md](docs/daily-log/day-45-block-cache.md) | Day 45 record. | Roz ka record. |
+| [docs/decisions/0036-block-cache.md](docs/decisions/0036-block-cache.md) | Block cache faisle. | Docs. |
+| [docs/daily-log/day-46-checkpoint-compaction.md](docs/daily-log/day-46-checkpoint-compaction.md) | Day 46 record. | Roz ka record. |
+| [docs/decisions/0035-compaction-thread.md](docs/decisions/0035-compaction-thread.md) | Compaction thread faisle. | Docs. |
 | [docs/daily-log/day-43-streaming-cursors.md](docs/daily-log/day-43-streaming-cursors.md) | Day 43 record. | Roz ka record. |
 | [docs/decisions/0029-streaming-cursors.md](docs/decisions/0029-streaming-cursors.md) | Streaming/cursor faisle. | Docs. |
 | [crates/wisedb-exec/src/stream.rs](crates/wisedb-exec/src/stream.rs) | `execute_stream` aur `Cursor`. | Bade nateeje chunks mein. |
