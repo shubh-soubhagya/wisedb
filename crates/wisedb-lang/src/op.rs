@@ -14,11 +14,30 @@ pub struct KeySpec {
     pub clustering: Vec<String>,
 }
 
+/// ORDER BY ya index column: naam aur disha.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OrderKey {
+    /// Column ka naam.
+    pub col: String,
+    /// Bada pehle?
+    pub desc: bool,
+}
+
 /// Index ki kism.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum IndexKind {
     /// Secondary index (barabari se dhoondhne ke liye).
     Secondary,
+    /// Composite / descending / unique secondary index. Pehla column `Op::CreateIndex.col` hai.
+    /// (Single ascending non-unique index `Secondary` hi rehta hai.)
+    Ordered {
+        /// Pehla column descending?
+        first_desc: bool,
+        /// Baaki columns, order mein.
+        more: Vec<OrderKey>,
+        /// Unique index?
+        unique: bool,
+    },
     /// Vector (HNSW) index.
     Hnsw {
         /// Har node ke neighbours (`None` = default).
@@ -46,6 +65,10 @@ pub enum CmpOp {
     Lt,
     /// Bada.
     Gt,
+    /// Chhota ya barabar.
+    Le,
+    /// Bada ya barabar.
+    Ge,
 }
 
 /// Filter expression.
@@ -127,6 +150,9 @@ pub enum Op {
         filter: Option<Expr>,
         /// Max rows.
         limit: Option<usize>,
+        /// Sort order (khaali = koi wada nahi).
+        #[serde(default)]
+        order: Vec<OrderKey>,
     },
     /// Rows hatao.
     Remove {

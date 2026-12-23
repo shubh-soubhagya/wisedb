@@ -14,9 +14,10 @@ use crate::encoding::{
 };
 use crate::error::{ModelError, Result};
 use crate::keys::{
-    doc_key, doc_prefix, index_key, index_prefix, index_value_prefix, prefix_end, row_key,
-    row_prefix, vector_key, vector_prefix, wide_cell_key, wide_partition_prefix, wide_prefix,
+    doc_key, doc_prefix, index_prefix, prefix_end, row_key, row_prefix, vector_key, vector_prefix,
+    wide_cell_key, wide_partition_prefix, wide_prefix,
 };
+use crate::range::{index_entry, KeyRange};
 use crate::schema::{DataModel, IndexDef, TableSchema};
 use crate::vector::{decode_vector, distance, encode_vector, is_finite};
 use std::cmp::Ordering;
@@ -122,7 +123,7 @@ impl<I: Iterator<Item = Result<(Bytes, Bytes)>>> Iterator for WideGroups<'_, I> 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ModelStore;
 
-fn require(schema: &TableSchema, model: DataModel) -> Result<()> {
+pub(crate) fn require(schema: &TableSchema, model: DataModel) -> Result<()> {
     if schema.model == model {
         Ok(())
     } else {
@@ -186,7 +187,7 @@ fn encode_row(row: &[Datum]) -> Vec<u8> {
     out
 }
 
-fn decode_row(bytes: &[u8], n: usize) -> Result<Vec<Datum>> {
+pub(crate) fn decode_row(bytes: &[u8], n: usize) -> Result<Vec<Datum>> {
     let mut input = bytes;
     let mut row = Vec::with_capacity(n);
     for _ in 0..n {
@@ -277,13 +278,30 @@ impl ModelStore {
         schema.check_row(&row)?;
         let pk: Vec<Datum> = schema.primary_key.iter().map(|&i| row[i].clone()).collect();
         let key = row_key(schema.id, &pk)?;
-        if let Some(old) = txn.get(&key)? {
-            if !upsert {
-                return Err(ModelError::RowExists);
+        let old = txn.get(&key)?;
+        if old.is_some() && !upsert {
+            return Err(ModelError::RowExists);
+        }
+        // Nayi index entries pehle bana lo aur unique jaanch KUCH LIKHNE SE PEHLE: khuli transaction mein fail
+        // statement row ko bina unique entry ke adhoora na chhode.
+        let mut entries = Vec::with_capacity(schema.indexes.len());
+        for ix in &schema.indexes {
+            let entry = index_entry(ix, &row, &pk)?;
+            // unique key mein pk nahi hota: kisi aur pk ki value mili = duplicate. Do concurrent txns yahi key
+            // likhte hain, to MVCC write-write conflict doosre ko rok deta hai.
+            if ix.unique && !entry.1.is_empty() {
+                if let Some(owner) = txn.get(&entry.0)? {
+                    if owner != entry.1 {
+                        return Err(ModelError::UniqueViolation(ix.name.clone()));
+                    }
+                }
             }
+            entries.push(entry);
+        }
+        if let Some(old) = old {
             let old_row = decode_row(&old, schema.columns.len())?;
             for ix in &schema.indexes {
-                txn.delete(&index_key(ix.id, &old_row[ix.col], &pk)?)?;
+                txn.delete(&index_entry(ix, &old_row, &pk)?.0)?;
             }
             // Purana vector bhi hatao (naya Null ho sakta hai).
             for vc in &schema.vector_cols {
@@ -291,8 +309,8 @@ impl ModelStore {
             }
         }
         txn.put(&key, &encode_row(&row))?;
-        for ix in &schema.indexes {
-            txn.put(&index_key(ix.id, &row[ix.col], &pk)?, b"")?;
+        for (k, v) in entries {
+            txn.put(&k, &v)?;
         }
         for vc in &schema.vector_cols {
             if let Datum::Vector(v) = &row[vc.col] {
@@ -321,7 +339,7 @@ impl ModelStore {
         };
         let old_row = decode_row(&old, schema.columns.len())?;
         for ix in &schema.indexes {
-            txn.delete(&index_key(ix.id, &old_row[ix.col], pk)?)?;
+            txn.delete(&index_entry(ix, &old_row, pk)?.0)?;
         }
         for vc in &schema.vector_cols {
             txn.delete(&vector_key(vc.index_id, pk)?)?;
@@ -346,7 +364,7 @@ impl ModelStore {
         })))
     }
 
-    /// Index se `column == value` wali rows, lazy. Resume key = index entry ki key.
+    /// Index se `column == value` (leading column) wali rows, lazy. Resume key = index entry ki key.
     pub fn find_by_index_iter<'a>(
         txn: &'a Txn,
         schema: &'a TableSchema,
@@ -354,28 +372,9 @@ impl ModelStore {
         value: &Datum,
         after: Option<&[u8]>,
     ) -> Result<Keyed<'a, Vec<Datum>>> {
-        require(schema, DataModel::Relational)?;
-        let ix = schema
-            .indexes
-            .iter()
-            .find(|ix| ix.name == index_name)
-            .ok_or_else(|| ModelError::NotFound(format!("index `{index_name}`")))?;
-        if !schema.columns[ix.col].ty.accepts(value) && *value != Datum::Null {
-            return Err(ModelError::TypeMismatch(format!(
-                "index `{index_name}` ke type se value mel nahi khaati"
-            )));
-        }
-        let prefix = index_value_prefix(ix.id, value)?;
-        let plen = prefix.len();
-        let it = scan_prefix_lazy(txn, &prefix, after)?;
-        Ok(Box::new(it.map(move |item| {
-            let (key, _) = item?;
-            // key = prefix + enc(pk...): pk nikalo, phir asli row lao.
-            let pk = decode_key(&key[plen..])?;
-            let row = Self::get_row(txn, schema, &pk)?
-                .ok_or_else(|| ModelError::Decode("index entry ki row nahi mili".into()))?;
-            Ok((key.to_vec(), row))
-        })))
+        // barabari = ek-value wali range
+        let range = KeyRange::equal(vec![value.clone()]);
+        Self::scan_index_range_iter(txn, schema, index_name, &range, after)
     }
 
     /// Table ki rows primary-key ke order mein, `limit` tak.
@@ -391,13 +390,26 @@ impl ModelStore {
             .collect()
     }
 
-    /// Naya secondary index: schema update hota hai aur maujooda rows ka backfill bhi, usi transaction mein.
-    /// Naya schema lautata hai (use aage ke calls mein istemal karo).
+    /// Naya single-column ascending secondary index (dekho `create_index_with`).
     pub fn create_index(
         txn: &mut Txn,
         table: &str,
         index_name: &str,
         column: &str,
+    ) -> Result<TableSchema> {
+        // purana API: composite wale raste par hi chalta hai
+        Self::create_index_with(txn, table, index_name, &[(column, false)], false)
+    }
+
+    /// Naya secondary index, ek ya zyada columns par: `columns` = (naam, descending?). Schema update hota hai aur
+    /// maujooda rows ka backfill bhi, usi transaction mein. `unique` par maujooda data mein duplicate ho to
+    /// `UniqueViolation` aur kuch nahi likha jaata. Naya schema lautata hai (use aage ke calls mein istemal karo).
+    pub fn create_index_with(
+        txn: &mut Txn,
+        table: &str,
+        index_name: &str,
+        columns: &[(&str, bool)],
+        unique: bool,
     ) -> Result<TableSchema> {
         let mut schema = Catalog::get_table(txn, table)?
             .ok_or_else(|| ModelError::NotFound(format!("table `{table}`")))?;
@@ -407,22 +419,52 @@ impl ModelStore {
                 "index `{index_name}` pehle se hai"
             )));
         }
-        let col = schema
-            .columns
-            .iter()
-            .position(|c| c.name == column)
-            .ok_or_else(|| ModelError::NotFound(format!("column `{column}`")))?;
-        let id = Catalog::next_id(txn)?;
-        schema.indexes.push(IndexDef {
+        // column naamon ko indices mein
+        let mut cols = Vec::with_capacity(columns.len());
+        for (column, _) in columns {
+            let col = schema
+                .columns
+                .iter()
+                .position(|c| c.name == *column)
+                .ok_or_else(|| ModelError::NotFound(format!("column `{column}`")))?;
+            cols.push(col);
+        }
+        let Some((&first, more)) = cols.split_first() else {
+            return Err(ModelError::InvalidSchema("index ko column chahiye".into()));
+        };
+        // sab ascending ho to list khaali rakho (schema purane format mein hi rahe)
+        let desc = if columns.iter().any(|(_, d)| *d) {
+            columns.iter().map(|(_, d)| *d).collect()
+        } else {
+            Vec::new()
+        };
+        let mut ix = IndexDef {
             name: index_name.to_string(),
-            col,
-            id,
-        });
+            col: first,
+            id: 0,
+            more: more.to_vec(),
+            desc,
+            unique,
+        };
+        let rows = Self::scan_rows(txn, &schema, None)?;
+        // unique: duplicates ko kuch likhne se pehle dhoondo (null wali entries ki value alag nahi, wo chhoot jaati hain)
+        if unique {
+            let mut seen = std::collections::HashSet::new();
+            for row in &rows {
+                let pk: Vec<Datum> = schema.primary_key.iter().map(|&i| row[i].clone()).collect();
+                if !seen.insert(index_entry(&ix, row, &pk)?.0) {
+                    return Err(ModelError::UniqueViolation(index_name.to_string()));
+                }
+            }
+        }
+        ix.id = Catalog::next_id(txn)?;
+        schema.indexes.push(ix.clone());
         schema.validate()?;
         // Backfill: har maujooda row ki entry.
-        for row in Self::scan_rows(txn, &schema, None)? {
+        for row in rows {
             let pk: Vec<Datum> = schema.primary_key.iter().map(|&i| row[i].clone()).collect();
-            txn.put(&index_key(id, &row[col], &pk)?, b"")?;
+            let (k, v) = index_entry(&ix, &row, &pk)?;
+            txn.put(&k, &v)?;
         }
         Catalog::put_schema(txn, &schema)?;
         Ok(schema)
@@ -435,23 +477,11 @@ impl ModelStore {
         index_name: &str,
         value: &Datum,
     ) -> Result<Vec<Vec<Datum>>> {
-        require(schema, DataModel::Relational)?;
-        let ix = schema
-            .indexes
-            .iter()
-            .find(|ix| ix.name == index_name)
-            .ok_or_else(|| ModelError::NotFound(format!("index `{index_name}`")))?;
-        if !schema.columns[ix.col].ty.accepts(value) && *value != Datum::Null {
-            return Err(ModelError::TypeMismatch(format!(
-                "index `{index_name}` ke type se value mel nahi khaati"
-            )));
-        }
-        let prefix = index_value_prefix(ix.id, value)?;
-        scan_prefix(txn, &prefix, None)?
-            .into_iter()
-            // key = prefix + enc(pk...)
-            .map(|(key, _)| decode_key(&key[prefix.len()..]))
-            .collect()
+        let range = KeyRange::equal(vec![value.clone()]);
+        let mut pks = Self::index_range_pks(txn, schema, index_name, &range)?;
+        // composite index ka order (col2, ..., pk) hota hai: wada pk order ka hai, to sort
+        pks.sort();
+        Ok(pks)
     }
 
     /// Index se: `column == value` wali saari rows (primary-key order mein).

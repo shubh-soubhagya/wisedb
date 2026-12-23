@@ -14,10 +14,10 @@ use crate::error::{ModelError, Result};
 use crate::keys::{catalog_key, table_id_seq_key};
 use crate::schema::TableSchema;
 
-/// Stored schema ka format version: durability ke bina wala (purana; aaj bhi isi mein likhte hain jab level na ho).
+/// Stored schema ka purana format version (durability, composite/unique index jaise naye fields ke bina).
 const SCHEMA_FORMAT_V1: u8 = 1;
-/// Day 40: `durability` wala schema. Alag version isliye ki purana binary ise chupchaap padh kar table ka `Strict` wada
-/// gira na de, balki saaf error de.
+/// Version 2: naye fields wala schema (Day 40 `durability`, Day 52 index `more`/`desc`/`unique`). Alag version isliye ki
+/// purana binary inhe chupchaap ignore na kare, saaf error de.
 const SCHEMA_FORMAT_V2: u8 = 2;
 
 /// Catalog operations (state nahi: sab kuch transaction ke zariye storage mein).
@@ -76,13 +76,17 @@ impl Catalog {
 
 /// Schema ko stored bytes mein (version + JSON).
 pub fn encode_schema(schema: &TableSchema) -> Result<Vec<u8>> {
-    // Level na ho to bytes pehle jaise hi (v1).
-    let format = if schema.durability.is_some() {
+    // v2 sirf tab jab naya feature ho: baaki schemas purane binary bhi padh sakein.
+    let v2 = schema.durability.is_some()
+        || schema
+            .indexes
+            .iter()
+            .any(|ix| ix.unique || !ix.more.is_empty() || !ix.desc.is_empty());
+    let mut out = vec![if v2 {
         SCHEMA_FORMAT_V2
     } else {
         SCHEMA_FORMAT_V1
-    };
-    let mut out = vec![format];
+    }];
     serde_json::to_writer(&mut out, schema)
         .map_err(|e| ModelError::Decode(format!("schema encode: {e}")))?;
     Ok(out)
@@ -91,7 +95,8 @@ pub fn encode_schema(schema: &TableSchema) -> Result<Vec<u8>> {
 /// Stored bytes se schema. Anjaana version ya kharab JSON par `Decode`.
 pub fn decode_schema(bytes: &Bytes) -> Result<TableSchema> {
     match bytes.first() {
-        Some(&SCHEMA_FORMAT_V1 | &SCHEMA_FORMAT_V2) => serde_json::from_slice(&bytes[1..])
+        // dono versions ka JSON ek hi struct mein: v1 mein naye fields default ho jaate hain
+        Some(&(SCHEMA_FORMAT_V1 | SCHEMA_FORMAT_V2)) => serde_json::from_slice(&bytes[1..])
             .map_err(|e| ModelError::Decode(format!("schema decode: {e}"))),
         Some(v) => Err(ModelError::Decode(format!(
             "anjaana schema format version {v}"
