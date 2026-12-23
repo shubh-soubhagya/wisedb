@@ -12,10 +12,12 @@ use wisedb_txn::Txn;
 
 use crate::error::{ModelError, Result};
 use crate::keys::{catalog_key, table_id_seq_key};
-use crate::schema::TableSchema;
+use crate::schema::{ConflictMode, TableSchema};
 
-/// Stored schema ka format version.
+/// Stored schema ka format version (strict tables: wahi purana).
 const SCHEMA_FORMAT: u8 = 1;
+/// `conflict_mode` wala schema (Day 41): purana binary ise padhne se mana kare, chup-chaap Strict na maane.
+const SCHEMA_FORMAT_CONFLICT_MODE: u8 = 2;
 
 /// Catalog operations (state nahi: sab kuch transaction ke zariye storage mein).
 #[derive(Debug, Clone, Copy, Default)]
@@ -73,7 +75,10 @@ impl Catalog {
 
 /// Schema ko stored bytes mein (version + JSON).
 pub fn encode_schema(schema: &TableSchema) -> Result<Vec<u8>> {
-    let mut out = vec![SCHEMA_FORMAT];
+    let mut out = vec![match schema.conflict_mode {
+        ConflictMode::Strict => SCHEMA_FORMAT,
+        ConflictMode::LastWriterWins => SCHEMA_FORMAT_CONFLICT_MODE,
+    }];
     serde_json::to_writer(&mut out, schema)
         .map_err(|e| ModelError::Decode(format!("schema encode: {e}")))?;
     Ok(out)
@@ -82,7 +87,7 @@ pub fn encode_schema(schema: &TableSchema) -> Result<Vec<u8>> {
 /// Stored bytes se schema. Anjaana version ya kharab JSON par `Decode`.
 pub fn decode_schema(bytes: &Bytes) -> Result<TableSchema> {
     match bytes.first() {
-        Some(&SCHEMA_FORMAT) => serde_json::from_slice(&bytes[1..])
+        Some(&SCHEMA_FORMAT | &SCHEMA_FORMAT_CONFLICT_MODE) => serde_json::from_slice(&bytes[1..])
             .map_err(|e| ModelError::Decode(format!("schema decode: {e}"))),
         Some(v) => Err(ModelError::Decode(format!(
             "anjaana schema format version {v}"

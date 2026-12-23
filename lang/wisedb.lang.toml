@@ -25,6 +25,11 @@ gt = "{{OP_GT}}"
 and = "{{OP_AND}}"
 or = "{{OP_OR}}"
 not = "{{OP_NOT}}"
+# Merge operators (modify mein): <column> {{KW_ADD}} 1
+add = "{{KW_ADD}}"                  # int column mein jodo
+max = "{{KW_MAX}}"                  # bada wala rakho
+min = "{{KW_MIN}}"                  # chhota wala rakho
+append = "{{KW_SET_APPEND}}"        # JSON array mein unique add
 
 [literals]
 true = "{{LIT_TRUE}}"
@@ -129,3 +134,12 @@ pattern = "{{KW_NODE_STATUS}}"
 [commands.show_memory]
 op = "ShowMemory"
 pattern = "{{KW_MEMORY_STATS}}"
+
+[commands.conflict_mode]
+op = "SetConflictMode"
+pattern = "{{KW_CONFLICT_MODE}} <table:ident> <mode:level>"
+levels = { strict = "{{MODE_STRICT}}", last_writer_wins = "{{MODE_LAST_WRITER_WINS}}" }
+
+[commands.show_conflicts]
+op = "ShowConflicts"
+pattern = "{{KW_CONFLICT_STATS}}"

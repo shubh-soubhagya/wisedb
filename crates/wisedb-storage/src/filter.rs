@@ -9,6 +9,8 @@
 //!   ke bina tombstone hata dena, jisse purana Put wapas zinda ho jaata).
 //! - `begin`: har compaction ke liye naya `CompactionSession`, jo merge ke sorted stream ki har entry par `keep` batata hai.
 
+use bytes::Bytes;
+
 use crate::error::Result;
 use crate::memtable::Entry;
 
@@ -16,6 +18,22 @@ use crate::memtable::Entry;
 pub trait CompactionSession {
     /// `true` = entry output mein rakho, `false` = hata do. Entries sorted key order mein aati hain.
     fn keep(&mut self, key: &[u8], entry: &Entry) -> Result<bool>;
+
+    /// `keep` ka bada roop (Day 41): entry ko badal bhi sakte hain (merge fold). Jo output mein jaana hai `out` mein daalo,
+    /// sorted order mein. Default: `keep` poochho, haan ho to entry waisi hi.
+    fn process(&mut self, key: &[u8], entry: Entry, out: &mut Vec<(Bytes, Entry)>) -> Result<()> {
+        // Purane filters ko kuch badalna nahi padta.
+        if self.keep(key, &entry)? {
+            out.push((Bytes::copy_from_slice(key), entry));
+        }
+        Ok(())
+    }
+
+    /// Stream khatam: koi roki hui entry ho to `out` mein daalo.
+    fn finish(&mut self, _out: &mut Vec<(Bytes, Entry)>) -> Result<()> {
+        // Default: kuch roka hi nahi.
+        Ok(())
+    }
 }
 
 /// Compaction ke niyam jo upar ki layer deti hai.

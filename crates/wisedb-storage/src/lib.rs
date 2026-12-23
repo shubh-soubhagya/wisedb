@@ -52,7 +52,9 @@ pub use memtable::{MemTable, MemTableCursor};
 #[doc(hidden)]
 pub use merge::{EntryResult, MergeIterator};
 pub use metrics::MetricsSnapshot;
-pub use mvcc::{decode_key, encode_key, MvccDb, MvccEngine, Ts};
+pub use mvcc::{
+    decode_key, encode_key, MergeOperator, MvccDb, MvccEngine, Ts, MAX_SUCCESSIVE_MERGES,
+};
 pub use sstable::SsTableOptions;
 #[doc(hidden)]
 pub use sstable::{
