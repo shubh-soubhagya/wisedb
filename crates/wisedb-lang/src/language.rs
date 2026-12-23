@@ -34,6 +34,17 @@ struct RawOperators {
     and: String,
     or: String,
     not: String,
+    // neeche ke teeno optional: purani language files bina badle load hoti hain
+    le: Option<String>,
+    ge: Option<String>,
+    between: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawOrdering {
+    asc: String,
+    desc: String,
 }
 
 #[derive(Deserialize)]
@@ -76,6 +87,7 @@ struct Raw {
     operators: RawOperators,
     literals: RawLiterals,
     types: RawTypes,
+    ordering: Option<RawOrdering>,
     commands: BTreeMap<String, RawCommand>,
 }
 
@@ -157,9 +169,11 @@ impl OpKind {
                 ("clustering", IdentList, false),
             ],
             Self::DropTable => &[("name", Ident, true)],
+            // `col` (ek column) ya `cols` (list): dono mein se theek ek, neeche alag se jaancha jaata hai.
             Self::CreateIndex => &[
                 ("table", Ident, true),
-                ("col", Ident, true),
+                ("col", Ident, false),
+                ("cols", OrderList, false),
                 ("m", Int, false),
                 ("ef", Int, false),
             ],
@@ -172,6 +186,7 @@ impl OpKind {
                 ("table", Ident, true),
                 ("cols", Projection, true),
                 ("filter", Expr, false),
+                ("order", OrderList, false),
                 ("limit", Int, false),
             ],
             Self::Remove => &[("table", Ident, true), ("filter", Expr, true)],
@@ -212,6 +227,8 @@ pub struct Command {
     pub model: DataModel,
     /// `CreateIndex` ki kism: true = Hnsw.
     pub hnsw: bool,
+    /// `CreateIndex` unique hai (`index = "unique"`).
+    pub unique: bool,
     /// `SetConsistency` ke level words.
     pub levels: Vec<(Vec<Tok>, Consistency)>,
 }
@@ -231,6 +248,12 @@ pub struct Operators {
     pub or: Vec<Tok>,
     /// Nahi.
     pub not: Vec<Tok>,
+    /// Chhota ya barabar (agar language mein hai).
+    pub le: Option<Vec<Tok>>,
+    /// Bada ya barabar.
+    pub ge: Option<Vec<Tok>>,
+    /// `col between a <and> b`.
+    pub between: Option<Vec<Tok>>,
 }
 
 /// Literal words.
@@ -286,6 +309,10 @@ pub struct Language {
     pub star: Option<Vec<Tok>>,
     /// Prepared statement mein value ki jagah likha jaane wala token (`[meta] param`; na ho to params nahi).
     pub param: Option<Tok>,
+    /// Ascending ka word (`[ordering] asc`).
+    pub asc: Option<Vec<Tok>>,
+    /// Descending ka word.
+    pub desc: Option<Vec<Tok>>,
     /// Commands.
     pub commands: Vec<Command>,
     // Reserved words (normalised): naam (ident) inme se nahi ho sakte.
@@ -349,6 +376,12 @@ impl Language {
             o.or.clone(),
             o.not.clone(),
         ]);
+        all.extend(o.le.clone());
+        all.extend(o.ge.clone());
+        all.extend(o.between.clone());
+        if let Some(d) = &raw.ordering {
+            all.extend([d.asc.clone(), d.desc.clone()]);
+        }
         let l = &raw.literals;
         all.extend([l.true_.clone(), l.false_.clone(), l.null.clone()]);
         let t = &raw.types;
@@ -416,6 +449,18 @@ impl Language {
             }
             v[0].clone()
         };
+        // optional word ho to tokens, warna None
+        let opt = |s: &Option<String>, what: &str| -> Result<Option<Vec<Tok>>> {
+            s.as_deref().map(|s| toks(s, what)).transpose()
+        };
+        let asc = opt(
+            &raw.ordering.as_ref().map(|d| d.asc.clone()),
+            "ordering.asc",
+        )?;
+        let desc = opt(
+            &raw.ordering.as_ref().map(|d| d.desc.clone()),
+            "ordering.desc",
+        )?;
         let operators = Operators {
             eq: toks(&o.eq, "operators.eq")?,
             lt: toks(&o.lt, "operators.lt")?,
@@ -423,6 +468,9 @@ impl Language {
             and: toks(&o.and, "operators.and")?,
             or: toks(&o.or, "operators.or")?,
             not: toks(&o.not, "operators.not")?,
+            le: opt(&o.le, "operators.le")?,
+            ge: opt(&o.ge, "operators.ge")?,
+            between: opt(&o.between, "operators.between")?,
         };
         let literals = Literals {
             true_: toks(&l.true_, "literals.true")?,
@@ -495,8 +543,9 @@ impl Language {
                     "command `{name}`: `model` sirf CreateTable par"
                 )));
             }
+            let unique = rc.index.as_deref() == Some("unique");
             let hnsw = match rc.index.as_deref() {
-                None | Some("secondary") => false,
+                None | Some("secondary" | "unique") => false,
                 Some("hnsw") => true,
                 Some(x) => return Err(invalid(format!("command `{name}`: anjaana index `{x}`"))),
             };
@@ -509,6 +558,21 @@ impl Language {
                 return Err(invalid(format!(
                     "command `{name}`: `m`/`ef` sirf index = \"hnsw\" par"
                 )));
+            }
+            if kind == OpKind::CreateIndex {
+                // theek ek: `col` ya `cols`, optional [..] ke bahar
+                let top = |n: &str| present.iter().any(|(p, _, top)| p == n && *top);
+                let any = |n: &str| present.iter().any(|(p, _, _)| p == n);
+                if !(top("col") && !any("cols") || top("cols") && !any("col")) {
+                    return Err(invalid(format!(
+                        "command `{name}`: zaroori slot `col` ya `cols` (dono nahi) chahiye"
+                    )));
+                }
+                if hnsw && any("cols") {
+                    return Err(invalid(format!(
+                        "command `{name}`: hnsw index ek hi `col` leta hai"
+                    )));
+                }
             }
             let mut levels = Vec::new();
             if kind == OpKind::SetConsistency {
@@ -544,6 +608,7 @@ impl Language {
                 nodes,
                 model,
                 hnsw,
+                unique,
                 levels,
             });
         }
@@ -561,6 +626,8 @@ impl Language {
             types,
             star,
             param,
+            asc,
+            desc,
             commands,
             reserved: HashSet::new(),
         };
@@ -633,6 +700,9 @@ impl Language {
             &t.nullable,
         ] {
             all.extend(v.iter().cloned());
+        }
+        for v in [&o.le, &o.ge, &o.between, &self.asc, &self.desc] {
+            all.extend(v.iter().flatten().cloned());
         }
         all.extend(self.star.iter().flatten().cloned());
         all

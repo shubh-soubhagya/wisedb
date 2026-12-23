@@ -1,14 +1,13 @@
 //! `Executor`: `Op` ko chalata hai. Har statement ek transaction mein chalta hai: session mein `Begin` se khuli ho
 //! to wahi, warna auto-commit (nayi transaction, statement, commit).
 //!
-//! Planner (chhota, niyam-adharit): relational Fetch mein primary key equality -> seedha `get_row`; indexed column
-//! par equality -> index lookup; warna scan. Poora `Expr` hamesha candidates par dobara lagta hai, to planner sirf
-//! "kitni rows padhni" tay karta hai, "kaun si sahi hain" nahi.
+//! Planner `plan.rs` mein hai: pk / index prefix + range, aur ORDER BY index se ya sort se. Poora `Expr` hamesha
+//! candidates par dobara lagta hai, to planner sirf "kitni rows padhni" tay karta hai, "kaun si sahi hain" nahi.
 
 use std::sync::Arc;
 
 use serde_json::Value;
-use wisedb_lang::{Expr, IndexKind, KeySpec, Op, Projection};
+use wisedb_lang::{Expr, IndexKind, KeySpec, Op, OrderKey, Projection};
 use wisedb_model::{
     ColType, ColumnDef, DataModel, Datum, Filter, HnswSettings, HybridOptions, HybridStrategy,
     Metric, ModelDb, ModelTxn, TableSchema, VectorColDef,
@@ -17,7 +16,8 @@ use wisedb_storage::{Component, MemoryAccountant, MemoryUsage, Reservation, Ts, 
 
 use crate::applier::{Applier, LocalApplier, PendingCommit};
 use crate::error::{ExecError, Result};
-use crate::eval::{columns as expr_columns, eq_conjuncts, eval, json_to_datum};
+use crate::eval::{eval, json_to_datum};
+use crate::plan::{sorted, Plan};
 use crate::session::{QueryResult, Session};
 
 /// Jab index par `ef` nahi diya: search ka default beam.
@@ -35,23 +35,6 @@ pub struct Executor {
     memory: Arc<MemoryAccountant>,
     /// Block cache ki asli capacity: dabav mein ghatate hain, hatne par isi tak wapas.
     cache_capacity: usize,
-}
-
-/// Select ka source: kuch padhe bina tay hota hai ki rows kahan se aayengi.
-#[derive(Clone, Debug)]
-pub(crate) enum Plan {
-    /// Primary key equality: ek `get_row`.
-    Pk(Vec<Datum>),
-    /// Secondary index par equality.
-    Index { index: String, value: Datum },
-    /// Poori table (pk order).
-    Full,
-    /// Wide-column: ek partition.
-    Partition(Vec<Datum>),
-    /// Document: ek id.
-    DocId(Datum),
-    /// Document collection ka poora scan.
-    DocFull,
 }
 
 // Ek script ke pipelined commits (dekho `execute_script`).
@@ -408,6 +391,23 @@ impl Executor {
                         self.table(txn, &table)?;
                         txn.create_index(&table, &col, &col)?;
                     }
+                    // Composite / desc / unique: naam columns (aur disha) se banta hai, jaise "unique:a,b-".
+                    IndexKind::Ordered {
+                        first_desc,
+                        more,
+                        unique,
+                    } => {
+                        self.table(txn, &table)?;
+                        let mut cols = vec![(col.as_str(), first_desc)];
+                        cols.extend(more.iter().map(|k| (k.col.as_str(), k.desc)));
+                        let parts: Vec<String> = cols
+                            .iter()
+                            .map(|(c, desc)| format!("{c}{}", if *desc { "-" } else { "" }))
+                            .collect();
+                        let prefix = if unique { "unique:" } else { "" };
+                        let name = format!("{prefix}{}", parts.join(","));
+                        txn.create_index_with(&table, &name, &cols, unique)?;
+                    }
                     IndexKind::Hnsw { m, ef } => {
                         self.table(txn, &table)?;
                         txn.enable_ann(&table, &col, HnswSettings { m, ef })?;
@@ -424,16 +424,17 @@ impl Executor {
                 cols,
                 filter,
                 limit,
+                order,
             } => {
                 let schema = self.table(txn, &table)?;
-                let rows = self.select(txn, &schema, filter.as_ref(), limit, work)?;
+                let rows = self.select(txn, &schema, filter.as_ref(), &order, limit, work)?;
                 let names = out_columns(&schema);
                 let (cols, rows) = project(&schema, &names, rows, &cols)?;
                 Ok(QueryResult::Rows { cols, rows })
             }
             Op::Remove { table, filter } => {
                 let schema = self.table(txn, &table)?;
-                let rows = self.select(txn, &schema, Some(&filter), None, work)?;
+                let rows = self.select(txn, &schema, Some(&filter), &[], None, work)?;
                 for row in &rows {
                     self.delete(txn, &schema, row)?;
                 }
@@ -617,80 +618,9 @@ impl Executor {
 
     // ---- row chunna (relational / wide / document). Rows hamesha `out_columns` ke order mein.
     //
-    // Teen hisse: (1) `plan_select` = kaunsa source (kuch padhe bina), (2) `pipeline` = lazy iterator
-    // `source -> filter`, (3) `select` = us par `limit` laga kar collect. `limit` iterator ka `take` hai, isliye limit
-    // poori hote hi source aage nahi padha jaata (pehle poori table collect hoti thi, limit baad mein lagta tha).
-    pub(crate) fn plan_select(&self, schema: &TableSchema, filter: Option<&Expr>) -> Result<Plan> {
-        let names = out_columns(schema);
-        if schema.model != DataModel::Document {
-            let mut used = Vec::new();
-            if let Some(f) = filter {
-                expr_columns(f, &mut used);
-            }
-            for c in used {
-                if !names.contains(&c) {
-                    return Err(ExecError::NoSuchColumn {
-                        table: schema.name.clone(),
-                        column: c,
-                    });
-                }
-            }
-        }
-        let mut eqs = Vec::new();
-        if let Some(f) = filter {
-            eq_conjuncts(f, &mut eqs);
-        }
-        let eq_of = |col: &str| eqs.iter().find(|(c, _)| c == col).map(|(_, v)| v.clone());
-        Ok(match schema.model {
-            DataModel::Relational => {
-                let pk: Option<Vec<Datum>> = schema
-                    .primary_key
-                    .iter()
-                    .map(|&i| {
-                        eq_of(&schema.columns[i].name)
-                            .map(|v| coerce(&schema.columns[i], v))
-                            .transpose()
-                    })
-                    .collect::<Result<Option<Vec<_>>>>()?;
-                if let Some(pk) = pk {
-                    Plan::Pk(pk)
-                } else if let Some((ix, v)) = schema
-                    .indexes
-                    .iter()
-                    .find_map(|ix| eq_of(&schema.columns[ix.col].name).map(|v| (ix, (ix.col, v))))
-                {
-                    Plan::Index {
-                        index: ix.name.clone(),
-                        value: coerce(&schema.columns[v.0], v.1)?,
-                    }
-                } else {
-                    Plan::Full
-                }
-            }
-            DataModel::WideColumn => {
-                let part: Option<Vec<Datum>> = schema
-                    .partition_key
-                    .iter()
-                    .map(|&i| {
-                        eq_of(&schema.columns[i].name)
-                            .map(|v| coerce(&schema.columns[i], v))
-                            .transpose()
-                    })
-                    .collect::<Result<Option<Vec<_>>>>()?;
-                let Some(part) = part else {
-                    return Err(ExecError::Unsupported(
-                        "wide-column read mein saare partition columns par == chahiye (full scan nahi)"
-                            .into(),
-                    ));
-                };
-                Plan::Partition(part)
-            }
-            DataModel::Document => match eq_of("id") {
-                Some(id) => Plan::DocId(id),
-                None => Plan::DocFull,
-            },
-        })
-    }
+    // Teen hisse: (1) `plan_select` (plan.rs) = kaunsa source (kuch padhe bina), (2) `pipeline` = lazy iterator
+    // `source -> filter` (-> sort), (3) `select` = us par `limit` laga kar collect. `limit` iterator ka `take` hai,
+    // isliye index order mile to limit poori hote hi source aage nahi padha jaata.
 
     // Plan ka source, lazy. `after` = pichhli row ki resume key (cursor): us ke BAAD se. Item = (resume_key, row).
     // Ek-row wale sources (pk/doc id) ki resume key khaali hai; `after` diya ho to wo pehle hi de chuke, to khaali.
@@ -709,10 +639,18 @@ impl Executor {
         };
         Ok(match plan {
             Plan::Pk(pk) => single(txn.get_row(schema, pk)?),
-            Plan::Index { index, value } => Box::new(
-                txn.find_by_index_iter(schema, index, value, after)?
+            Plan::PkRange(range) => Box::new(
+                txn.scan_pk_range_iter(schema, range, after)?
                     .map(|i| i.map_err(ExecError::from)),
             ),
+            Plan::Index { index, range } => Box::new(
+                txn.scan_index_range_iter(schema, index, range, after)?
+                    .map(|i| i.map_err(ExecError::from)),
+            ),
+            // sort ko filter ke BAAD chalna hai: `pipeline` sambhalta hai
+            Plan::Sorted { .. } => {
+                return Err(ExecError::Unsupported("sort source nahi hai".into()))
+            }
             Plan::Full => Box::new(
                 txn.scan_rows_iter(schema, after)?
                     .map(|i| i.map_err(ExecError::from)),
@@ -750,8 +688,9 @@ impl Executor {
         })
     }
 
-    // `source -> filter` ka lazy pipeline. Source se jitni rows nikli, `rows_scanned` mein ginti jaati hain (limit ke
+    // `source -> filter` ka lazy pipeline (`Plan::Sorted` par uske upar sort, jo `page` rows tak rakhta hai). Source se jitni rows nikli, `rows_scanned` mein ginti jaati hain (limit ke
     // baad scan ruka ya nahi, test isse dekhte hain).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn pipeline<'a>(
         &'a self,
         txn: &'a ModelTxn,
@@ -759,7 +698,14 @@ impl Executor {
         plan: &Plan,
         filter: Option<&'a Expr>,
         after: Option<&[u8]>,
+        page: Option<usize>,
+        work: &mut WorkMem,
     ) -> Result<Rows<'a>> {
+        if let Plan::Sorted { source, keys } = plan {
+            // andar ka scan poora (resume key sort key par lagti hai, source par nahi)
+            let inner = self.pipeline(txn, schema, source, filter, None, None, work)?;
+            return sorted(inner, schema, keys, after, page, work);
+        }
         let source = self.open_source(txn, schema, plan, after)?;
         let counter = &self.rows_scanned;
         let counted = source.inspect(move |item| {
@@ -794,11 +740,14 @@ impl Executor {
         txn: &ModelTxn,
         schema: &TableSchema,
         filter: Option<&Expr>,
+        order: &[OrderKey],
         limit: Option<usize>,
         work: &mut WorkMem,
     ) -> Result<Vec<Vec<Datum>>> {
-        let plan = self.plan_select(schema, filter)?;
-        let rows = self.pipeline(txn, schema, &plan, filter, None)?;
+        let plan = self.plan_select(schema, filter, order, limit)?;
+        // sort wale plan ki rows buffer bharte waqt hi gin li jaati hain
+        let presorted = matches!(plan, Plan::Sorted { .. });
+        let rows = self.pipeline(txn, schema, &plan, filter, None, limit, work)?;
         // `take` limit par iterator ko aage nahi badhne deta.
         let rows: Box<dyn Iterator<Item = _>> = match limit {
             Some(l) => Box::new(rows.take(l)),
@@ -807,7 +756,9 @@ impl Executor {
         // Har row buffer mein judne se PEHLE ginti: seema paar hote hi scan ruk jaata hai.
         rows.map(|r| {
             let (_, row) = r?;
-            work.charge(Datum::row_mem_bytes(&row))?;
+            if !presorted {
+                work.charge(Datum::row_mem_bytes(&row))?;
+            }
             Ok(row)
         })
         .collect()
@@ -865,7 +816,7 @@ impl Executor {
             }
             changes.push((i, coerce(&schema.columns[i], v.clone())?));
         }
-        let rows = self.select(txn, schema, Some(filter), None, work)?;
+        let rows = self.select(txn, schema, Some(filter), &[], None, work)?;
         let n = rows.len();
         for mut row in rows {
             for (i, v) in &changes {
@@ -989,7 +940,7 @@ impl Executor {
                 });
             }
         }
-        let rows = self.select(txn, schema, Some(f), None, work)?;
+        let rows = self.select(txn, schema, Some(f), &[], None, work)?;
         Ok(Filter::PkIn(
             rows.iter().map(|r| pick(r, &schema.primary_key)).collect(),
         ))
@@ -1042,7 +993,7 @@ fn column_indices(schema: &TableSchema, names: &[String]) -> Result<Vec<usize>> 
 }
 
 // Row se column ki value. Document mein anjaan field = `None` (match nahi), baaki mein pehle hi validate ho chuka.
-fn row_get(schema: &TableSchema, row: &[Datum], col: &str) -> Result<Option<Datum>> {
+pub(crate) fn row_get(schema: &TableSchema, row: &[Datum], col: &str) -> Result<Option<Datum>> {
     if schema.model == DataModel::Document {
         return Ok(match (col, &row[1]) {
             ("id", _) => Some(row[0].clone()),
@@ -1059,7 +1010,7 @@ fn row_get(schema: &TableSchema, row: &[Datum], col: &str) -> Result<Option<Datu
 }
 
 // Value ko column ke type mein: Int->Float, Text->Json/Bytes. Baaki jaisa hai (model `check_row` pakdega).
-fn coerce(col: &ColumnDef, v: Datum) -> Result<Datum> {
+pub(crate) fn coerce(col: &ColumnDef, v: Datum) -> Result<Datum> {
     Ok(match (col.ty, v) {
         (ColType::Float, Datum::Int(i)) => Datum::Float(i as f64),
         (ColType::Json, Datum::Text(s)) => Datum::Json(

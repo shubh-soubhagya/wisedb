@@ -4,6 +4,7 @@ pub mod applier;
 pub mod error;
 pub mod eval;
 pub mod executor;
+mod plan;
 pub mod session;
 pub mod stream;
 

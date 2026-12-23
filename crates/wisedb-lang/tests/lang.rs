@@ -135,7 +135,8 @@ fn every_op_type_parses() {
             table: "users".into(),
             cols: Projection::All,
             filter: None,
-            limit: None
+            limit: None,
+            order: vec![],
         }
     );
     assert_eq!(
@@ -146,6 +147,7 @@ fn every_op_type_parses() {
             cols: Projection::Columns(vec!["id".into(), "name".into()]),
             filter: Some(cmp("age", CmpOp::Gt, Datum::Int(18))),
             limit: Some(10),
+            order: vec![],
         }
     );
     // Remove, Modify.
@@ -343,6 +345,13 @@ fn unfilled_template_fails_and_lists_every_placeholder() {
         "TYPE_VECTOR",
         "KW_NULLABLE",
         "LIT_NULL",
+        "OP_LE",
+        "OP_GE",
+        "KW_BETWEEN",
+        "KW_ASC",
+        "KW_DESC",
+        "KW_UNIQUE",
+        "KW_ORDER_BY",
     ] {
         assert!(
             list.iter().any(|p| p == must),
@@ -511,6 +520,7 @@ levels = { strong = "pakka", eventual = "jaldi baazi" }
                 Expr::Not(cmp("shahar", CmpOp::Eq, Datum::Text("x".into())).into()).into()
             )),
             limit: None,
+            order: vec![],
         }
     );
     // Newline = statement ka ant; do statements.
@@ -554,7 +564,13 @@ fn lit() -> impl Strategy<Value = Datum> {
 fn expr() -> impl Strategy<Value = Expr> {
     let leaf = (
         "[a-z]{1,4}",
-        prop_oneof![Just(CmpOp::Eq), Just(CmpOp::Lt), Just(CmpOp::Gt)],
+        prop_oneof![
+            Just(CmpOp::Eq),
+            Just(CmpOp::Lt),
+            Just(CmpOp::Gt),
+            Just(CmpOp::Le),
+            Just(CmpOp::Ge)
+        ],
         lit(),
     )
         .prop_filter("naam reserved na ho", |(c, _, _)| {
@@ -578,6 +594,8 @@ fn print(e: &Expr) -> String {
                 CmpOp::Eq => "==",
                 CmpOp::Lt => "<",
                 CmpOp::Gt => ">",
+                CmpOp::Le => "<=",
+                CmpOp::Ge => ">=",
             };
             let v = match value {
                 Datum::Int(i) => i.to_string(),
@@ -604,7 +622,7 @@ proptest! {
         let text = format!("kw_get kw_all kw_from t kw_when {}{}", print(&e),
             limit.map(|n| format!(" kw_cap {n}")).unwrap_or_default());
         let op = l.parse(&text).unwrap();
-        prop_assert_eq!(op, Op::Fetch { table: "t".into(), cols: Projection::All, filter: Some(e), limit });
+        prop_assert_eq!(op, Op::Fetch { table: "t".into(), cols: Projection::All, filter: Some(e), limit, order: vec![] });
     }
 
     // Kuch bhi input: error ya Ok, panic kabhi nahi.
@@ -740,4 +758,104 @@ fn admin_ops_parse() {
     // id negative nahi, addr string hona chahiye
     assert!(l.parse("kw_node_drop -1;").is_err());
     assert!(l.parse("kw_node_add 4 5;").is_err());
+}
+
+// Day 52: le / ge / between, order by, composite / desc / unique index.
+#[test]
+fn range_operators_order_by_and_composite_index_parse() {
+    use wisedb_lang::OrderKey;
+    let l = test_lang();
+    let key = |col: &str, desc: bool| OrderKey {
+        col: col.into(),
+        desc,
+    };
+    let filter = |text: &str| match l.parse(&format!("kw_get kw_all kw_from t kw_when {text}")) {
+        Ok(Op::Fetch { filter, .. }) => filter.unwrap(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(filter("a <= 1"), cmp("a", CmpOp::Le, Datum::Int(1)));
+    assert_eq!(filter("a >= 1"), cmp("a", CmpOp::Ge, Datum::Int(1)));
+    // between = >= aur <=, aur uske baad wala `and` alag shart jodta hai
+    let between = Expr::And(
+        cmp("a", CmpOp::Ge, Datum::Int(1)).into(),
+        cmp("a", CmpOp::Le, Datum::Int(5)).into(),
+    );
+    assert_eq!(filter("a kw_between 1 kw_and 5"), between);
+    assert_eq!(
+        filter("a kw_between 1 kw_and 5 kw_and b == 2"),
+        Expr::And(between.into(), cmp("b", CmpOp::Eq, Datum::Int(2)).into())
+    );
+    let Ok(Op::Fetch { order, limit, .. }) =
+        l.parse("kw_get kw_all kw_from t kw_sort a kw_desc , b , c kw_asc kw_cap 3")
+    else {
+        panic!("fetch");
+    };
+    assert_eq!(
+        order,
+        vec![key("a", true), key("b", false), key("c", false)]
+    );
+    assert_eq!(limit, Some(3));
+    let index = |text: &str| match l.parse(text) {
+        Ok(Op::CreateIndex { col, kind, .. }) => (col, kind),
+        other => panic!("{other:?}"),
+    };
+    // single ascending: pehle jaisa hi Op
+    assert_eq!(
+        index("kw_make kw_idx t . a"),
+        ("a".into(), IndexKind::Secondary)
+    );
+    assert_eq!(
+        index("kw_make kw_idx t . a kw_desc , b"),
+        (
+            "a".into(),
+            IndexKind::Ordered {
+                first_desc: true,
+                more: vec![key("b", false)],
+                unique: false
+            }
+        )
+    );
+    assert_eq!(
+        index("kw_make kw_unique kw_idx t . a"),
+        (
+            "a".into(),
+            IndexKind::Ordered {
+                first_desc: false,
+                more: vec![],
+                unique: true
+            }
+        )
+    );
+    // prepared: between ke dono taraf param
+    let p = l
+        .prepare("kw_get kw_all kw_from t kw_when a kw_between kw_arg kw_and kw_arg")
+        .unwrap();
+    let ops = l.bind(&p, &[Datum::Int(1), Datum::Int(5)]).unwrap();
+    let Op::Fetch {
+        filter: Some(f), ..
+    } = &ops[0]
+    else {
+        panic!("{ops:?}");
+    };
+    assert_eq!(*f, filter("a kw_between 1 kw_and 5"));
+}
+
+// Purani language file (le/ge/between/ordering ke bina) ab bhi load hoti hai.
+#[test]
+fn language_without_the_new_words_still_loads() {
+    let old = include_str!("../../../lang/test.lang.toml")
+        .lines()
+        .filter(|line| {
+            !["le =", "ge =", "between =", "[ordering]", "asc =", "desc ="]
+                .iter()
+                .any(|p| line.starts_with(p))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let l = Language::from_toml(&old).unwrap();
+    assert!(l.parse("kw_get kw_all kw_from t kw_sort a").is_ok());
+    assert!(l
+        .parse("kw_get kw_all kw_from t kw_sort a kw_desc")
+        .is_err());
+    assert!(l.parse("kw_get kw_all kw_from t kw_when a <= 1").is_err());
 }

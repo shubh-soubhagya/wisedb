@@ -1,0 +1,436 @@
+//! Planner (Day 52): rows kahan se aayengi, aur ORDER BY index se milega ya sort karna padega.
+//!
+//! Niyam-adharit (stats nahi, wo Day 56): primary key puri mili -> `get_row`. Warna har **ordered path** (pk, har
+//! secondary index) ko dekho: kitne leading columns `==` mein hain, agle column par range hai?, aur kya uska order
+//! ORDER BY se mel khata hai? Sabse achha path jeetta hai; koi kaam ka na ho to poori table. Planner sirf "kitni rows
+//! padhni" tay karta hai: poora filter hamesha rows par dobara lagta hai.
+
+use std::collections::{BTreeMap, HashSet};
+
+use wisedb_lang::{CmpOp, Expr, OrderKey};
+use wisedb_model::{
+    encode_datum, Bound, ColType, ColumnDef, DataModel, Datum, KeyRange, TableSchema,
+};
+use wisedb_storage::WorkMem;
+
+use crate::error::{ExecError, Result};
+use crate::eval::{columns as expr_columns, eq_conjuncts};
+use crate::executor::{coerce, out_columns, row_get, Executor, Rows};
+
+/// Select ka source: kuch padhe bina tay hota hai ki rows kahan se aayengi.
+#[derive(Clone, Debug)]
+pub(crate) enum Plan {
+    /// Primary key equality: ek `get_row`.
+    Pk(Vec<Datum>),
+    /// Primary key ke prefix / range par scan.
+    PkRange(KeyRange),
+    /// Secondary index par prefix / range scan.
+    Index { index: String, range: KeyRange },
+    /// Poori table (pk order).
+    Full,
+    /// Wide-column: ek partition.
+    Partition(Vec<Datum>),
+    /// Document: ek id.
+    DocId(Datum),
+    /// Document collection ka poora scan.
+    DocFull,
+    /// Source ka order ORDER BY se mel nahi khaata: saari rows lekar sort.
+    Sorted {
+        source: Box<Plan>,
+        keys: Vec<OrderKey>,
+    },
+}
+
+// Filter ke top-level `and` wale `col <op> value`.
+fn conjuncts<'a>(expr: &'a Expr, out: &mut Vec<(&'a str, CmpOp, &'a Datum)>) {
+    match expr {
+        Expr::Cmp { col, op, value } => out.push((col, *op, value)),
+        Expr::And(a, b) => {
+            conjuncts(a, out);
+            conjuncts(b, out);
+        }
+        // or / not ke andar ki shartein har row par lagu nahi hoti: unse seema nahi banate
+        _ => {}
+    }
+}
+
+// Ek column par filter se nikli jaankari.
+#[derive(Default)]
+struct ColBounds {
+    eq: Option<Datum>,
+    lower: Option<Bound>,
+    upper: Option<Bound>,
+}
+
+// `new` purani seema se tang hai? (lower: badi value, upper: chhoti; barabar par exclusive.)
+fn tighten(slot: &mut Option<Bound>, new: Bound, lower: bool) {
+    let better = match slot {
+        None => true,
+        Some(old) => match new.value.cmp(&old.value) {
+            std::cmp::Ordering::Greater => lower,
+            std::cmp::Ordering::Less => !lower,
+            std::cmp::Ordering::Equal => !new.inclusive,
+        },
+    };
+    if better {
+        *slot = Some(new);
+    }
+}
+
+fn column_bounds(col: &ColumnDef, conj: &[(&str, CmpOp, &Datum)]) -> ColBounds {
+    let mut out = ColBounds::default();
+    for &(name, op, value) in conj {
+        if name != col.name {
+            continue;
+        }
+        // type mel na khaye (jaise Int column vs 1.5) to seema mat banao: filter rows par waise bhi lagta hai
+        let Ok(v) = coerce(col, value.clone()) else {
+            continue;
+        };
+        // Null ke saath `<`, `>` kabhi sach nahi: seema bekaar
+        if v == Datum::Null && op != CmpOp::Eq {
+            continue;
+        }
+        let bound = |value: Datum, inclusive: bool| Bound { value, inclusive };
+        // Float zero: tulna mein -0.0 == 0.0, par index mein do alag keys. Isliye dono ko dhakne wali seema.
+        let zero = col.ty == ColType::Float && matches!(v, Datum::Float(f) if f == 0.0);
+        let (neg, pos) = if zero {
+            (Datum::Float(-0.0), Datum::Float(0.0))
+        } else {
+            (v.clone(), v.clone())
+        };
+        match op {
+            CmpOp::Eq if zero => {
+                tighten(&mut out.lower, bound(neg, true), true);
+                tighten(&mut out.upper, bound(pos, true), false);
+            }
+            CmpOp::Eq => {
+                out.eq.get_or_insert(v);
+            }
+            CmpOp::Gt => tighten(&mut out.lower, bound(pos, false), true),
+            CmpOp::Ge => tighten(&mut out.lower, bound(neg, true), true),
+            CmpOp::Lt => tighten(&mut out.upper, bound(neg, false), false),
+            CmpOp::Le => tighten(&mut out.upper, bound(pos, true), false),
+        }
+    }
+    out
+}
+
+// Kya source ka order `seq` (column, desc), jo aakhir mein unique ho jaata hai, `order` ko poora karta hai?
+// `constant` columns ki value har row mein ek hai, to wo order par asar nahi daalte.
+fn satisfies(order: &[OrderKey], seq: &[(&str, bool)], constant: &HashSet<&str>) -> bool {
+    let mut seen = HashSet::new();
+    let mut seq = seq
+        .iter()
+        .filter(|(c, _)| !constant.contains(c) && seen.insert(*c));
+    let mut next = seq.next();
+    for key in order {
+        if constant.contains(key.col.as_str()) {
+            continue;
+        }
+        match next {
+            // seq ke saare columns lag chuke: rows unique ho chuki, aage ke order columns ka asar nahi
+            None => return true,
+            Some(&(c, desc)) if c == key.col && desc == key.desc => next = seq.next(),
+            Some(_) => return false,
+        }
+    }
+    true
+}
+
+// ORDER BY ke columns maujood aur sort hone layak hain?
+fn check_order(schema: &TableSchema, order: &[OrderKey]) -> Result<()> {
+    // document schemaless hai: koi bhi field naam chalta hai
+    if schema.model == DataModel::Document {
+        return Ok(());
+    }
+    for key in order {
+        let col = schema
+            .columns
+            .iter()
+            .find(|c| c.name == key.col)
+            .ok_or_else(|| ExecError::NoSuchColumn {
+                table: schema.name.clone(),
+                column: key.col.clone(),
+            })?;
+        if !col.ty.is_keyable() {
+            return Err(ExecError::BadValue(format!(
+                "`{}` par order nahi ho sakta",
+                col.name
+            )));
+        }
+    }
+    Ok(())
+}
+
+// Path ka score: (poora unique match, `==` columns, range?, order mel?, pk?). Bada jeetta hai.
+type Score = (bool, usize, bool, bool, bool);
+
+// Relational access path: pk ya ek index.
+struct Path<'a> {
+    // `None` = primary key.
+    index: Option<&'a str>,
+    cols: Vec<(usize, bool)>,
+    unique: bool,
+}
+
+fn relational(
+    schema: &TableSchema,
+    conj: &[(&str, CmpOp, &Datum)],
+    order: &[OrderKey],
+    limit: Option<usize>,
+) -> (Plan, bool) {
+    let name = |i: usize| schema.columns[i].name.as_str();
+    let bounds: Vec<ColBounds> = schema
+        .columns
+        .iter()
+        .map(|c| column_bounds(c, conj))
+        .collect();
+    let constant: HashSet<&str> = (0..bounds.len())
+        .filter(|&i| bounds[i].eq.is_some())
+        .map(name)
+        .collect();
+    // poori primary key mili: ek hi row, order apne aap
+    let pk: Option<Vec<Datum>> = schema
+        .primary_key
+        .iter()
+        .map(|&i| bounds[i].eq.clone())
+        .collect();
+    if let Some(pk) = pk {
+        return (Plan::Pk(pk), true);
+    }
+    let pk_path = Path {
+        index: None,
+        cols: schema.primary_key.iter().map(|&i| (i, false)).collect(),
+        unique: true,
+    };
+    let paths = std::iter::once(pk_path).chain(schema.indexes.iter().map(|ix| {
+        Path {
+            index: Some(ix.name.as_str()),
+            cols: ix
+                .columns()
+                .into_iter()
+                .enumerate()
+                .map(|(i, c)| (c, ix.order(i) == wisedb_model::SortOrder::Desc))
+                .collect(),
+            unique: ix.unique,
+        }
+    }));
+    // poori table pk order mein aati hai
+    let pk_seq: Vec<(&str, bool)> = schema
+        .primary_key
+        .iter()
+        .map(|&i| (name(i), false))
+        .collect();
+    let full_sorted = satisfies(order, &pk_seq, &constant);
+    let mut best: Option<(Score, Plan, bool)> = None;
+    for path in paths {
+        let eq: Vec<Datum> = path
+            .cols
+            .iter()
+            .map_while(|&(c, _)| bounds[c].eq.clone())
+            .collect();
+        let p = eq.len();
+        let mut range = KeyRange::equal(eq);
+        if let Some(&(c, _)) = path.cols.get(p) {
+            range.lower = bounds[c].lower.clone();
+            range.upper = bounds[c].upper.clone();
+            // sirf upar ki seema: Null (sabse chhota) rows filter mein vaise bhi girengi, scan hi mat karo
+            if range.lower.is_none() && range.upper.is_some() {
+                range.lower = Some(Bound {
+                    value: Datum::Null,
+                    inclusive: false,
+                });
+            }
+        }
+        let ranged = range.lower.is_some() || range.upper.is_some();
+        // index ke baad bache columns, phir pk (entry key mein pk hi aata hai)
+        let seq: Vec<(&str, bool)> = path.cols[p..]
+            .iter()
+            .map(|&(c, desc)| (name(c), desc))
+            .chain(pk_seq.iter().copied())
+            .collect();
+        let sorted = satisfies(order, &seq, &constant);
+        // sirf order ke liye index tabhi: limit ho (warna har row ka random lookup sort se mehenga)
+        let order_only = sorted && !order.is_empty() && !full_sorted && limit.is_some();
+        if p == 0 && !ranged && !order_only {
+            continue;
+        }
+        let point = path.unique && p == path.cols.len() && !range.eq.contains(&Datum::Null);
+        // zyada eq columns > range > order mel > pk (row lookup bachta hai); barabari par pehla
+        let score = (point, p, ranged, sorted, path.index.is_none());
+        if best.as_ref().is_none_or(|(s, _, _)| score > *s) {
+            let plan = match path.index {
+                None => Plan::PkRange(range),
+                Some(index) => Plan::Index {
+                    index: index.to_string(),
+                    range,
+                },
+            };
+            best = Some((score, plan, sorted));
+        }
+    }
+    match best {
+        Some((_, plan, sorted)) => (plan, sorted),
+        None => (Plan::Full, full_sorted),
+    }
+}
+
+impl Executor {
+    // Kaunsa source, aur zaroorat ho to upar sort. Kuch padhta nahi.
+    pub(crate) fn plan_select(
+        &self,
+        schema: &TableSchema,
+        filter: Option<&Expr>,
+        order: &[OrderKey],
+        limit: Option<usize>,
+    ) -> Result<Plan> {
+        let names = out_columns(schema);
+        if schema.model != DataModel::Document {
+            let mut used = Vec::new();
+            if let Some(f) = filter {
+                expr_columns(f, &mut used);
+            }
+            for c in used {
+                if !names.contains(&c) {
+                    return Err(ExecError::NoSuchColumn {
+                        table: schema.name.clone(),
+                        column: c,
+                    });
+                }
+            }
+        }
+        check_order(schema, order)?;
+        let mut conj = Vec::new();
+        let mut eqs = Vec::new();
+        if let Some(f) = filter {
+            conjuncts(f, &mut conj);
+            eq_conjuncts(f, &mut eqs);
+        }
+        let eq_of = |col: &str| eqs.iter().find(|(c, _)| c == col).map(|(_, v)| v.clone());
+        let (plan, sorted) = match schema.model {
+            DataModel::Relational => relational(schema, &conj, order, limit),
+            DataModel::WideColumn => {
+                let part: Option<Vec<Datum>> = schema
+                    .partition_key
+                    .iter()
+                    .map(|&i| {
+                        eq_of(&schema.columns[i].name)
+                            .map(|v| coerce(&schema.columns[i], v))
+                            .transpose()
+                    })
+                    .collect::<Result<Option<Vec<_>>>>()?;
+                let Some(part) = part else {
+                    return Err(ExecError::Unsupported(
+                        "wide-column read mein saare partition columns par == chahiye (full scan nahi)"
+                            .into(),
+                    ));
+                };
+                // partition ke andar rows clustering order mein hi padi hain
+                let constant: HashSet<&str> = eqs.iter().map(|(c, _)| c.as_str()).collect();
+                let seq: Vec<(&str, bool)> = schema
+                    .clustering_key
+                    .iter()
+                    .enumerate()
+                    .map(|(n, &i)| {
+                        let desc = schema.clustering_desc.get(n).copied().unwrap_or(false);
+                        (schema.columns[i].name.as_str(), desc)
+                    })
+                    .collect();
+                let sorted = satisfies(order, &seq, &constant);
+                (Plan::Partition(part), sorted)
+            }
+            DataModel::Document => match eq_of("id") {
+                Some(id) => (Plan::DocId(id), true),
+                None => {
+                    let sorted = satisfies(order, &[("id", false)], &HashSet::new());
+                    (Plan::DocFull, sorted)
+                }
+            },
+        };
+        Ok(if sorted {
+            plan
+        } else {
+            Plan::Sorted {
+                source: Box::new(plan),
+                keys: order.to_vec(),
+            }
+        })
+    }
+}
+
+// Row ki sort key: bytes ka order = ORDER BY ka order (index wali encoding hi), ant mein pk taaki key unique ho.
+fn sort_key(schema: &TableSchema, row: &[Datum], keys: &[OrderKey]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let push = |out: &mut Vec<u8>, d: &Datum, desc: bool| {
+        let start = out.len();
+        encode_datum(out, d);
+        if desc {
+            // encoding prefix-free hai, to bytes ulte karne se order ulta ho jaata hai
+            out[start..].iter_mut().for_each(|b| *b = !*b);
+        }
+    };
+    for k in keys {
+        let mut value = row_get(schema, row, &k.col)?.unwrap_or(Datum::Null);
+        // document field mein Int aur Float mile-jule ho sakte hain: dono ko ek number line par
+        if schema.model == DataModel::Document && k.col != "id" {
+            if let Datum::Int(i) = value {
+                value = Datum::Float(i as f64);
+            }
+        }
+        push(&mut out, &value, k.desc);
+    }
+    match schema.model {
+        DataModel::Relational => {
+            for &i in &schema.primary_key {
+                push(&mut out, &row[i], false);
+            }
+        }
+        DataModel::WideColumn => {
+            for (n, &i) in schema.clustering_key.iter().enumerate() {
+                let desc = schema.clustering_desc.get(n).copied().unwrap_or(false);
+                push(&mut out, &row[i], desc);
+            }
+        }
+        DataModel::Document => push(&mut out, &row[0], false),
+    }
+    Ok(out)
+}
+
+/// Sort wala source: `after` (sort key) ke baad ki sabse chhoti `page` rows. `page` diya ho to memory O(page):
+/// bada wala turant bahar. Rows buffer mein `work` mein gini jaati hain. Resume key = sort key.
+pub(crate) fn sorted<'a>(
+    source: Rows<'a>,
+    schema: &TableSchema,
+    keys: &[OrderKey],
+    after: Option<&[u8]>,
+    page: Option<usize>,
+    work: &mut WorkMem,
+) -> Result<Rows<'a>> {
+    let mut kept: BTreeMap<Vec<u8>, (usize, Vec<Datum>)> = BTreeMap::new();
+    // abhi buffer mein kitna, aur ab tak `work` mein kitna charge hua
+    let (mut held, mut charged) = (0usize, 0usize);
+    if page == Some(0) {
+        return Ok(Box::new(std::iter::empty()));
+    }
+    for item in source {
+        let (_, row) = item?;
+        let key = sort_key(schema, &row, keys)?;
+        if after.is_some_and(|a| key.as_slice() <= a) {
+            continue;
+        }
+        let bytes = key.len() + Datum::row_mem_bytes(&row);
+        held += bytes;
+        kept.insert(key, (bytes, row));
+        if page.is_some_and(|p| kept.len() > p) {
+            if let Some((_, (b, _))) = kept.pop_last() {
+                held -= b;
+            }
+        }
+        if held > charged {
+            work.charge(held - charged)?;
+            charged = held;
+        }
+    }
+    Ok(Box::new(kept.into_iter().map(|(k, (_, row))| Ok((k, row)))))
+}
