@@ -31,6 +31,8 @@ pub enum SlotKind {
     Assignments,
     /// Consistency level ka word.
     Level,
+    /// `naam [asc|desc]`, ...
+    OrderList,
 }
 
 impl SlotKind {
@@ -47,6 +49,7 @@ impl SlotKind {
             "projection" => Self::Projection,
             "assignments" => Self::Assignments,
             "level" => Self::Level,
+            "order_list" => Self::OrderList,
             _ => return None,
         })
     }

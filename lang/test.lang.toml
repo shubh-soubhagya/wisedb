@@ -16,6 +16,13 @@ gt = ">"
 and = "kw_and"
 or = "kw_or"
 not = "kw_not"
+le = "<="
+ge = ">="
+between = "kw_between"
+
+[ordering]
+asc = "kw_asc"
+desc = "kw_desc"
 
 [literals]
 true = "kw_yes"
@@ -53,7 +60,12 @@ pattern = "kw_drop kw_tbl <name:ident>"
 [commands.create_index]
 op = "CreateIndex"
 index = "secondary"
-pattern = "kw_make kw_idx <table:ident> . <col:ident>"
+pattern = "kw_make kw_idx <table:ident> . <cols:order_list>"
+
+[commands.create_unique_index]
+op = "CreateIndex"
+index = "unique"
+pattern = "kw_make kw_unique kw_idx <table:ident> . <cols:order_list>"
 
 [commands.create_hnsw]
 op = "CreateIndex"
@@ -66,7 +78,7 @@ pattern = "kw_put <table:ident> ( <cols:ident_list> ) kw_rows <rows:row_list>"
 
 [commands.fetch]
 op = "Fetch"
-pattern = "kw_get <cols:projection> kw_from <table:ident> [ kw_when <filter:expr> ] [ kw_cap <limit:int> ]"
+pattern = "kw_get <cols:projection> kw_from <table:ident> [ kw_when <filter:expr> ] [ kw_sort <order:order_list> ] [ kw_cap <limit:int> ]"
 
 [commands.remove]
 op = "Remove"

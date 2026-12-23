@@ -46,6 +46,8 @@ pub fn eval(
                         CmpOp::Eq => ord == Ordering::Equal,
                         CmpOp::Lt => ord == Ordering::Less,
                         CmpOp::Gt => ord == Ordering::Greater,
+                        CmpOp::Le => ord != Ordering::Greater,
+                        CmpOp::Ge => ord != Ordering::Less,
                     },
                     // NaN: koi tulna sach nahi.
                     None if both_numeric(&have, value) => false,
