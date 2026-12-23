@@ -4,14 +4,17 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use proptest::prelude::*;
 use tempfile::{tempdir, TempDir};
 
+use crate::compaction::{CompactionJob, CompactionPicker, L0Picker, PickInput};
 use crate::{
-    Db, DbOptions, Engine, SsTableOptions, StorageError, SyncMode, Wal, WalRecord, WriteBatch,
+    CompactionFilter, CompactionSession, Db, DbOptions, Engine, Entry, SsTableOptions,
+    StorageError, SyncMode, Wal, WalRecord, WriteBatch,
 };
 
 fn b(s: &str) -> Bytes {
@@ -32,6 +35,8 @@ fn opts(memtable_size_limit: usize) -> DbOptions {
         l0_compaction_trigger: 4,
         // Chhoti files: compaction ka output kai tables mein tootna test ho.
         target_file_size: 2048,
+        // Baaki (checkpoint, stall, manifest) default.
+        ..DbOptions::default()
     }
 }
 
@@ -334,10 +339,11 @@ fn many_flushes_match_a_model_before_and_after_reopen() {
         // Background flush chal rahe hain; ab bhi sab sahi dikhna chahiye.
         check(&db, &model);
         db.flush().unwrap();
-        // Compaction chal rahi hai: L0 trigger se upar nahi rehta, aur data L1 mein pahunch chuka hai.
-        let stats = db.stats();
-        assert!(stats.l0_table_ids.len() <= 8, "L0 bhar gaya: {stats:?}");
-        assert!(!stats.l1_table_ids.is_empty(), "compaction hui hi nahi");
+        // Compaction alag thread par hai: pakadne ka mauka do, phir L0 trigger tak aur data L1 mein.
+        wait_until("compaction pakad le", || {
+            let stats = db.stats();
+            stats.l0_table_ids.len() <= 4 && !stats.l1_table_ids.is_empty()
+        });
         check(&db, &model);
     }
     let db = open(&dir, opts(4096));
@@ -566,10 +572,7 @@ fn readers_never_see_data_vanish_during_flushes() {
             });
         }
     });
-    assert!(
-        db.stats().l0_table_ids.len() + db.stats().immutable_memtables > 0,
-        "koi flush hua hi nahi"
-    );
+    assert!(db.metrics().flushes > 0, "koi flush hua hi nahi");
 }
 
 // Random ops + flush + reopen, model se match.
@@ -891,12 +894,18 @@ fn dir_size(dir: &std::path::Path) -> u64 {
         .sum()
 }
 
-// Lagataar writes ke dauran bhi compaction starve na ho: L0 kabhi trigger + 1 se upar nahi jaana chahiye.
+// Lagataar writes ke dauran L0 bounded rahe: compaction alag thread par hai, to seema ab stop trigger hai (aur jo
+// MemTables pehle se frozen the wo uske upar flush ho sakte hain).
 #[test]
-fn compaction_is_not_starved_by_continuous_writes() {
+fn l0_stays_bounded_under_continuous_writes() {
     let dir = tempdir().unwrap();
-    let options = opts(1024);
-    let limit = options.l0_compaction_trigger + 1;
+    let options = DbOptions {
+        l0_slowdown_trigger: 6,
+        l0_stop_trigger: 8,
+        l0_slowdown_micros: 100,
+        ..opts(1024)
+    };
+    let limit = options.l0_stop_trigger + options.max_immutables;
     let db = open(&dir, options);
     let mut worst = 0;
     for i in 0..20_000u32 {
@@ -905,17 +914,407 @@ fn compaction_is_not_starved_by_continuous_writes() {
             b(&format!("value-{i:08}")),
         )
         .unwrap();
-        // Har kuch writes par L0 ginti dekho (flusher peeche chal raha hota hai).
+        // Har kuch writes par L0 ginti dekho.
         if i % 50 == 0 {
             worst = worst.max(db.stats().l0_table_ids.len());
         }
     }
     assert!(worst <= limit, "L0 {worst} tak badha, limit {limit}");
     db.flush().unwrap();
+    wait_until("compaction hui", || !db.stats().l1_table_ids.is_empty());
+}
+
+// ---- Day 46: checkpoint, compaction thread, stall, rate limit, manifest ----
+
+// Sleep-based assert nahi: shart poll karo, lambi timeout ke saath.
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !done() {
+        assert!(Instant::now() < deadline, "intezaar khatam: {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+// Test picker: `paused` ho to background compaction "ruki" rehti hai, warna asli niyam.
+struct PausablePicker {
+    paused: AtomicBool,
+    inner: L0Picker,
+}
+
+impl CompactionPicker for PausablePicker {
+    fn pick(&self, input: &PickInput<'_>) -> Option<CompactionJob> {
+        if self.paused.load(Ordering::SeqCst) {
+            return None;
+        }
+        self.inner.pick(input)
+    }
+}
+
+fn pause_compaction(db: &Db, trigger: usize) -> Arc<PausablePicker> {
+    let picker = Arc::new(PausablePicker {
+        paused: AtomicBool::new(true),
+        inner: L0Picker { trigger },
+    });
+    db.set_picker(picker.clone());
+    picker
+}
+
+// `n` alag L0 tables banao.
+fn make_l0_tables(db: &Db, n: usize) {
+    for t in 0..n {
+        db.put(b(&format!("table{t:02}")), b("v")).unwrap();
+        db.flush().unwrap();
+    }
+}
+
+#[test]
+fn idle_db_flushes_after_max_wal_age() {
+    let dir = tempdir().unwrap();
+    let options = DbOptions {
+        max_wal_age_secs: 1,
+        ..no_flush()
+    };
+    let db = open(&dir, options);
+    let written = Instant::now();
+    db.put(b("akela"), b("write")).unwrap();
+    // Koi aur write nahi, memtable bharne se bahut door: flush sirf umar ki wajah se ho sakta hai.
+    wait_until("time-based flush", || db.metrics().flushes == 1);
     assert!(
-        !db.stats().l1_table_ids.is_empty(),
-        "compaction hui hi nahi"
+        written.elapsed() >= Duration::from_millis(900),
+        "umar se pehle hi flush ho gaya"
     );
+    assert_eq!(db.stats().memtable_bytes, 0);
+    assert_eq!(db.metrics().checkpoint_rotations, 1);
+    // Purana WAL hat chuka, naya khaali.
+    wait_until("purana WAL hate", || {
+        let wals = files(dir.path(), "wal");
+        wals.len() == 1 && fs::metadata(&wals[0]).is_ok_and(|m| m.len() == 0)
+    });
+    assert_eq!(db.get(b"akela").unwrap(), Some(b("write")));
+}
+
+#[test]
+fn wal_size_limit_forces_a_flush_in_both_sync_paths() {
+    // OsDecides = `Wal` ka apna counter; EveryWrite = group commit ka counter.
+    for sync_mode in [SyncMode::OsDecides, SyncMode::EveryWrite] {
+        let dir = tempdir().unwrap();
+        let options = DbOptions {
+            max_wal_bytes: 2000,
+            sync_mode,
+            ..no_flush()
+        };
+        let db = open(&dir, options);
+        for i in 0..100u32 {
+            db.put(b("wahi-key"), b(&format!("value-{i:040}"))).unwrap();
+        }
+        db.flush().unwrap();
+        let m = db.metrics();
+        // ~70 bytes per record * 100 = ~7000 bytes -> 3 baar seema paar.
+        assert!(m.checkpoint_rotations >= 3, "{sync_mode:?}: {m}");
+        for wal in files(dir.path(), "wal") {
+            assert!(fs::metadata(wal).unwrap().len() < 2100);
+        }
+        assert_eq!(
+            db.get(b"wahi-key").unwrap(),
+            Some(b(&format!("value-{:040}", 99)))
+        );
+    }
+}
+
+// Compaction filter jo gate khulne tak compaction ko beech mein rok kar rakhta hai.
+#[derive(Default)]
+struct Blocker {
+    open: Mutex<bool>,
+    cv: Condvar,
+    // Jis thread par compaction chali.
+    thread: Mutex<Option<String>>,
+}
+
+struct BlockingFilter(Arc<Blocker>);
+struct BlockingSession(Arc<Blocker>);
+
+impl CompactionFilter for BlockingFilter {
+    fn expand_range(&self, lo: &[u8], hi: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        (lo.to_vec(), hi.to_vec())
+    }
+    fn begin(&self) -> Box<dyn CompactionSession> {
+        Box::new(BlockingSession(self.0.clone()))
+    }
+}
+
+impl CompactionSession for BlockingSession {
+    fn keep(&mut self, _key: &[u8], _entry: &Entry) -> crate::Result<bool> {
+        *self.0.thread.lock().unwrap() = std::thread::current().name().map(String::from);
+        let guard = self.0.open.lock().unwrap();
+        // Safety timeout: test fail ho to bhi hamesha ke liye na atke.
+        let _ = self
+            .0
+            .cv
+            .wait_timeout_while(guard, Duration::from_secs(120), |open| !*open)
+            .unwrap();
+        Ok(true)
+    }
+}
+
+#[test]
+fn flush_is_not_blocked_by_a_running_compaction() {
+    let dir = tempdir().unwrap();
+    let options = DbOptions {
+        l0_compaction_trigger: 1,
+        compaction_threads: 2,
+        ..no_flush()
+    };
+    let db = Arc::new(open(&dir, options));
+    let blocker = Arc::new(Blocker::default());
+    db.set_compaction_filter(Arc::new(BlockingFilter(blocker.clone())));
+    make_l0_tables(&db, 2);
+    wait_until("compaction shuru", || {
+        blocker.thread.lock().unwrap().is_some()
+    });
+    let name = blocker.thread.lock().unwrap().clone().unwrap();
+    assert!(
+        name.starts_with("wisedb-compact-"),
+        "compaction {name} par chali"
+    );
+    // Compaction abhi ruki hui hai. Flush phir bhi poore hone chahiye.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let writer = {
+        let db = db.clone();
+        std::thread::spawn(move || {
+            for t in 0..5 {
+                db.put(b(&format!("baad{t}")), b("v")).unwrap();
+                db.flush().unwrap();
+            }
+            tx.send(()).unwrap();
+        })
+    };
+    let finished = rx.recv_timeout(Duration::from_secs(30)).is_ok();
+    let l0 = db.stats().l0_table_ids.len();
+    *blocker.open.lock().unwrap() = true;
+    blocker.cv.notify_all();
+    writer.join().unwrap();
+    assert!(finished, "compaction ne flush ko rok diya");
+    assert!(l0 >= 7, "L0 = {l0}");
+    // Ruki compaction ke dauran aaye tables baad mein compact hote hain, data poora rehta hai.
+    wait_until("L0 khaali ho", || db.stats().l0_table_ids.len() <= 1);
+    assert_eq!(live_scan(&db).len(), 7);
+}
+
+#[test]
+fn slowdown_trigger_delays_each_write() {
+    let dir = tempdir().unwrap();
+    let options = DbOptions {
+        l0_compaction_trigger: 1,
+        l0_slowdown_trigger: 3,
+        l0_stop_trigger: 100,
+        l0_slowdown_micros: 2000,
+        ..no_flush()
+    };
+    let db = open(&dir, options);
+    let _picker = pause_compaction(&db, 1);
+    make_l0_tables(&db, 2);
+    db.put(b("tez"), b("v")).unwrap();
+    assert_eq!(db.metrics().write_slowdowns, 0, "trigger se neeche delay");
+    make_l0_tables(&db, 1);
+    let before = db.metrics();
+    for i in 0..10 {
+        db.put(b(&format!("dheema{i}")), b("v")).unwrap();
+    }
+    let after = db.metrics();
+    assert_eq!(after.write_slowdowns - before.write_slowdowns, 10);
+    assert!(
+        after.stall_micros - before.stall_micros >= 20_000,
+        "{after}"
+    );
+    assert_eq!(after.write_stops, 0);
+}
+
+#[test]
+fn stop_trigger_blocks_writes_until_compaction_catches_up() {
+    let dir = tempdir().unwrap();
+    let options = DbOptions {
+        l0_compaction_trigger: 1,
+        l0_slowdown_trigger: 3,
+        l0_stop_trigger: 4,
+        l0_slowdown_micros: 10,
+        ..opts(256)
+    };
+    let db = Arc::new(open(&dir, options));
+    let picker = pause_compaction(&db, 1);
+    const N: u32 = 500;
+    let writer = {
+        let db = db.clone();
+        std::thread::spawn(move || {
+            for i in 0..N {
+                db.put(b(&format!("key{i:05}")), b("0123456789012345"))
+                    .unwrap();
+            }
+        })
+    };
+    wait_until("writer ruke (ya khatam ho)", || {
+        db.metrics().write_stops >= 1 || writer.is_finished()
+    });
+    // Frozen MemTables flush ho jaayein, phir haalat jam jaati hai.
+    wait_until("flush khatam", || db.stats().immutable_memtables == 0);
+    assert!(!writer.is_finished(), "stop trigger par writes ruke nahi");
+    let l0 = db.stats().l0_table_ids.len();
+    assert!((4..=6).contains(&l0), "L0 = {l0}");
+    assert!(db.metrics().puts < u64::from(N));
+    // Compaction chalu: writer aage badhe aur sab likha mile.
+    picker.paused.store(false, Ordering::SeqCst);
+    wait_until("writer poora ho", || writer.is_finished());
+    writer.join().unwrap();
+    assert_eq!(live_scan(&db).len(), N as usize);
+    let m = db.metrics();
+    assert!(m.stall_micros > 0 && m.write_stops >= 1, "{m}");
+}
+
+// Ulti-seedhi settings (stop <= compaction trigger) se writes hamesha ke liye nahi atakne chahiye.
+#[test]
+fn stop_trigger_below_compaction_trigger_does_not_deadlock() {
+    let dir = tempdir().unwrap();
+    let options = DbOptions {
+        l0_compaction_trigger: 4,
+        l0_slowdown_trigger: 1,
+        l0_stop_trigger: 1,
+        l0_slowdown_micros: 1,
+        ..opts(256)
+    };
+    let db = Arc::new(open(&dir, options));
+    let writer = {
+        let db = db.clone();
+        std::thread::spawn(move || {
+            for i in 0..500u32 {
+                db.put(b(&format!("key{i:05}")), b("0123456789012345"))
+                    .unwrap();
+            }
+        })
+    };
+    wait_until("writer atka nahi", || writer.is_finished());
+    writer.join().unwrap();
+}
+
+// ~100 KB ke do L0 tables.
+fn load_two_tables(db: &Db) {
+    for t in 0..2 {
+        for i in 0..500u32 {
+            db.put(b(&format!("key{i:05}-{t}")), Bytes::from(vec![b'x'; 90]))
+                .unwrap();
+        }
+        db.flush().unwrap();
+    }
+}
+
+#[test]
+fn compaction_respects_the_rate_limit() {
+    let dir = tempdir().unwrap();
+    const RATE: u64 = 200_000;
+    let options = DbOptions {
+        compaction_rate_bytes: RATE,
+        ..no_flush()
+    };
+    let db = open(&dir, options);
+    load_two_tables(&db);
+    let started = Instant::now();
+    db.compact().unwrap();
+    let took = started.elapsed().as_secs_f64();
+    let m = db.metrics();
+    // 1000 entries * 100 bytes, padhna + likhna.
+    assert_eq!(m.compaction_bytes, 200_000);
+    // Burst (100 ms) ke alawa har byte rate par: ~0.9 s. Upar ki seema dheeli (loaded machine).
+    let floor = (m.compaction_bytes - RATE / 10) as f64 / RATE as f64;
+    assert!(took >= floor * 0.95, "{took} s, kam se kam {floor} s");
+    assert!(took < 60.0, "{took} s");
+    assert!(m.compaction_throttle_micros > 0, "{m}");
+    assert_eq!(live_scan(&db).len(), 1000);
+}
+
+// Bahut dheemi compaction ke beech drop: turant band ho, aadhi output na bache, data poora rahe.
+#[test]
+fn drop_abandons_a_throttled_compaction() {
+    let dir = tempdir().unwrap();
+    let options = DbOptions {
+        compaction_rate_bytes: 1000,
+        l0_compaction_trigger: 1,
+        ..no_flush()
+    };
+    {
+        let db = open(&dir, options);
+        // Har value 100 KB: limiter ka ek hi intezaar ~100 s ka, merge loop ka apna shutdown check wahan nahi pahunchta.
+        for t in 0..2 {
+            db.put(b(&format!("bada{t}")), Bytes::from(vec![b'x'; 100_000]))
+                .unwrap();
+            db.flush().unwrap();
+        }
+        wait_until("compaction shuru", || db.metrics().compaction_bytes > 0);
+        let started = Instant::now();
+        drop(db);
+        assert!(started.elapsed() < Duration::from_secs(60));
+    }
+    assert_eq!(files(dir.path(), "sst").len(), 2);
+    let db = open(&dir, no_flush());
+    assert_eq!(live_scan(&db).len(), 2);
+}
+
+#[test]
+fn manifest_is_rewritten_through_the_engine() {
+    let dir = tempdir().unwrap();
+    let options = DbOptions {
+        max_manifest_bytes: 200,
+        ..no_flush()
+    };
+    {
+        let db = open(&dir, options);
+        for round in 0..10 {
+            db.put(b(&format!("round{round}")), b("v")).unwrap();
+            db.flush().unwrap();
+            db.compact().unwrap();
+        }
+        assert!(db.metrics().manifest_rewrites > 0, "{}", db.metrics());
+    }
+    assert!(dir.path().join("CURRENT").exists());
+    let db = open(&dir, options);
+    assert_eq!(live_scan(&db).len(), 10);
+}
+
+// Picker hook: galat job (naya L0 akela, ya overlap wali L1 chhodna) Err de aur data waisa hi rahe.
+#[test]
+fn unsafe_compaction_jobs_are_refused() {
+    // `force` par hi job do, taaki background thread na chhede.
+    struct Bad(fn(&PickInput<'_>) -> Vec<u64>);
+    impl CompactionPicker for Bad {
+        fn pick(&self, input: &PickInput<'_>) -> Option<CompactionJob> {
+            input.force.then(|| CompactionJob {
+                inputs: (self.0)(input),
+                output_level: 1,
+            })
+        }
+    }
+    // Naya L0 + saari L1: L1 wali shart poori hai, sirf L0 ka kram galat hai.
+    let newest_l0_only: fn(&PickInput<'_>) -> Vec<u64> = |i| {
+        let l1 = i.levels[1].iter().map(|t| t.id);
+        std::iter::once(i.levels[0][0].id).chain(l1).collect()
+    };
+    let l0_without_l1: fn(&PickInput<'_>) -> Vec<u64> =
+        |i| i.levels[0].iter().map(|t| t.id).collect();
+    for bad in [newest_l0_only, l0_without_l1] {
+        let dir = tempdir().unwrap();
+        let db = open(&dir, no_flush());
+        db.put(b("k"), b("l1")).unwrap();
+        db.flush().unwrap();
+        db.compact().unwrap();
+        for v in ["purana", "naya"] {
+            db.put(b("k"), b(v)).unwrap();
+            db.flush().unwrap();
+        }
+        let before = db.stats();
+        db.set_picker(Arc::new(Bad(bad)));
+        let err = db.compact().unwrap_err();
+        assert!(matches!(err, StorageError::Corruption(_)), "{err:?}");
+        assert_eq!(db.stats().l0_table_ids, before.l0_table_ids);
+        assert_eq!(db.stats().l1_table_ids, before.l1_table_ids);
+        assert_eq!(db.get(b"k").unwrap(), Some(b("naya")));
+    }
 }
 
 // ---- Day 12: group commit, block cache ----
@@ -1033,7 +1432,7 @@ fn flush_counter_is_visible_as_soon_as_flush_returns() {
     let db = open(&dir, opts(usize::MAX));
     db.put(b("k"), b("v")).unwrap();
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-    let release_rx = std::sync::Mutex::new(release_rx);
+    let release_rx = Mutex::new(release_rx);
     // Hook: swap ho gaya, flusher yahin ruka rahe jab tak test release na kare (10 s ka safety timeout).
     db.set_after_swap_hook(Arc::new(move || {
         let _ = release_rx

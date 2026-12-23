@@ -16,14 +16,14 @@ use wisedb_model::ModelDb;
 use wisedb_raft::addr::join_addr;
 use wisedb_raft::{NodeOptions, RaftNode, Transport};
 use wisedb_server::auth::read_token_file;
-use wisedb_server::memory::{default_budget, parse_bytes, storage_options};
+use wisedb_server::memory::{default_budget, parse_bytes, storage_options as budget_options};
 use wisedb_server::tls;
 use wisedb_server::{
-    default_max_inflight, join_cluster, serve, GrpcTransport, PeerListener, ServeConfig, ServeExit,
-    ServiceConfig, SessionLimits, StreamConfig, WiseDbService, DEFAULT_MAX_TXN_BYTES,
-    DEFAULT_WORK_MEM,
+    default_max_inflight, join_cluster, serve, storage_options, GrpcTransport, PeerListener,
+    ServeConfig, ServeExit, ServiceConfig, SessionLimits, StreamConfig, WiseDbService,
+    DEFAULT_MAX_TXN_BYTES, DEFAULT_WORK_MEM, STORAGE_USAGE,
 };
-use wisedb_storage::{Db, MemoryAccountant, MvccDb};
+use wisedb_storage::{Db, MemoryAccountant, MvccDb, SyncMode};
 use wisedb_txn::TxnManager;
 
 const USAGE: &str = "use: wisedb-server --data <dir> [--addr 127.0.0.1:7878] [--lang <file.lang.toml>] [--id N --peer-addr host:port (--peers 1=peer#client,2=peer#client,... | --join <leader-peer-addr>)] [--peer-tls-cert <pem> --peer-tls-key <pem> --peer-tls-ca <pem>] [--apply-sync batch|every] [--session-idle-secs 300] [--txn-max-secs 300] [--auth-token-file <file>] [--admin-token-file <file>] [--insecure] [--tls-cert <pem> --tls-key <pem>] [--request-timeout-secs 30] [--max-result-rows 100000] [--max-inflight cores*4] [--max-inflight-reads N] [--max-inflight-writes N] [--max-queued inflight*4] [--queue-timeout-ms 50] [--max-prepared 256] [--drain-secs 10] [--ann-max-delta 1000] [--memory-budget <RAM ka 50%>] [--work-mem 64M] [--max-txn-bytes 64M]";
@@ -86,7 +86,8 @@ fn watch_ann_lag(db: std::sync::Weak<ModelDb>) {
 
 fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let data = PathBuf::from(arg(&args, "--data").ok_or(USAGE)?);
+    let usage = || format!("{USAGE} {STORAGE_USAGE}");
+    let data = PathBuf::from(arg(&args, "--data").ok_or_else(usage)?);
     let lang_path = arg(&args, "--lang").unwrap_or_else(|| "lang/wisedb.lang.toml".into());
     let text = std::fs::read_to_string(&lang_path).map_err(|e| format!("{lang_path}: {e}"))?;
     let lang = Arc::new(Language::from_toml(&text).map_err(|e| format!("{lang_path}: {e}"))?);
@@ -190,8 +191,8 @@ fn run() -> Result<(), String> {
     // sync (Raft log khud durable hai: crash par marker se wahi entries dobara apply hoti hain). `every` = purana, har commit
     // par fsync. Cluster ke bina hamesha `every`.
     let apply_sync = match arg(&args, "--apply-sync").as_deref() {
-        None | Some("batch") => wisedb_storage::SyncMode::OsDecides,
-        Some("every") => wisedb_storage::SyncMode::EveryWrite,
+        None | Some("batch") => SyncMode::OsDecides,
+        Some("every") => SyncMode::EveryWrite,
         Some(other) => {
             return Err(format!(
                 "--apply-sync `{other}`: `batch` ya `every` chahiye"
@@ -211,13 +212,15 @@ fn run() -> Result<(), String> {
     };
     let work_mem = bytes("--work-mem", DEFAULT_WORK_MEM)?;
     let max_txn_bytes = bytes("--max-txn-bytes", DEFAULT_MAX_TXN_BYTES)?;
-    // Block cache aur memtable budget ke hisaab se (dekho `memory::storage_options`).
+    // Base settings memory budget se (block cache, memtable), phir storage flags (checkpoint, compaction, stall,
+    // manifest) unke upar. Cluster ke bina hamesha har commit par fsync.
     let mode = if cluster_mode {
         apply_sync
     } else {
-        wisedb_storage::SyncMode::EveryWrite
+        SyncMode::EveryWrite
     };
-    let engine = Db::open_with_options(&db_dir, storage_options(budget, mode))
+    let options = storage_options(&args, budget_options(budget, mode))?;
+    let engine = Db::open_with_options(&db_dir, options)
         .map(MvccDb::new)
         .map_err(|e| format!("data dir {}: {e}", db_dir.display()))?;
     let mgr = TxnManager::open(Arc::new(engine)).map_err(|e| e.to_string())?;
