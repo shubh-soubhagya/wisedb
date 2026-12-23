@@ -1,7 +1,7 @@
 //! `Op`: database **kya** kar sakta hai (logical operations). Isme koi keyword nahi hai: `Fetch`, `Remove`, `Nearest`
 //! sirf Rust ke andar ke naam hain. User kaise likhta hai, wo language file tay karti hai.
 
-use wisedb_model::{ColumnDef, DataModel, Datum, Durability};
+use wisedb_model::{ColumnDef, ConflictMode, DataModel, Datum, Durability, MergeKind};
 
 /// Table ki keys. Relational mein `primary`; wide-column mein `partition` + `clustering`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -221,4 +221,23 @@ pub enum Op {
     AdminStatus,
     /// Is node ki memory ka hisaab: har hisse ke bytes, total aur budget.
     ShowMemory,
+    // Day 41 ke variants aakhir mein: purane Raft log entries ka encoding na badle.
+    /// Rows badlo jab kam se kam ek assignment merge ho (add / max / min / set-append).
+    Merge {
+        /// Table.
+        table: String,
+        /// (column, `None` = seedha set, value).
+        set: Vec<(String, Option<MergeKind>, Datum)>,
+        /// Filter (zaroori).
+        filter: Expr,
+    },
+    /// Table ka conflict mode badlo.
+    SetConflictMode {
+        /// Table.
+        table: String,
+        /// Naya mode.
+        mode: ConflictMode,
+    },
+    /// Kahan conflict ho rahe hain: table ke hisaab se aur garam keys.
+    ShowConflicts,
 }

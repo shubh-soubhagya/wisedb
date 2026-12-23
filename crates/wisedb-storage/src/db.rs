@@ -53,6 +53,7 @@ use crate::rate_limiter::RateLimiter;
 use crate::sstable::{write_memtable_with, SsTableBuilder, SsTableOptions};
 use crate::sstable_reader::SsTable;
 use crate::wal::{encode_record, replay_prefix, Durability, SyncMode, Wal, WalRecord};
+use bytes::Bytes;
 
 /// Directory lock file ka naam.
 const LOCK_FILE: &str = "LOCK";
@@ -1087,6 +1088,8 @@ impl Inner {
         let mut session: Option<Box<dyn CompactionSession>> = filter.map(|f| f.begin());
         let target = self.options.target_file_size.max(1);
         let mut builder = SsTableBuilder::with_options(self.options.sstable);
+        // Session se nikli, likhne ko tayyar entries (har chakkar mein khaali ho jaati hai).
+        let mut ready: Vec<(Bytes, Entry)> = Vec::new();
         for item in MergeIterator::new(sources) {
             let (key, entry) = item?;
             if self.shutdown.load(Ordering::SeqCst) {
@@ -1106,28 +1109,53 @@ impl Inner {
             if matches!(entry, Entry::Delete) {
                 continue;
             }
-            // Upar ki layer (MVCC) ka niyam: purane, ab kisi ko na dikhne wale versions hatao.
-            if let Some(session) = session.as_mut() {
-                if !session.keep(&key, &entry)? {
-                    continue;
-                }
+            // Upar ki layer (MVCC) ka niyam: purane versions hatao, merge operands ko fold karo (entry badal sakti hai).
+            match session.as_mut() {
+                Some(session) => session.process(&key, entry, &mut ready)?,
+                None => ready.push((key, entry)),
             }
-            builder.add(&key, &entry)?;
-            // Likhne ka hisaab.
-            unpaid = unpaid.saturating_add(size);
-            if builder.estimated_size() >= target {
-                self.finish_output(
-                    std::mem::replace(
-                        &mut builder,
-                        SsTableBuilder::with_options(self.options.sstable),
-                    ),
-                    outputs,
-                )?;
-            }
+            unpaid = unpaid.saturating_add(self.write_ready(
+                &mut ready,
+                &mut builder,
+                target,
+                outputs,
+            )?);
         }
+        // Session ne koi entry roki ho (merge ka base nahi mila) to use nikaalo.
+        if let Some(session) = session.as_mut() {
+            session.finish(&mut ready)?;
+        }
+        unpaid =
+            unpaid.saturating_add(self.write_ready(&mut ready, &mut builder, target, outputs)?);
         self.charge_compaction(unpaid);
         self.finish_output(builder, outputs)?;
         Ok(true)
+    }
+
+    // `ready` ki entries builder mein daalo, file bhar jaaye to nayi shuru karo. Likhe gaye bytes lautata hai.
+    fn write_ready(
+        &self,
+        ready: &mut Vec<(Bytes, Entry)>,
+        builder: &mut SsTableBuilder,
+        target: usize,
+        outputs: &mut Vec<Arc<TableHandle>>,
+    ) -> Result<u64> {
+        let mut written = 0u64;
+        for (key, entry) in ready.drain(..) {
+            builder.add(&key, &entry)?;
+            // Likhne ka hisaab.
+            written += key.len() as u64
+                + match &entry {
+                    Entry::Put(value) => value.len() as u64,
+                    Entry::Delete => 0,
+                };
+            if builder.estimated_size() >= target {
+                let full =
+                    std::mem::replace(builder, SsTableBuilder::with_options(self.options.sstable));
+                self.finish_output(full, outputs)?;
+            }
+        }
+        Ok(written)
     }
 
     // Builder ko nayi file mein likho (khaali ho to kuch nahi) aur `outputs` mein jodo.

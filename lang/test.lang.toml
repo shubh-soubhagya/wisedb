@@ -16,6 +16,10 @@ gt = ">"
 and = "kw_and"
 or = "kw_or"
 not = "kw_not"
+add = "kw_add"
+max = "kw_max"
+min = "kw_min"
+append = "kw_push"
 le = "<="
 ge = ">="
 between = "kw_between"
@@ -140,3 +144,11 @@ pattern = "kw_memstats"
 op = "SetDurability"
 pattern = "kw_dura <level:durability>"
 levels = { strict = "lv_strict", async = "lv_async" }
+[commands.conflict_mode]
+op = "SetConflictMode"
+pattern = "kw_mode <table:ident> <mode:level>"
+levels = { strict = "md_strict", last_writer_wins = "md_lww" }
+
+[commands.show_conflicts]
+op = "ShowConflicts"
+pattern = "kw_conflicts"

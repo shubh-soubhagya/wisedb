@@ -9,8 +9,8 @@ use std::sync::Arc;
 use serde_json::Value;
 use wisedb_lang::{Expr, IndexKind, KeySpec, Op, OrderKey, Projection};
 use wisedb_model::{
-    ColType, ColumnDef, DataModel, Datum, Filter, HnswSettings, HybridOptions, HybridStrategy,
-    Metric, ModelDb, ModelTxn, TableSchema, VectorColDef,
+    ColType, ColumnDef, ConflictMode, DataModel, Datum, Filter, HnswSettings, HybridOptions,
+    HybridStrategy, MergeKind, Metric, ModelDb, ModelTxn, TableSchema, VectorColDef,
 };
 use wisedb_storage::{Component, MemoryAccountant, MemoryUsage, Reservation, Ts, WorkMem};
 
@@ -148,6 +148,26 @@ impl Executor {
         }
     }
 
+    // Conflict report: (table, key, conflicts). `key` Null = table ka kul.
+    fn conflict_rows(&self) -> Result<QueryResult> {
+        let rows = self
+            .db
+            .conflict_report()?
+            .into_iter()
+            .map(|r| {
+                vec![
+                    Datum::Text(r.table),
+                    r.key.map_or(Datum::Null, Datum::Text),
+                    Datum::Int(i64::try_from(r.conflicts).unwrap_or(i64::MAX)),
+                ]
+            })
+            .collect();
+        Ok(QueryResult::Rows {
+            cols: vec!["table".into(), "key".into(), "conflicts".into()],
+            rows,
+        })
+    }
+
     /// Naye vector columns ka metric badlo.
     pub fn with_default_metric(mut self, metric: Metric) -> Self {
         self.default_metric = metric;
@@ -274,6 +294,11 @@ impl Executor {
                 // Stats: kisi txn/snapshot ki zaroorat nahi.
                 if matches!(op, Op::ShowMemory) {
                     return Ok(self.memory_rows());
+                }
+                if matches!(op, Op::ShowConflicts) {
+                    let out = self.conflict_rows()?;
+                    check_rows(&out, limits.max_rows)?;
+                    return Ok(out);
                 }
                 let mut work = self.work_mem(limits.work_mem);
                 if let Some(txn) = session.txn.as_mut() {
@@ -471,6 +496,16 @@ impl Executor {
             Op::GetKv { key } => Ok(QueryResult::Value(txn.kv_get(&key)?)),
             // Atomic batch ke andar bhi chal sakta hai (sirf padhta hai).
             Op::ShowMemory => Ok(self.memory_rows()),
+            Op::ShowConflicts => self.conflict_rows(),
+            Op::Merge { table, set, filter } => {
+                let schema = self.table(txn, &table)?;
+                self.merge(txn, &schema, &set, &filter, work)
+            }
+            Op::SetConflictMode { table, mode } => {
+                self.table(txn, &table)?;
+                txn.set_conflict_mode(&table, mode)?;
+                Ok(QueryResult::Ok)
+            }
             // Ye sab `execute` mein pehle hi sambhal liye jaate hain.
             Op::Begin
             | Op::Commit
@@ -536,6 +571,7 @@ impl Executor {
             clustering_desc,
             // Caller (`CreateTable`) bharta hai.
             durability: None,
+            conflict_mode: ConflictMode::default(),
         })
     }
 
@@ -842,6 +878,116 @@ impl Executor {
                 let cells: Vec<(&str, Datum)> = changes
                     .iter()
                     .map(|(i, _)| (schema.columns[*i].name.as_str(), row[*i].clone()))
+                    .collect();
+                txn.put_cells(
+                    schema,
+                    &pick(&row, &schema.partition_key),
+                    &pick(&row, &schema.clustering_key),
+                    &cells,
+                )?;
+            }
+        }
+        Ok(QueryResult::Affected(n))
+    }
+
+    // ---- Merge (Day 41). Sirf merge wale assignments + relational table = blind merge (row likhe bina padhe maane
+    // jaati hai). Warna (seedha set saath mein, ya wide-column) aam read-modify-write: nateeja wahi, bas conflict check ke
+    // saath.
+    fn merge(
+        &self,
+        txn: &mut ModelTxn,
+        schema: &TableSchema,
+        set: &[(String, Option<MergeKind>, Datum)],
+        filter: &Expr,
+        work: &mut WorkMem,
+    ) -> Result<QueryResult> {
+        if schema.model == DataModel::Document {
+            return Err(ExecError::Unsupported(
+                "document modify (poora doc dobara insert karo)".into(),
+            ));
+        }
+        let mut changes = Vec::new();
+        for (name, kind, v) in set {
+            let i = schema
+                .columns
+                .iter()
+                .position(|c| &c.name == name)
+                .ok_or_else(|| ExecError::NoSuchColumn {
+                    table: schema.name.clone(),
+                    column: name.clone(),
+                })?;
+            let column = &schema.columns[i];
+            let is_key = schema.primary_key.contains(&i)
+                || schema.partition_key.contains(&i)
+                || schema.clustering_key.contains(&i);
+            if is_key {
+                return Err(ExecError::BadValue(format!(
+                    "key column `{name}` badla nahi ja sakta"
+                )));
+            }
+            // Set-append ki value array ka ek element hai: column (Json) ke type mein mat badlo.
+            let value = match kind {
+                Some(MergeKind::SetAppend) => v.clone(),
+                _ => coerce(column, v.clone())?,
+            };
+            if let Some(kind) = kind {
+                wisedb_model::merge::check_merge(schema, i, *kind, &value)?;
+            }
+            changes.push((i, *kind, value));
+        }
+        let merges: Vec<(usize, MergeKind, Datum)> = changes
+            .iter()
+            .filter_map(|(i, kind, v)| kind.map(|k| (*i, k, v.clone())))
+            .collect();
+        let blind = schema.model == DataModel::Relational && merges.len() == changes.len();
+        // Filter sirf key columns dekhta ho to row ki value par koi faisla nirbhar nahi: ye read conflict set mein
+        // nahi. Warna (jaise `stock > 0`) normal read, taaki baasi value par faisla commit na ho.
+        let keys_only = {
+            let mut used = Vec::new();
+            crate::eval::columns(filter, &mut used);
+            used.iter().all(|c| {
+                schema
+                    .primary_key
+                    .iter()
+                    .any(|&i| &schema.columns[i].name == c)
+            })
+        };
+        if blind && keys_only {
+            txn.set_read_tracking(false);
+        }
+        let rows = self.select(txn, schema, Some(filter), &[], None, work);
+        txn.set_read_tracking(true);
+        let rows = rows?;
+        let n = rows.len();
+        // Set-append sirf array (ya null) par: abhi dikh rahi value se write time par saaf error.
+        for row in &rows {
+            for (i, kind, _) in &merges {
+                let array_or_null = matches!(&row[*i], Datum::Null | Datum::Json(Value::Array(_)));
+                if *kind == MergeKind::SetAppend && !array_or_null {
+                    return Err(ExecError::BadValue(format!(
+                        "`{}` JSON array nahi hai",
+                        schema.columns[*i].name
+                    )));
+                }
+            }
+        }
+        for mut row in rows {
+            if blind {
+                txn.merge_row(schema, &pick(&row, &schema.primary_key), &merges)?;
+                continue;
+            }
+            for (i, kind, v) in &changes {
+                row[*i] = match kind {
+                    Some(kind) => wisedb_model::merge::merge_datum(&row[*i], *kind, v),
+                    None => v.clone(),
+                };
+            }
+            if schema.model == DataModel::Relational {
+                txn.upsert_row(schema, row)?;
+            } else {
+                let cells: Vec<(&str, Datum)> = changes
+                    .iter()
+                    .map(|(i, ..)| (schema.columns[*i].name.as_str(), row[*i].clone()))
                     .collect();
                 txn.put_cells(
                     schema,

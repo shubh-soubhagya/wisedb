@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use wisedb_model::{ColType, ColumnDef, Datum, Durability};
+use wisedb_model::{ColType, ColumnDef, ConflictMode, Datum, Durability, MergeKind};
 
 use crate::error::{LangError, Result};
 use crate::language::{Command, Language, OpKind};
@@ -26,10 +26,11 @@ enum Value {
     Vector(Vec<f32>),
     Int(i64),
     Projection(Projection),
-    Assignments(Vec<(String, Datum)>),
+    Assignments(Vec<(String, Option<MergeKind>, Datum)>),
     Level(Consistency),
     Durability(Durability),
     Order(Vec<OrderKey>),
+    Mode(ConflictMode),
 }
 
 // Match fail: kahan (token index) aur kya chahiye tha.
@@ -420,9 +421,33 @@ impl Language {
             },
             SlotKind::Assignments => Value::Assignments(self.list(cur, |s, c| {
                 let col = s.ident(c)?;
-                s.expect_seq(c, &s.operators.eq)?;
-                Ok((col, s.literal(c)?))
+                // Seedha set (`=`) ya koi merge operator.
+                if s.eat_seq(c, &s.operators.eq) {
+                    return Ok((col, None, s.literal(c)?));
+                }
+                for (toks, kind) in &s.operators.merges {
+                    if s.eat_seq(c, toks) {
+                        return Ok((col, Some(*kind), s.literal(c)?));
+                    }
+                }
+                c.fail(format!(
+                    "`{col}` ke baad `{}` ya merge operator",
+                    describe(&s.operators.eq)
+                ))
             })?),
+            SlotKind::Level if cmd.kind == OpKind::SetConflictMode => {
+                for (toks, mode) in &cmd.modes {
+                    if self.eat_seq(cur, toks) {
+                        return Ok(Value::Mode(*mode));
+                    }
+                }
+                let all: Vec<String> = cmd
+                    .modes
+                    .iter()
+                    .map(|(t, _)| format!("`{}`", describe(t)))
+                    .collect();
+                return cur.fail(format!("conflict mode ({})", all.join(" ya ")));
+            }
             SlotKind::Level => {
                 for (toks, level) in &cmd.levels {
                     if self.eat_seq(cur, toks) {
@@ -742,10 +767,17 @@ impl Language {
                     Some(Value::Assignments(v)) => v,
                     _ => return Err("slot `set` nahi mila".into()),
                 };
-                Op::Modify {
-                    table: ident(c, "table")?,
-                    set,
-                    filter: expr(c, "filter").ok_or("slot `filter` nahi mila")?,
+                let table = ident(c, "table")?;
+                let filter = expr(c, "filter").ok_or("slot `filter` nahi mila")?;
+                // Koi merge nahi to purana `Modify` hi (Raft log aur behaviour wahi).
+                if set.iter().all(|(_, kind, _)| kind.is_none()) {
+                    Op::Modify {
+                        table,
+                        set: set.into_iter().map(|(col, _, v)| (col, v)).collect(),
+                        filter,
+                    }
+                } else {
+                    Op::Merge { table, set, filter }
                 }
             }
             OpKind::Nearest => {
@@ -792,6 +824,14 @@ impl Language {
             },
             OpKind::AdminStatus => Op::AdminStatus,
             OpKind::ShowMemory => Op::ShowMemory,
+            OpKind::SetConflictMode => Op::SetConflictMode {
+                table: ident(c, "table")?,
+                mode: match c.remove("mode") {
+                    Some(Value::Mode(m)) => m,
+                    _ => return Err("slot `mode` nahi mila".into()),
+                },
+            },
+            OpKind::ShowConflicts => Op::ShowConflicts,
         })
     }
 

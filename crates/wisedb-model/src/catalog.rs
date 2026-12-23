@@ -12,11 +12,11 @@ use wisedb_txn::Txn;
 
 use crate::error::{ModelError, Result};
 use crate::keys::{catalog_key, table_id_seq_key};
-use crate::schema::TableSchema;
+use crate::schema::{ConflictMode, TableSchema};
 
 /// Stored schema ka purana format version (durability, composite/unique index jaise naye fields ke bina).
 const SCHEMA_FORMAT_V1: u8 = 1;
-/// Version 2: naye fields wala schema (Day 40 `durability`, Day 52 index `more`/`desc`/`unique`). Alag version isliye ki
+/// Version 2: naye fields wala schema (Day 40 `durability`, Day 41 `conflict_mode`, Day 52 index `more`/`desc`/`unique`). Alag version isliye ki
 /// purana binary inhe chupchaap ignore na kare, saaf error de.
 const SCHEMA_FORMAT_V2: u8 = 2;
 
@@ -78,6 +78,7 @@ impl Catalog {
 pub fn encode_schema(schema: &TableSchema) -> Result<Vec<u8>> {
     // v2 sirf tab jab naya feature ho: baaki schemas purane binary bhi padh sakein.
     let v2 = schema.durability.is_some()
+        || schema.conflict_mode == ConflictMode::LastWriterWins
         || schema
             .indexes
             .iter()

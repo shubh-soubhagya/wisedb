@@ -12,12 +12,13 @@ pub mod hnsw;
 pub mod hybrid;
 mod indexer;
 pub mod keys;
+pub mod merge;
 pub mod range;
 pub mod schema;
 pub mod store;
 pub mod vector;
 
-pub use ann::{ModelCommitHandle, ModelDb, ModelTxn};
+pub use ann::{ConflictRow, ModelCommitHandle, ModelDb, ModelTxn};
 pub use catalog::Catalog;
 pub use datum::Datum;
 pub use encoding::{
@@ -27,9 +28,11 @@ pub use error::{ModelError, Result};
 pub use hnsw::{FlatIndex, Hnsw, HnswParams};
 pub use hybrid::{Filter, HybridHit, HybridOptions, HybridResult, HybridStrategy};
 pub use indexer::{AnnStats, DEFAULT_MAX_DELTA};
+pub use merge::{MergeKind, RowMerge};
 pub use range::{Bound, KeyRange};
 pub use schema::{
-    ColType, ColumnDef, DataModel, HnswSettings, IndexDef, Metric, TableSchema, VectorColDef,
+    ColType, ColumnDef, ConflictMode, DataModel, HnswSettings, IndexDef, Metric, TableSchema,
+    VectorColDef,
 };
 pub use store::{Keyed, ModelStore, VectorHit, WideRow};
 /// Commit / table ka durability level (Day 40).
