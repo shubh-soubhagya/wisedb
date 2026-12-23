@@ -128,6 +128,7 @@ impl ExecError {
                 | ModelError::TableExists(_)
                 | ModelError::TypeMismatch(_)
                 | ModelError::RowExists
+                | ModelError::UniqueViolation(_)
                 | ModelError::WrongModel(_) => ErrKind::Invalid,
                 // Disk par rakha data decode nahi hua: server ki taraf ki kharabi.
                 ModelError::Decode(_) => ErrKind::Internal,

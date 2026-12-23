@@ -28,6 +28,9 @@ pub enum ModelError {
     /// Is primary key ki row pehle se hai (`insert_row`; overwrite ke liye `upsert_row`).
     #[error("row pehle se maujood hai")]
     RowExists,
+    /// Unique index mein ye value kisi aur row ke paas pehle se hai.
+    #[error("unique index `{0}`: value pehle se maujood hai")]
+    UniqueViolation(String),
     /// Is naam ka index / column nahi mila.
     #[error("`{0}` nahi mila")]
     NotFound(String),

@@ -9,11 +9,13 @@
 
 use std::time::Instant;
 
-use wisedb_lang::{Expr, Op, Projection};
+use wisedb_lang::{Expr, Op, OrderKey, Projection};
 use wisedb_model::{Datum, ModelTxn, TableSchema};
+use wisedb_storage::WorkMem;
 
 use crate::error::{ExecError, Result};
-use crate::executor::{out_columns, project, Executor, Plan};
+use crate::executor::{out_columns, project, Executor};
+use crate::plan::Plan;
 use crate::session::{QueryResult, Session};
 
 /// Chunk ki seemayein.
@@ -127,6 +129,7 @@ impl Executor {
             cols,
             filter,
             limit,
+            order,
         } = op
         else {
             let r = self.execute(session, op)?;
@@ -134,13 +137,17 @@ impl Executor {
             return Ok(());
         };
         let deadline = session.limits.deadline;
+        // ORDER BY index se na mile to sort buffer isi seema mein.
+        let mut work = self.work_mem(session.limits.work_mem);
         if let Some(txn) = session.txn.as_mut() {
             txn.set_deadline(deadline);
-            return self.stream_fetch(txn, &table, &cols, filter.as_ref(), limit, opts, sink);
+            let query = (filter.as_ref(), order.as_slice(), limit);
+            return self.stream_fetch(txn, &table, &cols, query, &mut work, opts, sink);
         }
         let mut txn = self.db().begin();
         txn.set_deadline(deadline);
-        let out = self.stream_fetch(&txn, &table, &cols, filter.as_ref(), limit, opts, sink);
+        let query = (filter.as_ref(), order.as_slice(), limit);
+        let out = self.stream_fetch(&txn, &table, &cols, query, &mut work, opts, sink);
         // Read-only snapshot: kuch likha nahi, bas chhod do (watermark aage badhe).
         txn.rollback();
         out
@@ -152,19 +159,20 @@ impl Executor {
         txn: &ModelTxn,
         table: &str,
         cols: &Projection,
-        filter: Option<&Expr>,
-        limit: Option<usize>,
+        // (filter, order by, limit)
+        (filter, order, limit): (Option<&Expr>, &[OrderKey], Option<usize>),
+        work: &mut WorkMem,
         opts: StreamOpts,
         sink: &mut dyn FnMut(Chunk) -> bool,
     ) -> Result<()> {
         let schema = self.table_of(txn, table)?;
         let names = out_columns(&schema);
-        let plan = self.plan_select(&schema, filter)?;
+        let plan = self.plan_select(&schema, filter, order, limit)?;
         // Projection ki galti (anjaana column) pehli row se pehle pakdo: khaali `project` columns validate nahi karta,
         // isliye ek khaali batch par bhi chalate hain jo naam check karta hai (rows na ho to naam hi dekhta hai).
         let (out_cols, _) = project(&schema, &names, Vec::new(), cols)?;
         validate_projection(&schema, &names, cols)?;
-        let source = self.pipeline(txn, &schema, &plan, filter, None)?;
+        let source = self.pipeline(txn, &schema, &plan, filter, None, limit, work)?;
         // Limit iterator par `take`: poora hote hi source aage nahi padha jaata.
         let source: Box<dyn Iterator<Item = _>> = match limit {
             Some(l) => Box::new(source.take(l)),
@@ -214,6 +222,7 @@ impl Executor {
             cols,
             filter,
             limit,
+            order,
         } = op
         else {
             return Err(ExecError::Unsupported(
@@ -229,7 +238,7 @@ impl Executor {
         let txn = self.db().begin();
         let schema = self.table_of(&txn, &table)?;
         let names = out_columns(&schema);
-        let plan = self.plan_select(&schema, filter.as_ref())?;
+        let plan = self.plan_select(&schema, filter.as_ref(), &order, limit)?;
         project(&schema, &names, Vec::new(), &cols)?;
         validate_projection(&schema, &names, &cols)?;
         let now = Instant::now();
@@ -268,10 +277,16 @@ impl Executor {
                 &c.plan,
                 c.filter.as_ref(),
                 c.resume.as_deref(),
+                Some(want),
+                &mut work,
             )?;
+            // sort wala plan page ki rows pehle hi gin chuka hai
+            let presorted = matches!(c.plan, Plan::Sorted { .. });
             for item in it.take(want) {
                 let (key, row) = item?;
-                work.charge(Datum::row_mem_bytes(&row))?;
+                if !presorted {
+                    work.charge(Datum::row_mem_bytes(&row))?;
+                }
                 last_key = Some(key);
                 rows.push(row);
             }

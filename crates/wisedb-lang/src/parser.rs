@@ -10,7 +10,7 @@ use wisedb_model::{ColType, ColumnDef, Datum};
 use crate::error::{LangError, Result};
 use crate::language::{Command, Language, OpKind};
 use crate::lexer::{Spanned, Tok};
-use crate::op::{CmpOp, Consistency, Expr, IndexKind, KeySpec, Op, Projection};
+use crate::op::{CmpOp, Consistency, Expr, IndexKind, KeySpec, Op, OrderKey, Projection};
 use crate::pattern::{Node, SlotKind};
 use crate::prepared::{Prepared, PreparedStmt};
 
@@ -28,6 +28,7 @@ enum Value {
     Projection(Projection),
     Assignments(Vec<(String, Datum)>),
     Level(Consistency),
+    Order(Vec<OrderKey>),
 }
 
 // Match fail: kahan (token index) aur kya chahiye tha.
@@ -348,7 +349,27 @@ impl Language {
         }
         let col = self.ident(cur)?;
         cur.depth = 1;
-        let op = if self.eat_seq(cur, &self.operators.eq) {
+        if self.eat_opt(cur, &self.operators.between) {
+            // `col between a and b` = `col >= a and col <= b` (beech wala word language ka `and` hi hai)
+            let low = self.literal(cur)?;
+            self.expect_seq(cur, &self.operators.and)?;
+            let high = self.literal(cur)?;
+            cur.depth = 2;
+            let side = |op, value| {
+                Box::new(Expr::Cmp {
+                    col: col.clone(),
+                    op,
+                    value,
+                })
+            };
+            return Ok(Expr::And(side(CmpOp::Ge, low), side(CmpOp::Le, high)));
+        }
+        // le/ge pehle: agar `<=` wala word `<` se shuru hota ho to bhi lamba wala jeete
+        let op = if self.eat_opt(cur, &self.operators.le) {
+            CmpOp::Le
+        } else if self.eat_opt(cur, &self.operators.ge) {
+            CmpOp::Ge
+        } else if self.eat_seq(cur, &self.operators.eq) {
             CmpOp::Eq
         } else if self.eat_seq(cur, &self.operators.lt) {
             CmpOp::Lt
@@ -362,6 +383,18 @@ impl Language {
             op,
             value: self.literal(cur)?,
         })
+    }
+
+    // Optional word (language mein na ho to kabhi match nahi).
+    fn eat_opt(&self, cur: &mut Cur<'_>, seq: &Option<Vec<Tok>>) -> bool {
+        seq.as_ref().is_some_and(|s| self.eat_seq(cur, s))
+    }
+
+    // `naam [asc|desc]`: order by aur index columns ke liye.
+    fn order_key(&self, cur: &mut Cur<'_>) -> M<OrderKey> {
+        let col = self.ident(cur)?;
+        let desc = !self.eat_opt(cur, &self.asc) && self.eat_opt(cur, &self.desc);
+        Ok(OrderKey { col, desc })
     }
 
     fn slot(&self, kind: SlotKind, cmd: &Command, cur: &mut Cur<'_>) -> M<Value> {
@@ -379,6 +412,7 @@ impl Language {
             SlotKind::Expr => Value::Expr(self.expr(cur)?),
             SlotKind::Vector => Value::Vector(self.vector(cur)?),
             SlotKind::Int => Value::Int(self.int(cur)?),
+            SlotKind::OrderList => Value::Order(self.list(cur, Self::order_key)?),
             SlotKind::Projection => match &self.star {
                 Some(star) if self.eat_seq(cur, star) => Value::Projection(Projection::All),
                 _ => Value::Projection(Projection::Columns(self.list(cur, Self::ident)?)),
@@ -614,17 +648,32 @@ impl Language {
                 name: ident(c, "name")?,
             },
             OpKind::CreateIndex => {
+                // `cols` list ho to pehla column `col`, baaki kind mein
+                let (col, first_desc, more) = match c.remove("cols") {
+                    Some(Value::Order(mut keys)) if !keys.is_empty() => {
+                        let first = keys.remove(0);
+                        (first.col, first.desc, keys)
+                    }
+                    _ => (ident(c, "col")?, false, Vec::new()),
+                };
                 let kind = if cmd.hnsw {
                     IndexKind::Hnsw {
                         m: uint(c, "m")?,
                         ef: uint(c, "ef")?,
                     }
+                } else if first_desc || cmd.unique || !more.is_empty() {
+                    IndexKind::Ordered {
+                        first_desc,
+                        more,
+                        unique: cmd.unique,
+                    }
                 } else {
+                    // seedha single ascending index: pehle jaisa hi Op
                     IndexKind::Secondary
                 };
                 Op::CreateIndex {
                     table: ident(c, "table")?,
-                    col: ident(c, "col")?,
+                    col,
                     kind,
                 }
             }
@@ -658,6 +707,10 @@ impl Language {
                     cols,
                     filter: expr(c, "filter"),
                     limit: uint(c, "limit")?,
+                    order: match c.remove("order") {
+                        Some(Value::Order(v)) => v,
+                        _ => Vec::new(),
+                    },
                 }
             }
             OpKind::Remove => Op::Remove {
