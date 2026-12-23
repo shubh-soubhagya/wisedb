@@ -1483,6 +1483,8 @@ impl Db {
         if let Some(cache) = &self.inner.ctx.cache {
             snapshot.block_cache_hits = cache.hits();
             snapshot.block_cache_misses = cache.misses();
+            snapshot.block_cache_evictions = cache.evictions();
+            snapshot.block_cache_insert_retries = cache.insert_retries();
         }
         snapshot.group_syncs = self.inner.lock_group().sync_calls;
         snapshot
