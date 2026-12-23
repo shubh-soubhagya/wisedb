@@ -119,6 +119,10 @@ Repo ki har file ka kaam [../FILES.md](../FILES.md) mein hai. Har din ke test co
 - [0030-async-ann-indexing.md](decisions/0030-async-ann-indexing.md): index log, background indexer, delta search.
 - [0031-prepared-statements.md](decisions/0031-prepared-statements.md): prepare + bind, binary params.
 - [0032-admission-control-v2.md](decisions/0032-admission-control-v2.md): bounded queue, BUSY, lanes, Little's law.
+- [0033-commit-pipeline.md](decisions/0033-commit-pipeline.md): sharded conflict check, pipelined commits.
+- [0034-memory-budget.md](decisions/0034-memory-budget.md): memory budget, work_mem, max txn size.
+- [0035-compaction-thread.md](decisions/0035-compaction-thread.md): alag compaction thread, checkpoint, L0 stall, manifest v2.
+- [0036-block-cache.md](decisions/0036-block-cache.md): clock-sweep block cache.
 
 ## Likhne ke niyam
 - Har naye kaam ke saath uska doc update karo (setup, daily-log, ya decision).
