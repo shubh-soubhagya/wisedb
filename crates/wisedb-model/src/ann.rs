@@ -35,6 +35,7 @@ use crate::indexer::{
     decode_log_value, encode_log_value, log_from, split_log_key, AnnStats, Indexer, Slot,
 };
 use crate::keys::{ann_log_prefix, kv_key, meta_key, prefix_end, vector_prefix, DATA_END};
+use crate::range::KeyRange;
 use crate::schema::{DataModel, HnswSettings, TableSchema, VectorColDef};
 use crate::store::{Keyed, ModelStore, VectorHit, WideRow};
 use crate::vector::{decode_vector, distance};
@@ -451,6 +452,18 @@ impl ModelTxn {
         ModelStore::create_index(&mut self.txn, table, index, column)
     }
 
+    /// Composite / unique index (dekho `ModelStore::create_index_with`).
+    pub fn create_index_with(
+        &mut self,
+        table: &str,
+        index: &str,
+        columns: &[(&str, bool)],
+        unique: bool,
+    ) -> Result<TableSchema> {
+        // store ko hi de do: vector graph par index ka koi asar nahi
+        ModelStore::create_index_with(&mut self.txn, table, index, columns, unique)
+    }
+
     /// Table hatao: schema, rows/cells/docs, secondary index entries aur vectors, sab usi transaction mein.
     /// Naam na ho to `NotFound`. (Table id dobara use nahi hota, to purane graph ka koi asar nahi.)
     pub fn drop_table(&mut self, name: &str) -> Result<()> {
@@ -581,6 +594,25 @@ impl ModelTxn {
         after: Option<&[u8]>,
     ) -> Result<Keyed<'a, Vec<Datum>>> {
         ModelStore::find_by_index_iter(&self.txn, schema, index, value, after)
+    }
+    /// Primary key range / prefix ki rows, lazy (dekho `ModelStore::scan_pk_range_iter`).
+    pub fn scan_pk_range_iter<'a>(
+        &'a self,
+        schema: &'a TableSchema,
+        range: &KeyRange,
+        after: Option<&[u8]>,
+    ) -> Result<Keyed<'a, Vec<Datum>>> {
+        ModelStore::scan_pk_range_iter(&self.txn, schema, range, after)
+    }
+    /// Secondary index range ki rows, lazy (dekho `ModelStore::scan_index_range_iter`).
+    pub fn scan_index_range_iter<'a>(
+        &'a self,
+        schema: &'a TableSchema,
+        index: &str,
+        range: &KeyRange,
+        after: Option<&[u8]>,
+    ) -> Result<Keyed<'a, Vec<Datum>>> {
+        ModelStore::scan_index_range_iter(&self.txn, schema, index, range, after)
     }
     /// Wide partition ki rows, lazy (dekho `ModelStore::scan_partition_iter`).
     pub fn scan_partition_iter<'a>(
