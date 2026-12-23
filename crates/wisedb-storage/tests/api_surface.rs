@@ -102,6 +102,8 @@ fn option_and_stats_shapes_are_frozen() {
         bloom_skips: _,
         block_cache_hits: _,
         block_cache_misses: _,
+        block_cache_evictions: _,
+        block_cache_insert_retries: _,
         group_syncs: _,
         write_slowdowns: _,
         write_stops: _,
