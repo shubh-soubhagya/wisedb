@@ -24,6 +24,7 @@ use wisedb_txn::TxnManager;
 
 struct Srv {
     _dir: TempDir,
+    addr: String,
     c: WiseDbClient<Channel>,
     exec: Arc<Executor>,
     gate: Arc<wisedb_server::Gate>,
@@ -50,6 +51,7 @@ async fn start(cfg: ServiceConfig) -> Srv {
     ));
     Srv {
         _dir: dir,
+        addr: addr.clone(),
         c: WiseDbClient::new(small_window_channel(addr).await),
         exec,
         gate,
@@ -61,10 +63,15 @@ async fn start(cfg: ServiceConfig) -> Srv {
 // nahi. Ye aage nikalna poori tarah samjha nahi gaya. Alag processes mein naapne par (200 MB nateeja, client padhna band)
 // server ki memory flat rahi (+15 MB tak): dekho docs/decisions/0029.
 async fn small_window_channel(addr: String) -> Channel {
+    window_channel(addr, 16 * 1024).await
+}
+
+// Tay (adaptive band) receive window wala channel.
+async fn window_channel(addr: String, window: u32) -> Channel {
     tonic::transport::Endpoint::from_shared(addr)
         .unwrap()
-        .initial_stream_window_size(16 * 1024)
-        .initial_connection_window_size(16 * 1024)
+        .initial_stream_window_size(window)
+        .initial_connection_window_size(window)
         .http2_adaptive_window(false)
         .connect()
         .await
@@ -385,7 +392,10 @@ async fn stream_deadline_ends_it_with_a_timeout_error_chunk() {
     let mut s = start(cfg).await;
     let sess = open(&mut s.c).await;
     table(&mut s.c, &sess, 20_000, 2_000).await;
-    let mut st = stream(&mut s.c, &sess, "kw_get id kw_from t;").await;
+    // Stream 64 KiB window par padho: 16 KiB par 20 KB ke chunks chhote DATA frames mein toot-te hain aur h2 client
+    // apni hi "too_many_data_frames" suraksha se connection kaat deta hai (flaky: 60 mein 14 baar).
+    let mut reader = WiseDbClient::new(window_channel(s.addr.clone(), 64 * 1024).await);
+    let mut st = stream(&mut reader, &sess, "kw_get id kw_from t;").await;
     st.message().await.unwrap().unwrap();
     // Deadline guzarne do (client dheema): scan agle chunk par `Timeout` dega.
     tokio::time::sleep(Duration::from_millis(500)).await;
