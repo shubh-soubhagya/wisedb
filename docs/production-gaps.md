@@ -24,7 +24,6 @@ Note: list ke claims code padh kar the; P0 ke teeno maine pehle verify/reproduce
 - [ ] Sirf snapshot isolation (write skew): optional SERIALIZABLE (SSI).
 
 ## P1: Storage scale
-- [ ] Sirf L0/L1: leveled compaction.
 - [ ] Compaction flusher thread par: alag threads, L0 slowdown/stop, rate limiter.
 - [ ] MVCC point read bloom use nahi karta: user-key prefix bloom.
 - [ ] Har SSTable ka file handle khula: table cache (`max_open_files`).
