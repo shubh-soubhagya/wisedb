@@ -58,10 +58,36 @@ pub trait CompactionSession {
         Ok(())
     }
 
+    /// Is session ne kitni expire ho chuki (TTL) entries hataayi / tombstone banayi (Day 51 metrics).
+    fn expired_dropped(&self) -> u64 {
+        // Default: filter TTL jaanta hi nahi.
+        0
+    }
+
     /// Stream khatam: koi roki hui entry ho to `out` mein daalo.
     fn finish(&mut self, _out: &mut Vec<(Bytes, Entry)>) -> Result<()> {
         // Default: kuch roka hi nahi.
         Ok(())
+    }
+}
+
+/// Ek entry ki kism, SSTable properties ke liye (Day 51).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EntryClass {
+    /// Ye delete marker hai (storage ya MVCC tombstone).
+    pub tombstone: bool,
+    /// Kab expire hoti hai (unix seconds); 0 = kabhi nahi.
+    pub expire_at: u64,
+}
+
+impl EntryClass {
+    /// Sirf storage-level nazar: `Delete` = tombstone, baaki sab aam data.
+    pub fn of(entry: &Entry) -> Self {
+        // Upar ki layer na ho to TTL ka koi matlab nahi.
+        Self {
+            tombstone: matches!(entry, Entry::Delete),
+            expire_at: 0,
+        }
     }
 }
 
@@ -72,4 +98,15 @@ pub trait CompactionFilter: Send + Sync {
 
     /// Naye compaction ke liye session.
     fn begin(&self) -> Box<dyn CompactionSession>;
+
+    /// Entry tombstone hai ya TTL wali (Day 51). Default: sirf storage tombstone.
+    fn classify(&self, _key: &[u8], entry: &Entry) -> EntryClass {
+        // Value ka format upar ki layer jaanti hai, storage nahi.
+        EntryClass::of(entry)
+    }
+
+    /// Is waqt tak (unix seconds) expire hua data ab kisi reader ko nahi dikhega. Default 0 = TTL nahi.
+    fn expiry_horizon(&self) -> u64 {
+        0
+    }
 }

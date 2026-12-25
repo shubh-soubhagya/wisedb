@@ -5,7 +5,7 @@
 use wisedb_storage::DbOptions;
 
 /// Usage line mein jodne ke liye.
-pub const STORAGE_USAGE: &str = "[--max-wal-age-secs 300] [--max-wal-bytes 67108864] [--compaction-threads 1] [--l0-compaction-trigger 4] [--l0-slowdown-trigger 12] [--l0-stop-trigger 20] [--compaction-rate-mb 0] [--max-manifest-mb 4] [--async-sync-ms 10] [--max-levels 7] [--l1-bytes 67108864] [--level-multiplier 10] [--twcs-window 86400]";
+pub const STORAGE_USAGE: &str = "[--max-wal-age-secs 300] [--max-wal-bytes 67108864] [--compaction-threads 1] [--l0-compaction-trigger 4] [--l0-slowdown-trigger 12] [--l0-stop-trigger 20] [--compaction-rate-mb 0] [--max-manifest-mb 4] [--async-sync-ms 10] [--max-levels 7] [--l1-bytes 67108864] [--level-multiplier 10] [--twcs-window 86400] [--tombstone-ratio 0.2] [--tombstone-min-age-secs 600]";
 
 // `--naam value` ka number; flag na ho to `None`, value na ho ya number na ho to error.
 fn number(args: &[String], name: &str) -> Result<Option<u64>, String> {
@@ -65,6 +65,18 @@ pub fn storage_options(args: &[String], base: DbOptions) -> Result<DbOptions, St
     if let Some(v) = number(args, "--twcs-window")? {
         options.twcs_window_secs = v;
     }
+    // Ratio 0 se 1 tak; options mein poora percent (0 = band).
+    if let Some(at) = args.iter().position(|a| a == "--tombstone-ratio") {
+        let ratio = args
+            .get(at + 1)
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|r| (0.0..=1.0).contains(r))
+            .ok_or("--tombstone-ratio: 0 se 1 tak ka number chahiye")?;
+        options.tombstone_ratio_percent = (ratio * 100.0).round() as u32;
+    }
+    if let Some(v) = number(args, "--tombstone-min-age-secs")? {
+        options.tombstone_min_age_secs = v;
+    }
     options.validate().map_err(|e| e.to_string())?;
     Ok(options)
 }
@@ -85,7 +97,8 @@ mod tests {
         let o = parse(
             "--max-wal-age-secs 7 --max-wal-bytes 8000 --compaction-threads 3 --l0-compaction-trigger 5 \
              --l0-slowdown-trigger 9 --l0-stop-trigger 11 --compaction-rate-mb 2 --max-manifest-mb 6 \
-             --async-sync-ms 25 --max-levels 4 --l1-bytes 9000 --level-multiplier 3 --twcs-window 60",
+             --async-sync-ms 25 --max-levels 4 --l1-bytes 9000 --level-multiplier 3 --twcs-window 60 \
+             --tombstone-ratio 0.35 --tombstone-min-age-secs 90",
         );
         assert_eq!(
             o,
@@ -103,6 +116,8 @@ mod tests {
                 l1_bytes: 9000,
                 level_multiplier: 3,
                 twcs_window_secs: 60,
+                tombstone_ratio_percent: 35,
+                tombstone_min_age_secs: 90,
                 ..DbOptions::default()
             })
         );
@@ -118,6 +133,9 @@ mod tests {
             "--l0-stop-trigger 2",
             "--max-levels 1",
             "--level-multiplier 1",
+            "--tombstone-ratio 1.5",
+            "--tombstone-ratio -0.1",
+            "--tombstone-ratio",
         ] {
             assert!(parse(line).is_err(), "{line}");
         }

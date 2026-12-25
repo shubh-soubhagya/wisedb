@@ -31482,3 +31482,7 @@ cargo test --workspace, 3 runs: har run passed=587 failed=0 ignored=8. clippy au
 ## Day 56: stats, cost-based planner, EXPLAIN
 
 Merged tree par cargo test --workspace 1 run: passed=603 failed=0. fmt, clippy aur doc -D warnings saaf.
+
+## Day 51: TTL + tombstone compaction
+
+Merged tree par cargo test --workspace 3 runs: har run passed=625 failed=0 ignored=8. fmt, clippy aur doc -D warnings saaf.

@@ -50,6 +50,7 @@ fn table(name: &str) -> TableSchema {
         clustering_desc: vec![],
         durability: None,
         conflict_mode: ConflictMode::Strict,
+        default_ttl_secs: None,
     }
 }
 

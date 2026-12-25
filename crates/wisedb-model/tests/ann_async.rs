@@ -53,6 +53,7 @@ fn create(db: &Arc<ModelDb>) -> TableSchema {
             inverted: vec![],
             clustering_desc: vec![],
             conflict_mode: Default::default(),
+            default_ttl_secs: None,
         })
         .unwrap();
     t.commit().unwrap();

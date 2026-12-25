@@ -53,20 +53,22 @@ use std::time::{Duration, Instant};
 use crate::batch::{BatchOp, WriteBatch};
 use crate::cache::BlockCache;
 use crate::compaction::{
-    runs_of, CompactionJob, CompactionPicker, ExpandRange, LeveledPicker, PickInput,
-    SizeTieredPicker, TableMeta, TimeWindowPicker,
+    drop_job, runs_of, tombstone_job, CompactionJob, CompactionPicker, ExpandRange, ExpiryRule,
+    JobKind, LeveledPicker, PickInput, SizeTieredPicker, TableMeta, TimeWindowPicker,
 };
 use crate::engine::{Engine, Key, ScanIter, Value};
 use crate::error::{Result, StorageError};
 use crate::family::{prefix_end, CompactionStrategy, FamilyStats, Routes, DEFAULT_FAMILY};
-use crate::filter::{CompactionFilter, CompactionSession};
+use crate::filter::{CompactionFilter, CompactionSession, EntryClass};
 use crate::fsutil::sync_dir;
 use crate::manifest::{FamilyDef, FamilyEdit, Manifest, TableFamily, VersionEdit};
 use crate::memtable::{Entry, MemTable, MemTableCursor};
 use crate::merge::{EntryResult, MergeIterator};
 use crate::metrics::{Metrics, MetricsSnapshot};
 use crate::rate_limiter::RateLimiter;
-use crate::sstable::{write_memtable_with, SsTableBuilder, SsTableOptions};
+use crate::sstable::{
+    write_memtable_classified, write_memtable_with, SsTableBuilder, SsTableOptions,
+};
 use crate::sstable_reader::SsTable;
 use crate::wal::{encode_record, replay_prefix, Durability, SyncMode, Wal, WalRecord};
 use bytes::Bytes;
@@ -140,6 +142,11 @@ pub struct DbOptions {
     pub level_multiplier: u64,
     /// Time-window family ka default window (seconds), jab table ne apna na bataya ho. Default 86400 (ek din).
     pub twcs_window_secs: u64,
+    /// Kisi SSTable mein tombstone + expired entries itne percent se zyada hon to use score ka intezaar kiye bina
+    /// compact karo. Default 20; 0 = band (poori-expired file ka drop phir bhi chalta hai).
+    pub tombstone_ratio_percent: u32,
+    /// Upar wala trigger sirf itne seconds se purani file par. Default 600.
+    pub tombstone_min_age_secs: u64,
 }
 
 impl DbOptions {
@@ -175,6 +182,8 @@ impl Default for DbOptions {
             l1_bytes: 64 * 1024 * 1024,
             level_multiplier: 10,
             twcs_window_secs: 86_400,
+            tombstone_ratio_percent: 20,
+            tombstone_min_age_secs: 600,
         }
     }
 }
@@ -232,6 +241,8 @@ struct TableHandle {
     age: u64,
     // Disk par kab aaya (unix seconds): time window isi se.
     time: u64,
+    // Ye file kab bani / kholi gayi (tombstone compaction ki umar). Manifest mein nahi.
+    created: u64,
 }
 
 // Family ki wo cheezein jo state swap ke aar-paar wahi rehti hain.
@@ -536,6 +547,7 @@ fn open_table(
     ctx: &TableCtx,
     age: u64,
     time: u64,
+    created: u64,
 ) -> Result<Arc<TableHandle>> {
     let path = sst_path(dir, id);
     if !path.exists() {
@@ -548,6 +560,7 @@ fn open_table(
         id,
         age,
         time,
+        created,
         table: Arc::new(
             match &ctx.cache {
                 Some(cache) => SsTable::open_cached(&path, Arc::clone(cache), id)?,
@@ -1140,9 +1153,14 @@ impl Inner {
         // 1. SSTable likho (tmp -> fsync -> rename) aur kholo.
         let id = self.alloc_id();
         let path = sst_path(&self.dir, id);
-        write_memtable_with(&imm.mem, &path, self.options.sstable)?;
+        let filter = self
+            .filter
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        write_memtable_classified(&imm.mem, &path, self.options.sstable, filter.as_deref())?;
         let time = self.now_secs();
-        let table = open_table(&self.dir, id, &self.ctx, id, time)?;
+        let table = open_table(&self.dir, id, &self.ctx, id, time, time)?;
         let (entries, bytes) = (table.table.entry_count(), table.table.file_size());
         Metrics::add(&self.ctx.metrics.flush_bytes_written, bytes);
         Metrics::add(&snapshot.family(imm.family).ctl.flush_bytes, bytes);
@@ -1383,10 +1401,70 @@ impl Inner {
         };
         let picker = self.picker(family.strategy);
         if full {
-            picker.pick_full(&input)
-        } else {
-            picker.pick(&input).into_iter().collect()
+            return picker.pick_full(&input);
         }
+        // `Db::compact` sirf L0 -> L1 ka wada hai.
+        if force {
+            return picker.pick(&input).into_iter().collect();
+        }
+        let rule = ExpiryRule {
+            ratio_percent: self.options.tombstone_ratio_percent,
+            min_age_secs: self.options.tombstone_min_age_secs,
+            horizon: filter.map_or(0, |f| f.expiry_horizon()),
+        };
+        // Poori dead files pehle (muft), phir aam kaam, khaali ho to tombstone wali file.
+        drop_job(&input, rule)
+            .or_else(|| picker.pick(&input))
+            .or_else(|| tombstone_job(&input, family.strategy, rule))
+            .into_iter()
+            .collect()
+    }
+
+    // Poori dead files hatao: kuch padhna / likhna nahi, bas manifest aur state. Caller family ka lock pakde hai.
+    fn drop_files(&self, id: u32, job: &CompactionJob) -> Result<bool> {
+        let snapshot = self.snapshot();
+        let dead: Vec<Arc<TableHandle>> = snapshot
+            .family(id)
+            .levels
+            .iter()
+            .flatten()
+            .filter(|t| job.inputs.contains(&t.id))
+            .cloned()
+            .collect();
+        let removed: Vec<u64> = dead.iter().map(|t| t.id).collect();
+        self.append_manifest(&VersionEdit {
+            add_tables: Vec::new(),
+            remove_tables: removed.clone(),
+            min_log: None,
+            next_file_id: Some(self.next_file_id.load(Ordering::SeqCst)),
+            compact_pointers: Vec::new(),
+            families: FamilyEdit::default(),
+        })?;
+        // Counters state swap se pehle (flush jaisi wajah).
+        let expired: u64 = dead.iter().map(|t| t.table.properties().expiring).sum();
+        Metrics::add(&self.ctx.metrics.expired_dropped, expired);
+        Metrics::add(
+            &self.ctx.metrics.expired_files_dropped,
+            removed.len() as u64,
+        );
+        self.update_state(|current| {
+            current.with_family(id, |family| {
+                for level in &mut family.levels {
+                    level.retain(|t| !removed.contains(&t.id));
+                }
+            })
+        });
+        self.notify_space();
+        tracing::info!(
+            family = id,
+            files = removed.len(),
+            expired,
+            "expired SSTables hataayi"
+        );
+        for table in removed {
+            let _ = fs::remove_file(sst_path(&self.dir, table));
+        }
+        Ok(true)
     }
 
     // Compaction. `force` = L0 ko trigger ke bina bhi L1 mein; `full` = har family ki saari tables dobara likho (GC ke
@@ -1467,6 +1545,9 @@ impl Inner {
         pointers: &mut BTreeMap<u32, Vec<u8>>,
         full: bool,
     ) -> Result<bool> {
+        if job.kind == JobKind::Drop {
+            return self.drop_files(id, job);
+        }
         let snapshot = self.snapshot();
         let family = snapshot.family(id);
         let leveled = family.strategy.is_leveled();
@@ -1491,7 +1572,7 @@ impl Inner {
             .flatten();
         let time = inputs.iter().flatten().map(|t| t.time).max().unwrap_or(0);
         // Agli baar isi level ki agli file: aaj ki aakhri key yaad rakho.
-        let pointer = (source_level > 0 && !full)
+        let pointer = (source_level > 0 && !full && job.kind == JobKind::Merge)
             .then(|| inputs[source_level].iter().map(|t| table_last(t)).max())
             .flatten()
             .map(|key| (source_level as u32, key.to_vec()));
@@ -1575,6 +1656,9 @@ impl Inner {
             pointers.insert(level, key);
         }
 
+        if job.kind == JobKind::Tombstone {
+            Metrics::inc(&self.ctx.metrics.tombstone_compactions);
+        }
         // Counter state swap se pehle (flush jaisi hi wajah): jo `compact()` ke baad ya state dekh kar intezaar kare use
         // purana count na dikhe. Manifest edit commit-point hai.
         if moved {
@@ -1805,6 +1889,7 @@ impl Inner {
         // Session ne koi entry roki ho (merge ka base nahi mila) to use nikaalo.
         if let Some(session) = session.as_mut() {
             session.finish(&mut ready)?;
+            Metrics::add(&self.ctx.metrics.expired_dropped, session.expired_dropped());
         }
         unpaid = unpaid.saturating_add(out.write(&mut ready, outputs)?);
         self.charge_compaction(unpaid);
@@ -1831,7 +1916,8 @@ impl Inner {
         let path = sst_path(&self.dir, id);
         builder.finish(&path)?;
         // Kholne se pehle list mein dalna padega taaki open fail par bhi file hat sake: isliye pehle handle.
-        match open_table(&self.dir, id, &self.ctx, age.unwrap_or(id), time) {
+        let created = self.now_secs();
+        match open_table(&self.dir, id, &self.ctx, age.unwrap_or(id), time, created) {
             Ok(handle) => {
                 outputs.push(handle);
                 Ok(())
@@ -1916,7 +2002,10 @@ impl<'a> OutputWriter<'a> {
                 self.last = None;
                 self.overlapped = 0;
             }
-            self.builder.add(&key, &entry)?;
+            let class = self
+                .filter
+                .map_or_else(|| EntryClass::of(&entry), |f| f.classify(&key, &entry));
+            self.builder.add_classified(&key, &entry, class)?;
             // Likhne ka hisaab.
             written += key.len() as u64
                 + match &entry {
@@ -1946,6 +2035,9 @@ fn table_metas(tables: &[Arc<TableHandle>]) -> Vec<TableMeta<'_>> {
             bytes: t.table.file_size(),
             age: t.age,
             time: t.time,
+            entries: t.table.entry_count(),
+            props: t.table.properties(),
+            created: t.created,
         })
         .collect()
 }
@@ -2198,7 +2290,8 @@ impl Db {
                 )));
             }
             let (age, time) = meta.map_or((id, 0), |m| (m.age, m.time));
-            family.levels[level as usize].push(open_table(&dir, id, &ctx, age, time)?);
+            let table = open_table(&dir, id, &ctx, age, time, wall_secs())?;
+            family.levels[level as usize].push(table);
         }
         // L1 se neeche har level key order mein, aur overlap nahi hona chahiye (warna lookup galat jawab dega).
         for family in families.values_mut() {
@@ -2280,7 +2373,7 @@ impl Db {
                 };
                 let id = next_file_id.fetch_add(1, Ordering::SeqCst);
                 write_memtable_with(mem, &sst_path(&dir, id), options.sstable)?;
-                family.levels[0].insert(0, open_table(&dir, id, &ctx, id, time)?);
+                family.levels[0].insert(0, open_table(&dir, id, &ctx, id, time, time)?);
                 edit.add_tables.push((id, 0));
                 if *n != DEFAULT_FAMILY {
                     let meta = TableFamily {
@@ -2387,6 +2480,11 @@ impl Db {
             )?);
         }
         Ok(db)
+    }
+
+    // MVCC layer ko scan ke counters ke liye.
+    pub(crate) fn metrics_handle(&self) -> Arc<Metrics> {
+        Arc::clone(&self.inner.ctx.metrics)
     }
 
     /// Cache, memtables aur SSTable metadata ke RAM bytes (snapshot par; koi I/O nahi).

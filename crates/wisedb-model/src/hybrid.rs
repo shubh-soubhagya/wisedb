@@ -173,71 +173,84 @@ impl ModelTxn {
             });
         }
         let prefix = vector_prefix(vc.index_id);
-        let mut cand: Vec<Vec<u8>> = match (strategy, &matching) {
-            (HybridStrategy::PreFilter, Some(m)) => m.clone(),
-            _ => {
-                let set: Option<HashSet<&[u8]>> = matching
-                    .as_ref()
-                    .map(|m| m.iter().map(Vec::as_slice).collect());
-                let slot = self.db.index(vc)?;
-                let (mut c, indexed_ts) = self.db.with_graph(&slot, |g| {
-                    let mut ef = opts.ef.max(k);
-                    let found = loop {
-                        let accept = |node: u64| match &set {
-                            None => true,
-                            Some(set) => g
-                                .rev
-                                .get(&node)
-                                .is_some_and(|pk| set.contains(pk.as_slice())),
+        // Graph se kitne nateeje maangne hain; expired (TTL) vectors nikalne par kam padein to double.
+        let mut want = k;
+        let mut scored = loop {
+            // `true` = graph mein is se aage bhi candidates ho sakte hain.
+            let mut wider = false;
+            let mut cand: Vec<Vec<u8>> = match (strategy, &matching) {
+                (HybridStrategy::PreFilter, Some(m)) => m.clone(),
+                _ => {
+                    let set: Option<HashSet<&[u8]>> = matching
+                        .as_ref()
+                        .map(|m| m.iter().map(Vec::as_slice).collect());
+                    let slot = self.db.index(vc)?;
+                    let (mut c, indexed_ts, more) = self.db.with_graph(&slot, |g| {
+                        let mut ef = opts.ef.max(want);
+                        let found = loop {
+                            let accept = |node: u64| match &set {
+                                None => true,
+                                Some(set) => g
+                                    .rev
+                                    .get(&node)
+                                    .is_some_and(|pk| set.contains(pk.as_slice())),
+                            };
+                            let found = g.hnsw.search(
+                                query,
+                                want,
+                                ef,
+                                if set.is_some() { Some(&accept) } else { None },
+                            )?;
+                            // Maange hue mile, ya poora graph dekh liya: ruko. Warna beam double.
+                            if found.len() >= want || ef >= g.hnsw.len().max(1) {
+                                break found;
+                            }
+                            ef = ef.saturating_mul(2);
                         };
-                        let found = g.hnsw.search(
-                            query,
-                            k,
-                            ef,
-                            if set.is_some() { Some(&accept) } else { None },
-                        )?;
-                        // k mile, ya poora graph dekh liya: ruko. Warna beam double.
-                        if found.len() >= k || ef >= g.hnsw.len().max(1) {
-                            break found;
+                        // Poore `want` mile aur graph mein aur bhi hain: aage maanga ja sakta hai.
+                        let more = found.len() >= want && want < g.hnsw.len();
+                        let c: Vec<Vec<u8>> = found
+                            .into_iter()
+                            .filter_map(|(node, _)| g.rev.get(&node).cloned())
+                            .collect();
+                        Ok((c, g.indexed_ts, more))
+                    })?;
+                    wider = more;
+                    // Graph mein abhi na lage commits (filter ke andar wale).
+                    c.extend(self.delta_candidates(vc, indexed_ts, query, k, set.as_ref())?);
+                    // Is transaction ke apne (uncommitted) upserts jo filter maante hain.
+                    for op in &self.pending {
+                        if op.index_id == vc.index_id
+                            && op.vector.is_some()
+                            && set.as_ref().is_none_or(|s| s.contains(op.pk.as_slice()))
+                        {
+                            c.push(op.pk.clone());
                         }
-                        ef = ef.saturating_mul(2);
-                    };
-                    let c: Vec<Vec<u8>> = found
-                        .into_iter()
-                        .filter_map(|(node, _)| g.rev.get(&node).cloned())
-                        .collect();
-                    Ok((c, g.indexed_ts))
-                })?;
-                // Graph mein abhi na lage commits (filter ke andar wale).
-                c.extend(self.delta_candidates(vc, indexed_ts, query, k, set.as_ref())?);
-                // Is transaction ke apne (uncommitted) upserts jo filter maante hain.
-                for op in &self.pending {
-                    if op.index_id == vc.index_id
-                        && op.vector.is_some()
-                        && set.as_ref().is_none_or(|s| s.contains(op.pk.as_slice()))
-                    {
-                        c.push(op.pk.clone());
                     }
+                    c
                 }
-                c
+            };
+            cand.sort();
+            cand.dedup();
+            // Candidates aur unke scores (sort isi buffer par hota hai).
+            for pk in &cand {
+                work.charge(key_bytes(pk))?;
             }
+            // Verify + exact distance, snapshot se.
+            let mut scored: Vec<(f32, Vec<u8>)> = Vec::with_capacity(cand.len());
+            for pk in cand {
+                let mut key = prefix.clone();
+                key.extend_from_slice(&pk);
+                if let Some(bytes) = self.txn.get(&key)? {
+                    let v = decode_vector(&bytes, usize::from(vc.dim))?;
+                    scored.push((distance(vc.metric, query, &v), pk));
+                }
+            }
+            if scored.len() >= k || !wider {
+                break scored;
+            }
+            want = want.saturating_mul(2);
         };
-        cand.sort();
-        cand.dedup();
-        // Candidates aur unke scores (sort isi buffer par hota hai).
-        for pk in &cand {
-            work.charge(key_bytes(pk))?;
-        }
-        // Verify + exact distance, snapshot se.
-        let mut scored: Vec<(f32, Vec<u8>)> = Vec::with_capacity(cand.len());
-        for pk in cand {
-            let mut key = prefix.clone();
-            key.extend_from_slice(&pk);
-            if let Some(bytes) = self.txn.get(&key)? {
-                let v = decode_vector(&bytes, usize::from(vc.dim))?;
-                scored.push((distance(vc.metric, query, &v), pk));
-            }
-        }
         scored.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         scored.truncate(k);
         let mut hits = Vec::with_capacity(scored.len());

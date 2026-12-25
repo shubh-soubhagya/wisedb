@@ -58,6 +58,7 @@ impl Env {
 
     fn put_doc(&self, table: &str, id: i64, doc: &Value) {
         let op = Op::Insert {
+            ttl: None,
             table: table.into(),
             cols: vec!["id".into(), "doc".into()],
             rows: vec![vec![Datum::Int(id), Datum::Json(doc.clone())]],

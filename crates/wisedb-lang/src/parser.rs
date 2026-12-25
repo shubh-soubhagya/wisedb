@@ -971,6 +971,17 @@ impl Language {
                 _ => Err(format!("slot `{k}` nahi mila")),
             }
         }
+        // Optional TTL slot (Day 51): likha ho to 1 ya zyada seconds.
+        fn ttl_slot(caps: &mut HashMap<String, Value>) -> std::result::Result<Option<u64>, String> {
+            match caps.remove("ttl") {
+                Some(Value::Int(n)) => u64::try_from(n)
+                    .ok()
+                    .filter(|&n| n > 0)
+                    .map(Some)
+                    .ok_or_else(|| "ttl 1 ya zyada seconds".to_string()),
+                _ => Ok(None),
+            }
+        }
         let c = &mut caps;
         Ok(match cmd.kind {
             OpKind::CreateTable => {
@@ -1009,6 +1020,7 @@ impl Language {
                     }
                 };
                 Op::CreateTable {
+                    default_ttl: ttl_slot(c)?,
                     compaction,
                     name: ident(c, "name")?,
                     model: cmd.model,
@@ -1090,6 +1102,7 @@ impl Language {
                     table: ident(c, "table")?,
                     cols,
                     rows,
+                    ttl: ttl_slot(c)?,
                 }
             }
             OpKind::Fetch => {

@@ -1290,6 +1290,7 @@ fn unsafe_compaction_jobs_are_refused() {
     impl CompactionPicker for Bad {
         fn pick(&self, input: &PickInput<'_>) -> Option<CompactionJob> {
             input.force.then(|| CompactionJob {
+                kind: crate::compaction::JobKind::Merge,
                 inputs: (self.0)(input),
                 output_level: 1,
                 score: 1.0,

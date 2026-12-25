@@ -193,6 +193,15 @@ impl ModelDb {
         }
     }
 
+    /// `begin`, par TTL ka "abhi" `now` (unix seconds): Raft apply leader ka waqt deta hai.
+    pub fn begin_at_time(self: &Arc<Self>, now: u64) -> ModelTxn {
+        ModelTxn {
+            db: Arc::clone(self),
+            txn: self.manager().begin_at_time(now),
+            pending: Vec::new(),
+        }
+    }
+
     /// Pipeline ka transaction: `after` ts tak ke (abhi fsync na hue) commits bhi dikhte hain. Niyam: `TxnManager::begin_after`.
     pub fn begin_after(self: &Arc<Self>, after: Ts) -> ModelTxn {
         ModelTxn {
@@ -299,14 +308,22 @@ impl ModelDb {
         &self,
         meta_name: &[u8],
     ) -> Result<(Vec<(Vec<u8>, Vec<u8>)>, Option<Vec<u8>>)> {
-        let snap = self.manager().snapshot();
-        let mut out = Vec::new();
-        for item in snap.scan(&[0x00], &[DATA_END])? {
-            let (k, v) = item?;
-            out.push((k.to_vec(), v.to_vec()));
-        }
-        let meta = snap.get(&meta_key(meta_name))?.map(|b| b.to_vec());
-        Ok((out, meta))
+        let mut txn = self.manager().begin();
+        txn.set_read_tracking(false);
+        let (entries, meta) = dump(&txn, meta_name)?;
+        Ok((entries.into_iter().map(|(k, v, _)| (k, v)).collect(), meta))
+    }
+
+    /// `dump_data`, har key ki `expire_at` (`0` = TTL nahi) ke saath, `now` (unix seconds) par zinda data.
+    #[allow(clippy::type_complexity)]
+    pub fn dump_data_at(
+        &self,
+        meta_name: &[u8],
+        now: u64,
+    ) -> Result<(Vec<(Vec<u8>, Vec<u8>, u64)>, Option<Vec<u8>>)> {
+        let mut txn = self.manager().begin_at_time(now);
+        txn.set_read_tracking(false);
+        dump(&txn, meta_name)
     }
 
     /// `dump_data` ka ulta: maujooda model data mita kar `entries` likhta hai, saath mein `meta` keys, sab ek
@@ -316,7 +333,18 @@ impl ModelDb {
         entries: &[(Vec<u8>, Vec<u8>)],
         meta: &[(Vec<u8>, Vec<u8>)],
     ) -> Result<()> {
-        let mut txn = self.manager().begin();
+        self.restore_data_expiring(entries, &HashMap::new(), meta)
+    }
+
+    /// `restore_data`, TTL ke saath: `expiries` = key -> `expire_at` (jo key isme nahi uski TTL nahi).
+    pub fn restore_data_expiring(
+        self: &Arc<Self>,
+        entries: &[(Vec<u8>, Vec<u8>)],
+        expiries: &HashMap<Vec<u8>, u64>,
+        meta: &[(Vec<u8>, Vec<u8>)],
+    ) -> Result<()> {
+        // Waqt 0: purana data mitate waqt expired keys bhi dikhein, warna wo disk par reh jaatin.
+        let mut txn = self.manager().begin_at_time(0);
         // Purane keys pehle collect (scan chalte hue delete nahi).
         let old: Vec<Vec<u8>> = txn
             .scan(&[0x00], &[DATA_END])?
@@ -334,7 +362,7 @@ impl ModelDb {
         }
         let families = compaction_prefix();
         for (k, v) in entries {
-            txn.put(k, v)?;
+            txn.put_with_expiry(k, v, expiries.get(k).copied().unwrap_or(0))?;
             // Snapshot wali tables ki column families bhi (khaali node par ban jaati hain).
             if k.starts_with(&families) {
                 let spec = crate::family::decode(v)?;
@@ -359,6 +387,24 @@ impl ModelDb {
     pub fn drop_ann_indexes(&self) {
         self.indexer.clear();
     }
+}
+
+// `txn` ko dikhta poora model data `(key, value, expire_at)` mein, aur usi snapshot se meta key.
+#[allow(clippy::type_complexity)]
+fn dump(txn: &Txn, meta_name: &[u8]) -> Result<(Vec<(Vec<u8>, Vec<u8>, u64)>, Option<Vec<u8>>)> {
+    let keys = txn
+        .scan(&[0x00], &[DATA_END])?
+        .map(|item| item.map(|(k, _)| k))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let mut out = Vec::with_capacity(keys.len());
+    for key in keys {
+        // Scan expiry nahi deta: har key ka point lookup (snapshot kabhi-kabhi ka kaam hai).
+        if let Some((value, expire_at)) = txn.get_with_expiry(&key)? {
+            out.push((key.to_vec(), value.to_vec(), expire_at));
+        }
+    }
+    let meta = txn.get(&meta_key(meta_name))?.map(|b| b.to_vec());
+    Ok((out, meta))
 }
 
 // Vector column dhoondo aur query (dim, finite) check karo.
@@ -740,6 +786,18 @@ impl ModelTxn {
         ModelStore::insert_row(&mut self.txn, schema, row.clone())?;
         self.record(schema, Some(&row), &Self::pk_of(schema, &row))
     }
+    /// Nayi row, TTL ke saath (dekho `ModelStore::insert_row_with_ttl`).
+    pub fn insert_row_with_ttl(
+        &mut self,
+        schema: &TableSchema,
+        row: Vec<Datum>,
+        ttl: Option<u64>,
+    ) -> Result<()> {
+        // Is table ka durability level commit ke faisle mein jodo.
+        self.txn.note_table_durability(schema.durability);
+        ModelStore::insert_row_with_ttl(&mut self.txn, schema, row.clone(), ttl)?;
+        self.record(schema, Some(&row), &Self::pk_of(schema, &row))
+    }
     /// Row likho/badlo.
     pub fn upsert_row(&mut self, schema: &TableSchema, row: Vec<Datum>) -> Result<()> {
         // Is table ka durability level commit ke faisle mein jodo.
@@ -933,35 +991,44 @@ impl ModelTxn {
             return Ok(Vec::new());
         }
         let slot = self.db.index(vc)?;
-        // Candidates: graph ke nateeje + graph mein na lage commits + is transaction ke apne (uncommitted) upserts.
-        let (mut cand, indexed_ts) = self.db.with_graph(&slot, |g| {
-            let found: Vec<Vec<u8>> = g
-                .hnsw
-                .search(query, ef.max(k), ef.max(k), None)?
-                .into_iter()
-                .filter_map(|(node, _)| g.rev.get(&node).cloned())
-                .collect();
-            Ok((found, g.indexed_ts))
-        })?;
-        cand.extend(self.delta_candidates(vc, indexed_ts, query, k, None)?);
-        for op in &self.pending {
-            if op.index_id == vc.index_id && op.vector.is_some() {
-                cand.push(op.pk.clone());
-            }
-        }
-        cand.sort();
-        cand.dedup();
-        // Verify: snapshot (+ apni likhi hui) se vector padho, distance wahin se.
         let prefix = vector_prefix(vc.index_id);
-        let mut hits: Vec<(f32, Vec<u8>)> = Vec::with_capacity(cand.len());
-        for pk in cand {
-            let mut key = prefix.clone();
-            key.extend_from_slice(&pk);
-            if let Some(bytes) = self.txn.get(&key)? {
-                let v = decode_vector(&bytes, usize::from(vc.dim))?;
-                hits.push((distance(vc.metric, query, &v), pk));
+        let mut beam = ef.max(k);
+        let hits = loop {
+            // Candidates: graph ke nateeje + graph mein na lage commits + is transaction ke apne (uncommitted) upserts.
+            let (mut cand, indexed_ts, wider) = self.db.with_graph(&slot, |g| {
+                let found: Vec<Vec<u8>> = g
+                    .hnsw
+                    .search(query, beam, beam, None)?
+                    .into_iter()
+                    .filter_map(|(node, _)| g.rev.get(&node).cloned())
+                    .collect();
+                Ok((found, g.indexed_ts, beam < g.hnsw.len()))
+            })?;
+            cand.extend(self.delta_candidates(vc, indexed_ts, query, k, None)?);
+            for op in &self.pending {
+                if op.index_id == vc.index_id && op.vector.is_some() {
+                    cand.push(op.pk.clone());
+                }
             }
-        }
+            cand.sort();
+            cand.dedup();
+            // Verify: snapshot (+ apni likhi hui) se vector padho, distance wahin se.
+            let mut hits: Vec<(f32, Vec<u8>)> = Vec::with_capacity(cand.len());
+            for pk in cand {
+                let mut key = prefix.clone();
+                key.extend_from_slice(&pk);
+                if let Some(bytes) = self.txn.get(&key)? {
+                    let v = decode_vector(&bytes, usize::from(vc.dim))?;
+                    hits.push((distance(vc.metric, query, &v), pk));
+                }
+            }
+            // Expired (TTL) vectors graph mein rebuild tak rehte hain: kam pade to beam chaudi karke dobara.
+            if hits.len() >= k || !wider {
+                break hits;
+            }
+            beam = beam.saturating_mul(2);
+        };
+        let mut hits = hits;
         hits.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         hits.truncate(k);
         hits.into_iter()
@@ -986,6 +1053,19 @@ impl ModelTxn {
         // Is table ka durability level commit ke faisle mein jodo.
         self.txn.note_table_durability(schema.durability);
         ModelStore::put_cells(&mut self.txn, schema, partition, clustering, cells)
+    }
+    /// Dekho `ModelStore::put_cells_with_ttl`.
+    pub fn put_cells_with_ttl(
+        &mut self,
+        schema: &TableSchema,
+        partition: &[Datum],
+        clustering: &[Datum],
+        cells: &[(&str, Datum)],
+        ttl: Option<u64>,
+    ) -> Result<()> {
+        // Is table ka durability level commit ke faisle mein jodo.
+        self.txn.note_table_durability(schema.durability);
+        ModelStore::put_cells_with_ttl(&mut self.txn, schema, partition, clustering, cells, ttl)
     }
     /// Dekho `ModelStore::get_cells`.
     pub fn get_cells(
@@ -1021,6 +1101,18 @@ impl ModelTxn {
         // Is table ka durability level commit ke faisle mein jodo.
         self.txn.note_table_durability(schema.durability);
         ModelStore::put_doc(&mut self.txn, schema, id, doc)
+    }
+    /// Dekho `ModelStore::put_doc_with_ttl`.
+    pub fn put_doc_with_ttl(
+        &mut self,
+        schema: &TableSchema,
+        id: &Datum,
+        doc: &Value,
+        ttl: Option<u64>,
+    ) -> Result<()> {
+        // Is table ka durability level commit ke faisle mein jodo.
+        self.txn.note_table_durability(schema.durability);
+        ModelStore::put_doc_with_ttl(&mut self.txn, schema, id, doc, ttl)
     }
     /// Dekho `ModelStore::get_doc`.
     pub fn get_doc(&self, schema: &TableSchema, id: &Datum) -> Result<Option<Value>> {

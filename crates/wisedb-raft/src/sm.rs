@@ -28,12 +28,26 @@ fn io_err(e: impl std::fmt::Display) -> io::Error {
 struct Applied {
     log_id: Option<LogIdOf<TypeConfig>>,
     membership: StoredMembershipOf<TypeConfig>,
+    // Ab tak apply hui entries ka sabse bada `Command::now` (cluster ki TTL ghadi; kabhi peeche nahi jaati).
+    #[serde(default)]
+    now: u64,
 }
+
+// Snapshot data ka format. 0 = purana (bina expiry), 1 = `expiries` ke saath (Day 51).
+const SNAPSHOT_VERSION: u8 = 1;
 
 // Snapshot ka data: poora model data + marker.
 #[derive(Serialize, Deserialize)]
 struct SnapshotData {
+    #[serde(default)]
+    version: u8,
+    // Snapshot banate waqt ki cluster TTL ghadi (`Applied::now`).
+    #[serde(default)]
+    now: u64,
     entries: Vec<(Vec<u8>, Vec<u8>)>,
+    // Jin keys par TTL hai unki (key, expire_at).
+    #[serde(default)]
+    expiries: Vec<(Vec<u8>, u64)>,
 }
 
 fn marker(a: &Applied) -> io::Result<Vec<(Vec<u8>, Vec<u8>)>> {
@@ -79,6 +93,8 @@ impl StateMachine {
 
     /// `new`, par batch ka size alag (kam se kam 1; 1 = purana "har entry alag" bartaav).
     pub fn with_batch(exec: Arc<Executor>, max_batch: usize) -> Self {
+        // Compaction tab tak kuch expire na maane jab tak cluster ki ghadi (marker) maloom na ho.
+        exec.db().manager().engine().set_expiry_ceiling(0);
         Self {
             exec,
             max_batch: max_batch.max(1),
@@ -109,7 +125,7 @@ impl StateMachine {
                     kind: None,
                 })
             }
-            Some(cmd) => match exec.execute_atomic(cmd.ops, &meta) {
+            Some(cmd) => match exec.execute_atomic_at(cmd.ops, &meta, applied.now) {
                 Ok(results) => Ok(CommandResult {
                     results,
                     error: None,
@@ -143,21 +159,39 @@ impl StateMachine {
             None => Ok(Applied {
                 log_id: None,
                 membership: StoredMembership::default(),
+                now: 0,
             }),
         }
     }
 
     // Snapshot banao (data + marker ek hi storage-snapshot se).
     fn build(exec: &Executor) -> io::Result<SnapshotOf<TypeConfig, Vec<u8>>> {
-        let (entries, meta) = exec.db().dump_data(APPLIED).map_err(io_err)?;
+        // Visibility marker ki ghadi se (local ghadi se nahi), taaki snapshot mein replicated state hi ho.
+        let now = Self::read_applied(exec)?.now;
+        let (dumped, meta) = exec.db().dump_data_at(APPLIED, now).map_err(io_err)?;
+        let mut entries = Vec::with_capacity(dumped.len());
+        let mut expiries = Vec::new();
+        for (key, value, expire_at) in dumped {
+            if expire_at > 0 {
+                expiries.push((key.clone(), expire_at));
+            }
+            entries.push((key, value));
+        }
         let applied: Applied = match meta {
             Some(b) => serde_json::from_slice(&b).map_err(io_err)?,
             None => Applied {
                 log_id: None,
                 membership: StoredMembership::default(),
+                now: 0,
             },
         };
-        let data = serde_json::to_vec(&SnapshotData { entries }).map_err(io_err)?;
+        let data = serde_json::to_vec(&SnapshotData {
+            version: SNAPSHOT_VERSION,
+            now: applied.now,
+            entries,
+            expiries,
+        })
+        .map_err(io_err)?;
         Ok(SnapshotOf::<TypeConfig, Vec<u8>> {
             meta: SnapshotMeta {
                 last_log_id: applied.log_id,
@@ -192,6 +226,8 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
     ) -> Result<(Option<LogIdOf<TypeConfig>>, StoredMembershipOf<TypeConfig>), io::Error> {
         let exec = Arc::clone(&self.exec);
         let a = blocking(move || Self::read_applied(&exec)).await?;
+        // Restart ke baad compaction ki seema wahin se jahan tak apply ho chuka.
+        self.exec.db().manager().engine().set_expiry_ceiling(a.now);
         Ok((a.log_id, a.membership))
     }
 
@@ -204,9 +240,9 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
     {
         // Membership alag se yaad rakhna padta hai: marker mein har entry ke saath "abhi ka membership" jaata hai.
         let exec0 = Arc::clone(&self.exec);
-        let mut membership = blocking(move || Self::read_applied(&exec0))
-            .await?
-            .membership;
+        let previous = blocking(move || Self::read_applied(&exec0)).await?;
+        let mut membership = previous.membership;
+        let mut now = previous.now;
         // Batch loop: pehli entry ka intezaar, phir jitni **abhi taiyaar** hain (max `max_batch`) unhe saath uthao.
         // Ek batch = ek blocking call + ek sync (har entry par alag fsync nahi). Entries ab bhi ek-ek apne atomic
         // transaction (data + marker ek batch mein) mein chalti hain, isliye crash par har entry poori ya bilkul nahi.
@@ -226,7 +262,10 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
                 let log_id = entry.log_id;
                 let cmd = match entry.payload {
                     EntryPayload::Blank => None,
-                    EntryPayload::Normal(cmd) => Some(cmd),
+                    EntryPayload::Normal(cmd) => {
+                        now = now.max(cmd.now);
+                        Some(cmd)
+                    }
                     EntryPayload::Membership(m) => {
                         membership = StoredMembership::new(Some(log_id), m);
                         None
@@ -236,6 +275,7 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
                     Applied {
                         log_id: Some(log_id),
                         membership: membership.clone(),
+                        now,
                     },
                     cmd,
                 ));
@@ -252,6 +292,8 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
                 let mut out = Vec::with_capacity(work.len());
                 for (applied, cmd) in work {
                     out.push(Self::apply_one(&exec, &applied, cmd)?);
+                    // Entry commit ho chuki: ab compaction is waqt tak ka expired data hata sakta hai.
+                    exec.db().manager().engine().set_expiry_ceiling(applied.now);
                 }
                 // Poore batch ke baad ek hi sync: `SyncMode::OsDecides` engine par ye batch ki durability hai (EveryWrite par
                 // pehle se durable, ye sasta no-op). Jawab (ack) isi ke baad jaate hain.
@@ -283,15 +325,27 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
         snapshot: Self::SnapshotData,
     ) -> Result<(), io::Error> {
         let exec = Arc::clone(&self.exec);
-        let applied = Applied {
+        let mut applied = Applied {
             log_id: meta.last_log_id,
             membership: meta.last_membership.clone(),
+            now: 0,
         };
         blocking(move || {
             let data: SnapshotData = serde_json::from_slice(&snapshot).map_err(io_err)?;
+            if data.version > SNAPSHOT_VERSION {
+                return Err(io_err(format!(
+                    "snapshot version {} is binary ko nahi aata",
+                    data.version
+                )));
+            }
+            // Cluster ghadi kabhi peeche nahi: snapshot wali ya apni, jo badi (naye leader ki ghadi peeche ho sakti hai).
+            applied.now = data.now.max(Self::read_applied(&exec)?.now);
+            let expiries = data.expiries.into_iter().collect();
             exec.db()
-                .restore_data(&data.entries, &marker(&applied)?)
-                .map_err(io_err)
+                .restore_data_expiring(&data.entries, &expiries, &marker(&applied)?)
+                .map_err(io_err)?;
+            exec.db().manager().engine().set_expiry_ceiling(applied.now);
+            Ok(())
         })
         .await
     }
@@ -303,5 +357,126 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
         let exec = Arc::clone(&self.exec);
         let snap = blocking(move || Self::build(&exec)).await?;
         Ok(snap.meta.last_log_id.is_some().then_some(snap))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use wisedb_exec::Session;
+    use wisedb_lang::{Language, Op};
+    use wisedb_model::ModelDb;
+    use wisedb_storage::MvccDb;
+    use wisedb_txn::TxnManager;
+
+    use super::*;
+    use crate::types::Command;
+
+    // Ek replica: apna database aur apni (nakli) local ghadi.
+    fn replica(local_clock: u64) -> (tempfile::TempDir, Arc<Executor>, Arc<AtomicU64>) {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = TxnManager::open(Arc::new(MvccDb::open(dir.path()).unwrap())).unwrap();
+        let exec = Arc::new(Executor::new(ModelDb::new(mgr)));
+        let clock = Arc::new(AtomicU64::new(local_clock));
+        let c = Arc::clone(&clock);
+        exec.db()
+            .manager()
+            .engine()
+            .set_clock(Arc::new(move || c.load(Ordering::SeqCst)));
+        (dir, exec, clock)
+    }
+
+    fn op(text: &str) -> Op {
+        Language::from_toml(include_str!("../../../lang/test.lang.toml"))
+            .unwrap()
+            .parse(text)
+            .unwrap()
+    }
+
+    fn apply(exec: &Executor, now: u64, text: &str) -> CommandResult {
+        let applied = Applied {
+            log_id: None,
+            membership: StoredMembership::default(),
+            now,
+        };
+        let cmd = Command {
+            ops: vec![op(text)],
+            now,
+        };
+        StateMachine::apply_one(exec, &applied, Some(cmd)).unwrap()
+    }
+
+    fn count(exec: &Executor) -> usize {
+        match exec
+            .execute(&mut Session::new(), op("kw_get id kw_from t"))
+            .unwrap()
+        {
+            wisedb_exec::QueryResult::Rows { rows, .. } => rows.len(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    const TABLE: &str = "kw_make kw_tbl t ( id t_int ) kw_key ( id )";
+    const INSERT_TTL: &str = "kw_put t ( id ) kw_rows ( 1 ) kw_ttl 10";
+    const INSERT: &str = "kw_put t ( id ) kw_rows ( 1 )";
+
+    #[test]
+    fn apply_uses_the_command_clock_not_the_local_one() {
+        // Ek replica ki ghadi bahut peeche, doosre ki bahut aage: nateeja phir bhi ek.
+        for local in [1, 1_000_000_000] {
+            let (_d, exec, _) = replica(local);
+            assert!(apply(&exec, 1000, TABLE).error.is_none());
+            assert!(apply(&exec, 1000, INSERT_TTL).error.is_none());
+            assert!(apply(&exec, 1009, INSERT).error.is_some(), "duplicate");
+            assert!(
+                apply(&exec, 1010, INSERT).error.is_none(),
+                "expire ho chuki"
+            );
+        }
+    }
+
+    #[test]
+    fn old_log_entries_and_markers_still_decode() {
+        let cmd: Command = serde_json::from_str(r#"{"ops":[]}"#).unwrap();
+        assert_eq!(cmd.now, 0);
+        let marker = Applied {
+            log_id: None,
+            membership: StoredMembership::default(),
+            now: 7,
+        };
+        let mut json = serde_json::to_value(&marker).unwrap();
+        json.as_object_mut().unwrap().remove("now");
+        assert_eq!(serde_json::from_value::<Applied>(json).unwrap().now, 0);
+        let snap: SnapshotData = serde_json::from_str(r#"{"entries":[[[1],[2]]]}"#).unwrap();
+        assert_eq!((snap.version, snap.now, snap.expiries.len()), (0, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn snapshot_carries_expiry_and_cluster_clock() {
+        let (_d1, source, _) = replica(5);
+        apply(&source, 1000, TABLE);
+        apply(&source, 1000, INSERT_TTL);
+        let snap = StateMachine::build(&source).unwrap();
+
+        let (_d2, target, clock) = replica(1005);
+        let mut sm = StateMachine::new(Arc::clone(&target));
+        let engine = |e: &Executor| e.db().manager().engine().expiry_ceiling();
+        // Marker ke bina compaction kuch expire nahi maanti.
+        assert_eq!(engine(&target), 0);
+        sm.install_snapshot(&snap.meta, snap.snapshot.clone())
+            .await
+            .unwrap();
+        assert_eq!(engine(&target), 1000);
+        assert_eq!(StateMachine::read_applied(&target).unwrap().now, 1000);
+        assert_eq!(count(&target), 1);
+        clock.store(1010, Ordering::SeqCst);
+        assert_eq!(count(&target), 0, "expiry snapshot ke saath aani chahiye");
+
+        // Naya version: saaf error, chup-chaap galat data nahi.
+        let mut json: serde_json::Value = serde_json::from_slice(&snap.snapshot).unwrap();
+        json["version"] = 2.into();
+        let newer = serde_json::to_vec(&json).unwrap();
+        assert!(sm.install_snapshot(&snap.meta, newer).await.is_err());
     }
 }
