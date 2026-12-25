@@ -44,7 +44,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Instant;
 
 use bytes::Bytes;
-use wisedb_storage::{MvccDb, MvccEngine, StorageError, Ts, WriteBatch};
+use wisedb_storage::{CompactionStrategy, MvccDb, MvccEngine, StorageError, Ts, WriteBatch};
 
 /// Commit ka durability level (storage ka type; Day 40).
 pub use wisedb_storage::Durability;
@@ -325,6 +325,7 @@ impl TxnManager {
             track_reads: true,
             blind_prefixes: Vec::new(),
             guards: Wanted::new(),
+            families: Vec::new(),
             finished: false,
             deadline: None,
             write_bytes: 0,
@@ -676,6 +677,38 @@ pub struct Txn {
     blind_prefixes: Vec<Vec<u8>>,
     // Commit par jaanche jaane wale guards (decision 0042).
     guards: Wanted,
+    // Commit par banne wali column families (Day 49), likhe hue order mein.
+    families: Vec<FamilyChange>,
+}
+
+// Ek DDL ka column family wala kaam. Conflict check paas hone ke BAAD, WAL append se pehle chalta hai: haarne wali
+// transaction kuch nahi banati, aur is txn ka apna data seedha nayi family mein jaata hai.
+#[derive(Debug)]
+enum FamilyChange {
+    Declare {
+        prefixes: Vec<Vec<u8>>,
+        strategy: CompactionStrategy,
+    },
+    Extend {
+        member: Vec<u8>,
+        prefixes: Vec<Vec<u8>>,
+    },
+}
+
+// DDL ki column families banao. Na ban paane wali (prefix mein data) default mein rehti hai: galat nahi, bas ek log.
+fn apply_families(engine: &MvccDb, changes: &[FamilyChange]) -> Result<(), StorageError> {
+    for change in changes {
+        let made = match change {
+            FamilyChange::Declare { prefixes, strategy } => {
+                engine.declare_family(prefixes, *strategy)?.is_some()
+            }
+            FamilyChange::Extend { member, prefixes } => engine.extend_family(member, prefixes)?,
+        };
+        if !made {
+            tracing::debug!(?change, "column family nahi bani, keys default family mein");
+        }
+    }
+    Ok(())
 }
 
 // Ek key ka pending write.
@@ -833,6 +866,19 @@ impl Txn {
         if !self.blind_prefixes.iter().any(|p| p == prefix) {
             self.blind_prefixes.push(prefix.to_vec());
         }
+    }
+
+    /// Commit par `prefixes` (user key prefixes) ke liye `strategy` wali column family banao (dekho
+    /// `Db::declare_family`). Prefix mein pehle se data ho to family nahi banti; data par koi asar nahi.
+    pub fn declare_family(&mut self, prefixes: Vec<Vec<u8>>, strategy: CompactionStrategy) {
+        self.families
+            .push(FamilyChange::Declare { prefixes, strategy });
+    }
+
+    /// Commit par `member` prefix wali family mein `prefixes` jodo (`member` default family ka ho to kuch nahi).
+    pub fn extend_family(&mut self, member: Vec<u8>, prefixes: Vec<Vec<u8>>) {
+        self.families
+            .push(FamilyChange::Extend { member, prefixes });
     }
 
     /// Ye commit `key` (jaise table ka schema) par **nirbhar** hai: mere snapshot ke baad kisi ne use badla
@@ -1258,6 +1304,11 @@ impl Txn {
         let hook = lock(&manager.before_write_hook).clone();
         if let Some(Hook(h)) = hook {
             h(commit_ts);
+        }
+        // Column families data se PEHLE (manifest mein pakki), taaki is batch ki keys seedha apni family mein jaayein.
+        if let Err(e) = apply_families(&manager.engine, &self.families) {
+            manager.poison(&e.to_string());
+            return Err(TxnError::Storage(e));
         }
         let wrote = if manager.fail_next_write.swap(false, Ordering::SeqCst) {
             Err(StorageError::Io(std::io::Error::other(

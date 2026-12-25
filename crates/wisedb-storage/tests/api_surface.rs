@@ -6,12 +6,13 @@
 use std::path::Path;
 
 use wisedb_storage::{
-    BatchOp, CompactionFilter, CompactionSession, Db, DbOptions, DbStats, Engine, Entry, Key,
-    MetricsSnapshot, MvccDb, MvccEngine, Result, ScanIter, SsTableOptions, StorageError, SyncMode,
-    Ts, Value, WriteBatch,
+    BatchOp, CompactionFilter, CompactionSession, CompactionStrategy, Db, DbOptions, DbStats,
+    Engine, Entry, FamilyStats, Key, MetricsSnapshot, MvccDb, MvccEngine, Result, ScanIter,
+    SsTableOptions, StorageError, SyncMode, Ts, Value, WriteBatch,
 };
 
 #[test]
+#[allow(clippy::type_complexity)]
 fn db_signatures_are_frozen() {
     let _: fn(&Path) -> Result<Db> = |p| Db::open(p);
     let _: fn(&Path, SyncMode) -> Result<Db> = |p, m| Db::open_with(p, m);
@@ -21,6 +22,9 @@ fn db_signatures_are_frozen() {
     let _: fn(&Db) -> Result<()> = Db::compact;
     let _: fn(&Db) -> Result<()> = Db::compact_all;
     let _: fn(&Db) -> DbStats = Db::stats;
+    let _: fn(&Db) -> Vec<FamilyStats> = Db::family_stats;
+    let _: fn(&Db, &[Vec<u8>], CompactionStrategy) -> Result<Option<u32>> = Db::declare_family;
+    let _: fn(&Db, &[u8], &[Vec<u8>]) -> Result<bool> = Db::extend_family;
     let _: fn(&Db) -> MetricsSnapshot = Db::metrics;
     let _: fn(&Db, std::sync::Arc<dyn CompactionFilter>) = Db::set_compaction_filter;
 }
@@ -79,6 +83,7 @@ fn option_and_stats_shapes_are_frozen() {
         max_levels: 2,
         l1_bytes: 1,
         level_multiplier: 2,
+        twcs_window_secs: 1,
     };
     assert!(options.validate().is_ok());
     let _: fn(&str) -> Result<DbOptions> = DbOptions::from_toml_str;

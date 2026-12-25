@@ -13,6 +13,7 @@ mod config;
 mod db;
 mod engine;
 mod error;
+mod family;
 mod filter;
 mod fsutil;
 #[cfg(feature = "cache-lru")]
@@ -31,6 +32,8 @@ mod wal;
 #[cfg(test)]
 mod db_tests;
 #[cfg(test)]
+mod family_tests;
+#[cfg(test)]
 mod leveled_tests;
 
 // Public API.
@@ -38,7 +41,7 @@ mod leveled_tests;
 // **Stable** (Day 14 se freeze: sirf bug fix, signature/behaviour nahi badlega; dekho docs/decisions/0012-api-freeze.md):
 // `Db`, `DbOptions`, `DbStats`, `MetricsSnapshot`, `SyncMode`, `SsTableOptions`, `Engine`, `Key`, `Value`, `ScanIter`,
 // `WriteBatch`, `BatchOp`, `Entry`, `Result`, `StorageError`, `MvccDb`, `MvccEngine`, `Ts`, `encode_key`, `decode_key`,
-// `CompactionFilter`, `CompactionSession`, `Durability` (Day 40).
+// `CompactionFilter`, `CompactionSession`, `Durability` (Day 40), `CompactionStrategy`, `FamilyStats` (Day 49-50).
 //
 // **Internal** (`#[doc(hidden)]`): neeche ke building blocks (WAL, SSTable, MemTable, Bloom, cache, merge). Tools aur
 // tests ke liye pub hain, par bina soochna badal sakte hain.
@@ -50,6 +53,8 @@ pub use cache::BlockCache;
 pub use db::{Db, DbOptions, DbStats, StorageMemory};
 pub use engine::{Engine, Key, ScanIter, Value};
 pub use error::{Result, StorageError};
+// Day 49-50: column families.
+pub use family::{CompactionStrategy, FamilyStats};
 pub use filter::{CompactionFilter, CompactionSession};
 // Day 44: memory budget ka bahi-khata (upar ki layers register karti hain).
 pub use memory::{Component, MemoryAccountant, MemoryUsage, Reservation, WorkMem, WorkMemOverflow};

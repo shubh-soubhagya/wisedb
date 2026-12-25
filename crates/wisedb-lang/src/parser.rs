@@ -5,7 +5,9 @@
 
 use std::collections::HashMap;
 
-use wisedb_model::{ColType, ColumnDef, ConflictMode, Datum, Durability, MergeKind};
+use wisedb_model::{
+    ColType, ColumnDef, CompactionStrategy, ConflictMode, Datum, Durability, MergeKind,
+};
 
 use crate::error::{LangError, Result};
 use crate::language::{Command, Language, OpKind};
@@ -29,6 +31,7 @@ enum Value {
     Assignments(Vec<(String, Option<MergeKind>, Datum)>),
     Level(Consistency),
     Durability(Durability),
+    Compaction(CompactionStrategy),
     Order(Vec<OrderKey>),
     Mode(ConflictMode),
 }
@@ -475,6 +478,19 @@ impl Language {
                     .collect();
                 return cur.fail(format!("durability level ({})", all.join(" ya ")));
             }
+            SlotKind::Compaction => {
+                for (toks, strategy) in &cmd.strategies {
+                    if self.eat_seq(cur, toks) {
+                        return Ok(Value::Compaction(*strategy));
+                    }
+                }
+                let all: Vec<String> = cmd
+                    .strategies
+                    .iter()
+                    .map(|(t, _)| format!("`{}`", describe(t)))
+                    .collect();
+                return cur.fail(format!("compaction strategy ({})", all.join(" ya ")));
+            }
         })
     }
 
@@ -677,7 +693,32 @@ impl Language {
                     partition: list(c, "partition"),
                     clustering: list(c, "clustering"),
                 };
+                // Window sirf time-window strategy ke saath; akela ya galat strategy par saaf error.
+                let window = match c.remove("window") {
+                    Some(Value::Int(n)) => Some(
+                        u64::try_from(n)
+                            .ok()
+                            .filter(|&n| n > 0)
+                            .ok_or_else(|| "compaction window 1 ya zyada seconds".to_string())?,
+                    ),
+                    _ => None,
+                };
+                let compaction = match (c.remove("compaction"), window) {
+                    (Some(Value::Compaction(CompactionStrategy::TimeWindow { .. })), w) => {
+                        Some(CompactionStrategy::TimeWindow {
+                            window_secs: w.unwrap_or(0),
+                        })
+                    }
+                    (Some(Value::Compaction(s)), None) => Some(s),
+                    (None, None) => None,
+                    _ => {
+                        return Err(
+                            "compaction window sirf time-window strategy ke saath".to_string()
+                        )
+                    }
+                };
                 Op::CreateTable {
+                    compaction,
                     name: ident(c, "name")?,
                     model: cmd.model,
                     cols,

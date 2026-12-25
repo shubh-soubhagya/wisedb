@@ -1,7 +1,7 @@
 //! Compaction picker: "abhi kaunsi tables ko kis level mein merge karna hai" ka faisla, merge karne wale code se alag.
 //!
 //! KYON alag: Day 49-50 (table/column family ke hisaab se strategy) sirf naya [`CompactionPicker`] likhega; merge,
-//! manifest aur state swap (db.rs) wahi rahenge.
+//! manifest aur state swap (db.rs) wahi rahenge. Day 49-50: size-tiered aur time-window picker.
 //!
 //! # Levels (Day 47-48)
 //! L0 = flush ki files (aapas mein overlap). L1.. = har level ki files key order mein, bina overlap. L1 ka lakshya
@@ -26,6 +26,10 @@ pub(crate) struct TableMeta<'a> {
     pub last: &'a [u8],
     /// File ka size bytes mein (level ka score isi se).
     pub bytes: u64,
+    /// Data kitna naya hai (bada = naya). Size-tiered / time-window mein same age wali files ek hi "run" hain.
+    pub age: u64,
+    /// Data disk par kab aaya (unix seconds): time window isi se.
+    pub time: u64,
 }
 
 /// `[lo, hi]` -> faili hui range.
@@ -43,21 +47,30 @@ pub(crate) struct PickInput<'a> {
     pub expand: &'a ExpandRange<'a>,
     /// Level -> pichhli compaction ki aakhri key (round-robin).
     pub pointers: &'a BTreeMap<u32, Vec<u8>>,
+    /// Abhi ka waqt (unix seconds): time window band hui ya nahi.
+    pub now: u64,
 }
 
 /// Picker ka faisla.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct CompactionJob {
     /// Input table ids (kisi bhi order mein; executor level aur order khud lagata hai).
     pub inputs: Vec<u64>,
     /// Output kis level mein jaaye.
     pub output_level: u32,
+    /// Kitna zaroori (bada pehle). Saari families ke jobs isi se compare hote hain.
+    pub score: f64,
 }
 
 /// "Kya compact karna hai" ka niyam.
 pub(crate) trait CompactionPicker: Send + Sync {
     /// Koi kaam ho to job, warna `None`.
     fn pick(&self, input: &PickInput<'_>) -> Option<CompactionJob>;
+
+    /// `input.full` ke saare jobs. Default: ek hi job; time-window har window ka alag deta hai.
+    fn pick_full(&self, input: &PickInput<'_>) -> Vec<CompactionJob> {
+        self.pick(input).into_iter().collect()
+    }
 }
 
 /// Leveled compaction: sabse bada score (> 1) wali level se kaam.
@@ -116,7 +129,7 @@ impl LeveledPicker {
     }
 
     // Kis level se uthana hai: sabse bada score jo 1 se upar ho (barabari par upar wali level).
-    fn busiest_level(&self, input: &PickInput<'_>) -> Option<usize> {
+    fn busiest_level(&self, input: &PickInput<'_>) -> Option<(usize, f64)> {
         let mut best: Option<(usize, f64)> = None;
         // Aakhri configured level (aur uske neeche bachi purani levels) se kuch neeche nahi jaata.
         let last = self
@@ -134,7 +147,7 @@ impl LeveledPicker {
                 best = Some((n, score));
             }
         }
-        best.map(|(n, _)| n)
+        best
     }
 
     /// Source level `n` se job: kaunsi files, aur n+1 ki kaunsi overlap wali.
@@ -160,6 +173,7 @@ impl LeveledPicker {
         Some(CompactionJob {
             inputs: source.iter().chain(&below).map(|t| t.id).collect(),
             output_level: u32::try_from(n + 1).ok()?,
+            score: 1.0,
         })
     }
 }
@@ -172,13 +186,174 @@ impl CompactionPicker for LeveledPicker {
             return Some(CompactionJob {
                 inputs: input.levels.iter().flatten().map(|t| t.id).collect(),
                 output_level: u32::try_from(deepest).ok()?,
+                score: 1.0,
             });
         }
         if input.force {
             // `Db::compact`: sirf L0 -> L1; gehri levels background ka kaam hain.
             return self.job_for(input, 0);
         }
-        self.job_for(input, self.busiest_level(input)?)
+        let (level, score) = self.busiest_level(input)?;
+        Some(CompactionJob {
+            score,
+            ..self.job_for(input, level)?
+        })
+    }
+}
+
+/// Size-tiered ke niyam (Cassandra STCS / RocksDB universal jaisa).
+pub(crate) const MIN_THRESHOLD: usize = 4;
+// Ek job mein zyada se zyada itne runs.
+const MAX_THRESHOLD: usize = 32;
+// "Milta-julta size": bucket ke average ka 0.5x se 1.5x.
+const BUCKET_LOW: f64 = 0.5;
+const BUCKET_HIGH: f64 = 1.5;
+
+/// Ek sorted run: same age wali files (aapas mein overlap nahi).
+#[derive(Clone, Debug)]
+pub(crate) struct Run {
+    /// Run ki files.
+    pub ids: Vec<u64>,
+    /// Kul bytes.
+    pub bytes: u64,
+    /// Sabse naya data kab aaya (unix seconds).
+    pub time: u64,
+}
+
+/// L0 ki files (naye pehle) ko runs mein baanto.
+pub(crate) fn runs_of(tables: &[TableMeta<'_>]) -> Vec<Run> {
+    let mut runs: Vec<Run> = Vec::new();
+    let mut last_age = None;
+    for t in tables {
+        match runs.last_mut() {
+            Some(run) if last_age == Some(t.age) => {
+                run.ids.push(t.id);
+                run.bytes += t.bytes;
+                run.time = run.time.max(t.time);
+            }
+            _ => runs.push(Run {
+                ids: vec![t.id],
+                bytes: t.bytes,
+                time: t.time,
+            }),
+        }
+        last_age = Some(t.age);
+    }
+    runs
+}
+
+// Lagataar runs ki ek job (output L0 mein hi).
+fn merge_runs(runs: &[Run], score: f64) -> CompactionJob {
+    CompactionJob {
+        inputs: runs.iter().flat_map(|r| r.ids.iter().copied()).collect(),
+        output_level: 0,
+        score,
+    }
+}
+
+// Size-tiered ka faisla. Sirf **lagataar** (age mein pados wale) runs: beech ka run chhod kar merge karte to purana data
+// naye ke upar aa jaata. `max_runs` paar ho aur koi bucket na bane to sabse sasta lagataar hissa, taaki runs ki ginti
+// bina seema na badhe.
+fn tiered(runs: &[Run], max_runs: usize) -> Option<CompactionJob> {
+    // Sabse chhote average wala bucket (sabse sasta, aur chhote runs hi read ko sabse zyada kharab karte hain).
+    let mut best: Option<(f64, usize, usize)> = None;
+    for start in 0..runs.len() {
+        let mut total = runs[start].bytes as f64;
+        let mut end = start + 1;
+        while end < runs.len() && end - start < MAX_THRESHOLD {
+            let avg = total / (end - start) as f64;
+            let size = runs[end].bytes as f64;
+            if size < avg * BUCKET_LOW || size > avg * BUCKET_HIGH {
+                break;
+            }
+            total += size;
+            end += 1;
+        }
+        let avg = total / (end - start) as f64;
+        if end - start >= MIN_THRESHOLD && best.is_none_or(|(a, _, _)| avg < a) {
+            best = Some((avg, start, end));
+        }
+    }
+    if let Some((_, start, end)) = best {
+        let score = (end - start) as f64 / MIN_THRESHOLD as f64;
+        return Some(merge_runs(&runs[start..end], score.max(1.0)));
+    }
+    if runs.len() <= max_runs.max(MIN_THRESHOLD) {
+        return None;
+    }
+    let start = (0..=runs.len() - MIN_THRESHOLD).min_by_key(|&i| {
+        runs[i..i + MIN_THRESHOLD]
+            .iter()
+            .map(|r| r.bytes)
+            .sum::<u64>()
+    })?;
+    let score = runs.len() as f64 / max_runs.max(MIN_THRESHOLD) as f64;
+    Some(merge_runs(&runs[start..start + MIN_THRESHOLD], score))
+}
+
+/// Size-tiered picker: saari files L0 mein.
+#[derive(Debug)]
+pub(crate) struct SizeTieredPicker {
+    /// Itne se zyada runs hon to bucket na bane tab bhi merge.
+    pub max_runs: usize,
+}
+
+impl CompactionPicker for SizeTieredPicker {
+    fn pick(&self, input: &PickInput<'_>) -> Option<CompactionJob> {
+        let runs = runs_of(input.levels.first()?);
+        if input.full {
+            return (!runs.is_empty()).then(|| merge_runs(&runs, 1.0));
+        }
+        tiered(&runs, self.max_runs)
+    }
+}
+
+/// Time-window picker: ek window ke runs hi aapas mein merge hote hain.
+#[derive(Debug)]
+pub(crate) struct TimeWindowPicker {
+    /// Window ki lambai (seconds, 0 nahi).
+    pub window_secs: u64,
+    /// Abhi wali window mein size-tiered ki seema.
+    pub max_runs: usize,
+}
+
+impl TimeWindowPicker {
+    /// Runs ko window ke hisaab se lagataar tukdon mein: (window number, runs).
+    pub(crate) fn windows<'r>(&self, runs: &'r [Run]) -> Vec<(u64, &'r [Run])> {
+        let window = |r: &Run| r.time / self.window_secs.max(1);
+        runs.chunk_by(|a, b| window(a) == window(b))
+            .map(|chunk| (window(&chunk[0]), chunk))
+            .collect()
+    }
+}
+
+impl CompactionPicker for TimeWindowPicker {
+    fn pick(&self, input: &PickInput<'_>) -> Option<CompactionJob> {
+        let runs = runs_of(input.levels.first()?);
+        let current = input.now / self.window_secs.max(1);
+        let windows = self.windows(&runs);
+        // Band window: saare runs ek mein. Purani windows pehle (list mein aakhri).
+        // Sabse naye tukde ke alawa sab band maane jaate hain: ghadi peeche gayi ho to bhi runs jamte nahi rehte.
+        for (i, (window, chunk)) in windows.iter().enumerate().rev() {
+            if (i > 0 || *window < current) && chunk.len() > 1 {
+                let score = 1.0 + chunk.len() as f64 / MIN_THRESHOLD as f64;
+                return Some(merge_runs(chunk, score));
+            }
+        }
+        // Khuli window: size-tiered.
+        let (window, chunk) = windows.first()?;
+        (*window >= current)
+            .then(|| tiered(chunk, self.max_runs))
+            .flatten()
+    }
+
+    fn pick_full(&self, input: &PickInput<'_>) -> Vec<CompactionJob> {
+        let runs = runs_of(input.levels.first().map_or(&[][..], |l| &l[..]));
+        // Full compaction bhi window ki deewar nahi todti.
+        self.windows(&runs)
+            .iter()
+            .map(|(_, chunk)| merge_runs(chunk, 1.0))
+            .collect()
     }
 }
 
@@ -192,7 +367,107 @@ mod tests {
             first: first.as_bytes(),
             last: last.as_bytes(),
             bytes,
+            age: id,
+            time: 0,
         }
+    }
+
+    // Universal ke test ke liye: (id, age, time, bytes).
+    fn run(id: u64, age: u64, time: u64, bytes: u64) -> TableMeta<'static> {
+        TableMeta {
+            id,
+            first: b"a",
+            last: b"z",
+            bytes,
+            age,
+            time,
+        }
+    }
+
+    fn universal<'a>(
+        l0: Vec<TableMeta<'a>>,
+        full: bool,
+        now: u64,
+        pointers: &'a BTreeMap<u32, Vec<u8>>,
+    ) -> PickInput<'a> {
+        PickInput {
+            levels: vec![l0],
+            force: false,
+            full,
+            expand: &same,
+            pointers,
+            now,
+        }
+    }
+
+    // Size-tiered: 4 milte-julte lagataar runs; alag size wala bucket tod deta hai; seema paar par sabse sasta hissa.
+    #[test]
+    fn size_tiered_merges_contiguous_similar_runs() {
+        let none = BTreeMap::new();
+        let pick = |l0: Vec<TableMeta<'static>>, max_runs| {
+            SizeTieredPicker { max_runs }
+                .pick(&universal(l0, false, 0, &none))
+                .map(|j| (j.inputs, j.output_level))
+        };
+        let three = vec![run(9, 9, 0, 10), run(8, 8, 0, 11), run(7, 7, 0, 9)];
+        assert_eq!(pick(three.clone(), 24), None);
+        let mut four = three.clone();
+        four.push(run(6, 6, 0, 10));
+        four.push(run(5, 5, 0, 1000));
+        assert_eq!(pick(four, 24), Some((vec![9, 8, 7, 6], 0)));
+        // Beech mein bada run: uske aar-paar merge nahi.
+        let split = vec![
+            run(9, 9, 0, 10),
+            run(8, 8, 0, 10),
+            run(7, 7, 0, 1000),
+            run(6, 6, 0, 10),
+            run(5, 5, 0, 10),
+        ];
+        assert_eq!(pick(split.clone(), 24), None);
+        // Seema (4) paar: sabse kam bytes wale 4 lagataar.
+        assert_eq!(pick(split, 4), Some((vec![9, 8, 7, 6], 0)));
+        // Do files ek hi run (same age): run poora jaata hai.
+        let two_files = vec![
+            run(9, 9, 0, 5),
+            run(10, 9, 0, 5),
+            run(8, 8, 0, 10),
+            run(7, 7, 0, 10),
+            run(6, 6, 0, 10),
+        ];
+        assert_eq!(pick(two_files, 24), Some((vec![9, 10, 8, 7, 6], 0)));
+    }
+
+    // Time window: band window ke runs ek saath; alag windows kabhi nahi milte.
+    #[test]
+    fn time_window_never_mixes_windows() {
+        let none = BTreeMap::new();
+        let picker = TimeWindowPicker {
+            window_secs: 100,
+            max_runs: 24,
+        };
+        let l0 = vec![
+            run(9, 9, 310, 10),
+            run(8, 8, 220, 10),
+            run(7, 7, 210, 10),
+            run(6, 6, 120, 10),
+            run(5, 5, 110, 10),
+        ];
+        // Sabse purani band window (100..200) pehle.
+        let job = picker.pick(&universal(l0.clone(), false, 320, &none));
+        assert_eq!(job.map(|j| j.inputs), Some(vec![6, 5]));
+        let all: Vec<Vec<u64>> = picker
+            .pick_full(&universal(l0.clone(), true, 320, &none))
+            .into_iter()
+            .map(|j| j.inputs)
+            .collect();
+        assert_eq!(all, vec![vec![9], vec![8, 7], vec![6, 5]]);
+        // Har window mein ek hi run: kuch nahi (4+ runs ho kar bhi alag windows merge nahi).
+        let apart: Vec<_> = (0..6).map(|i| run(i, 10 - i, 600 - i * 100, 10)).collect();
+        assert_eq!(picker.pick(&universal(apart, false, 1000, &none)), None);
+        // Khuli window mein size-tiered.
+        let open: Vec<_> = (0..4).map(|i| run(i, 10 - i, 900, 10)).collect();
+        let job = picker.pick(&universal(open, false, 950, &none));
+        assert_eq!(job.map(|j| j.inputs), Some(vec![0, 1, 2, 3]));
     }
 
     fn same(lo: &[u8], hi: &[u8]) -> (Vec<u8>, Vec<u8>) {
@@ -226,6 +501,7 @@ mod tests {
                 full,
                 expand: &same,
                 pointers,
+                now: 0,
             })
             .map(|j| (j.inputs, j.output_level))
     }
@@ -330,6 +606,7 @@ mod tests {
             full: false,
             expand: &by_letter,
             pointers: &none,
+            now: 0,
         });
         // 1 ke saath 2 ("b"); 2 ka "c" L2 ki 4 aur 5 mein bhi; 3 ("d") upar hi rehta hai.
         assert_eq!(job.map(|j| j.inputs), Some(vec![1, 2, 4, 5]));

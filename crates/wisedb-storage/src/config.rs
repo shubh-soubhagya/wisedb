@@ -21,6 +21,7 @@
 //! max_levels = 7                   # L0..L6
 //! l1_bytes = 67108864              # L1 ka lakshya size
 //! level_multiplier = 10            # har agla level itne guna
+//! twcs_window_secs = 86400         # time-window family ka default window
 //! sync_mode = "every_write"        # ya "os_decides", ya { every_n = 1000 }
 //!
 //! [sstable]
@@ -83,6 +84,9 @@ impl DbOptions {
         if !(2..=16).contains(&self.max_levels) {
             return Err(invalid("max_levels 2 se 16 ke beech hona chahiye"));
         }
+        if self.twcs_window_secs == 0 {
+            return Err(invalid("twcs_window_secs 0 nahi ho sakta"));
+        }
         if self.l1_bytes == 0 {
             return Err(invalid("l1_bytes 0 nahi ho sakta"));
         }
@@ -142,6 +146,7 @@ mod tests {
             max_levels = 5
             l1_bytes = 7000000
             level_multiplier = 8
+            twcs_window_secs = 3600
 
             [sstable]
             block_size = 8192
@@ -180,6 +185,7 @@ mod tests {
             ),
             (5, 7_000_000, 8)
         );
+        assert_eq!(options.twcs_window_secs, 3600);
         assert_eq!(options.sstable.block_size, 8192);
         assert_eq!(options.sstable.bloom_bits_per_key, 12);
     }
@@ -246,6 +252,7 @@ mod tests {
             "max_levels = 17",
             "l1_bytes = 0",
             "level_multiplier = 1",
+            "twcs_window_secs = 0",
             "[sstable]\nblock_size = 8",
             "[sstable]\nblock_size = 1073741824",
             "[sstable]\nbloom_bits_per_key = 65",
