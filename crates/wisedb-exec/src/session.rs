@@ -112,6 +112,11 @@ impl Session {
         self.request_durability.or(self.durability)
     }
 
+    /// Khuli transaction ke paas row lock hai? (Server aisi request ko admission queue mein nahi lagata.)
+    pub fn holds_row_locks(&self) -> bool {
+        self.txn.as_ref().is_some_and(ModelTxn::has_locks)
+    }
+
     /// Kya transaction khuli hai?
     pub fn in_transaction(&self) -> bool {
         self.txn.is_some()

@@ -24,6 +24,11 @@
 //! Snapshot Isolation hai, Serializable nahi: do transactions alag keys likhkar write-skew kar sakte hain
 //! (dono ne ek doosre ki key padhi, dono ne apni likhi). Read-set validation baad mein jodi ja sakti hai.
 //!
+//! # Row locks (Day 42)
+//! [`Txn::lock_key`] transaction ke khatam hone tak key ko apna karta hai aur uski **abhi ki** committed value padhta hai.
+//! Doosra locker line mein rukta hai; bina lock wala writer bhi us key par commit karte waqt rukta hai. Deadlock wait-for
+//! graph se pakda jaata hai, aur `set_lock_wait` ki seema bhi hai. Dekho `docs/decisions/0040-row-locks.md`.
+//!
 //! # Crash safety
 //! Poora transaction ek `write_batch_at` = ek WAL record. Crash par ya to saari writes aati hain ya ek bhi nahi.
 //! `last_ts` bhi usi batch mein ek reserved key mein likha jaata hai, isliye restart par ts peeche nahi jaata.
@@ -31,7 +36,7 @@
 //! # Seema
 //! Ek `MvccDb` par ek hi `TxnManager` banao (dusra manager ts aur conflicts ek doosre ke nahi dekhega).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::iter::Peekable;
 use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -44,9 +49,12 @@ use wisedb_storage::{MvccDb, MvccEngine, StorageError, Ts, WriteBatch};
 /// Commit ka durability level (storage ka type; Day 40).
 pub use wisedb_storage::Durability;
 
+mod locks;
 mod metrics;
 mod pipeline;
 
+pub use locks::LockStats;
+use locks::Locks;
 pub use metrics::{CommitMetrics, ConflictStats, TOP_KEYS};
 use metrics::{Hot, Meters};
 use pipeline::{Prefix, Shards, DEFAULT_WINDOW};
@@ -72,6 +80,18 @@ pub enum TxnError {
     /// Is transaction par laga deadline (`Txn::set_deadline`) scan ke beech mein nikal gaya: kaam adhura chhoda.
     #[error("deadline nikal gaya: scan beech mein roka gaya")]
     DeadlineExceeded,
+    /// Row locks ka cycle bana aur ye transaction victim chuni gayi: rollback karke dobara try karo.
+    #[error("deadlock: transaction victim chuni gayi, dobara try karo")]
+    Deadlock,
+    /// Row lock `set_lock_wait` ke andar nahi mila: rollback karke dobara try karo.
+    #[error("lock wait timeout: row kisi aur transaction ke paas hai, dobara try karo")]
+    LockTimeout,
+    /// Commit ek locked key par ruka, aur maalik ne use badal diya. `key` pehle lock karke dobara chalao to safal hoga.
+    #[error("write conflict: locked row ke intezaar ke baad wo badal chuki thi")]
+    LockedConflict {
+        /// Wo key.
+        key: Bytes,
+    },
     /// Neeche ke storage ka error.
     #[error(transparent)]
     Storage(#[from] StorageError),
@@ -168,6 +188,10 @@ pub struct TxnManager {
     meters: Meters,
     // Day 41: kaunsi keys / tables par conflict ho rahe hain (sirf conflict ke raaste par chhua jaata hai).
     hot: Hot,
+    // Day 42: wait-for graph aur lock counters (lock table khud `shards` mein).
+    locks: Locks,
+    // Agla transaction id (lock ka maalik pehchaanne ke liye).
+    next_txn: AtomicU64,
     // Append-order ka intezaar (`await_applied`): target % TURNS wale condvar par, `order` lock ke saath.
     order: Mutex<()>,
     turns: [Condvar; TURNS as usize],
@@ -219,6 +243,8 @@ impl TxnManager {
             counters: Counters::default(),
             meters: Meters::default(),
             hot: Hot::default(),
+            locks: Locks::default(),
+            next_txn: AtomicU64::new(1),
             fail_next_write: AtomicBool::new(false),
             waiting: AtomicU64::new(0),
             before_write_hook: Mutex::new(None),
@@ -239,6 +265,21 @@ impl TxnManager {
         } else {
             Durability::Strict
         }
+    }
+
+    /// Row lock ke liye adhiktam intezaar (default 5s); paar ho to [`TxnError::LockTimeout`].
+    pub fn set_lock_wait(&self, wait: std::time::Duration) {
+        self.locks.set_wait(wait);
+    }
+
+    /// Abhi kisi bhi key par row lock hai? (Executor isse tay karta hai ki statement dobara chalane layak copy rakhe.)
+    pub fn has_row_locks(&self) -> bool {
+        self.shards.any_locked()
+    }
+
+    /// Row locks ke counters (kitne ruke hain, deadlocks, timeouts).
+    pub fn lock_stats(&self) -> LockStats {
+        self.locks.stats()
     }
 
     /// Naya transaction shuru karta hai. Snapshot = ab tak ke saare committed writes.
@@ -270,6 +311,11 @@ impl TxnManager {
         Txn {
             manager: Arc::clone(self),
             read_ts: Ts(read_ts),
+            id: self.next_txn.fetch_add(1, Ordering::Relaxed),
+            held: HashSet::new(),
+            pins: BTreeMap::new(),
+            pinned_at: HashMap::new(),
+            aborted: None,
             writes: BTreeMap::new(),
             logs: BTreeMap::new(),
             reads: Mutex::default(),
@@ -590,6 +636,16 @@ impl Drop for CommitHandle {
 pub struct Txn {
     manager: Arc<TxnManager>,
     read_ts: Ts,
+    // Day 42: lock table mein meri pehchaan.
+    id: u64,
+    // Jin keys ke row locks mere paas hain.
+    held: HashSet<Bytes>,
+    // Locked keys ki lock ke waqt ki committed value (Delete = row nahi thi): snapshot ke upar ki parat.
+    pins: BTreeMap<Bytes, Write>,
+    // Locked key -> wo ts jis par padhi gayi (conflict check isi se).
+    pinned_at: HashMap<Bytes, u64>,
+    // Deadlock (`Some(true)`) / lock timeout (`Some(false)`) ho chuka: locks chhoot gaye, commit nahi ho sakta.
+    aborted: Option<bool>,
     // Local buffer: put / delete / merge operands. BTreeMap: dobara likhne par aakhri jeete (merge judte hain).
     writes: BTreeMap<Bytes, Write>,
     // Append-only log entries: (prefix, suffix) -> value. Asli key commit par `prefix ++ commit_ts ++ suffix` banti hai.
@@ -650,6 +706,15 @@ impl Reads {
                 .ranges
                 .iter()
                 .any(|(s, e)| &s[..] <= key && key < &e[..])
+    }
+}
+
+// Abort ho chuki transaction par agle har kadam ka error: wahi wajah.
+fn lock_abort(deadlock: bool) -> TxnError {
+    if deadlock {
+        TxnError::Deadlock
+    } else {
+        TxnError::LockTimeout
     }
 }
 
@@ -774,6 +839,75 @@ impl Txn {
         }
     }
 
+    /// `key` ka row lock lo aur uski **abhi ki** committed value pin karo (aage ke `get`/`scan` wahi dekhte hain, aur
+    /// conflict check us waqt se hota hai). Lock commit / rollback / drop par chhootta hai. Kisi aur ke paas ho to
+    /// rukta hai; [`TxnError::Deadlock`] / [`TxnError::LockTimeout`] par ye transaction apne saare locks chhod deti hai.
+    pub fn lock_key(&mut self, key: &[u8]) -> TxnResult<()> {
+        if key.starts_with(RESERVED_PREFIX) {
+            return Err(TxnError::ReservedKey);
+        }
+        if self.pinned_at.contains_key(key) {
+            return Ok(());
+        }
+        let key = Bytes::copy_from_slice(key);
+        // Locks bhi RAM lete hain: write set ki hi seema mein ginti.
+        self.account(0, key.len() + WRITE_OVERHEAD)?;
+        self.acquire(&key)?;
+        let manager = Arc::clone(&self.manager);
+        // Pichhla commit jiski ts history mein hai, padhne layak hone tak ruko.
+        manager.await_durable(manager.shards.last_commit(&key).unwrap_or(0))?;
+        let at = manager.durable.upto().max(self.read_ts.0);
+        let value = manager.engine.get_at(&key, Ts(at))?;
+        self.account(0, value.as_ref().map_or(0, Bytes::len))?;
+        self.pinned_at.insert(key.clone(), at);
+        self.pins
+            .insert(key, value.map_or(Write::Delete, Write::Put));
+        Ok(())
+    }
+
+    /// Kya `key` is transaction ne [`Txn::lock_key`] se lock ki hai?
+    pub fn holds_lock(&self, key: &[u8]) -> bool {
+        self.pinned_at.contains_key(key)
+    }
+
+    /// Kya koi row lock mere paas hai?
+    pub fn has_locks(&self) -> bool {
+        !self.held.is_empty()
+    }
+
+    // Lock table se `key` lo. Deadlock / timeout = abort: saare locks turant chhodo taaki doosre aage badhein.
+    fn acquire(&mut self, key: &Bytes) -> TxnResult<()> {
+        if let Some(deadlock) = self.aborted {
+            return Err(lock_abort(deadlock));
+        }
+        let weight = self.held.len() + self.writes.len();
+        match self
+            .manager
+            .locks
+            .acquire(&self.manager.shards, self.id, key, weight, self.deadline)
+        {
+            Ok(_) => {
+                self.held.insert(key.clone());
+                Ok(())
+            }
+            Err(e) => {
+                // Deadline sirf is statement ka: txn aur uske locks rehte hain (baaki fail statements jaisa).
+                if !matches!(e, TxnError::DeadlineExceeded) {
+                    self.aborted = Some(matches!(e, TxnError::Deadlock));
+                    self.release_locks();
+                }
+                Err(e)
+            }
+        }
+    }
+
+    fn release_locks(&mut self) {
+        if !self.held.is_empty() {
+            Locks::release(&self.manager.shards, self.id, &self.held);
+            self.held.clear();
+        }
+    }
+
     /// `key` padhta hai: pehle apni likhi hui (local buffer), warna snapshot se. Pending merge ho to snapshot ki value
     /// par lagakar (aur ye ek read hai: us key ka conflict check ab hoga).
     pub fn get(&self, key: &[u8]) -> TxnResult<Option<Bytes>> {
@@ -788,7 +922,12 @@ impl Txn {
             return Err(TxnError::ReservedKey);
         }
         self.note_read(key);
-        let base = self.manager.engine.get_at(key, self.read_ts)?;
+        // Locked key: snapshot nahi, lock ke waqt ki value.
+        let base = match self.pins.get(key) {
+            Some(Write::Put(v)) => Some(v.clone()),
+            Some(_) => None,
+            None => self.manager.engine.get_at(key, self.read_ts)?,
+        };
         match (base, pending) {
             (Some(base), Some(ops)) => Ok(Some(self.manager.engine.apply_merge(base, ops)?)),
             (base, _) => Ok(base),
@@ -847,6 +986,19 @@ impl Txn {
             Ok(pair) => Some(Ok(pair)),
             Err(e) => Some(Err(TxnError::Storage(e))),
         });
+        // Locked keys ki pinned values snapshot ke upar (local writes unke bhi upar).
+        let base: SnapshotScan<'_> = if self.pins.is_empty() {
+            Box::new(base)
+        } else {
+            Box::new(MergeLocal {
+                base: (Box::new(base) as SnapshotScan<'_>).peekable(),
+                local: self
+                    .pins
+                    .range::<[u8], _>((Bound::Included(start), Bound::Excluded(end)))
+                    .peekable(),
+                engine: &self.manager.engine,
+            })
+        };
         // Local keys reserved nahi ho sakti (put/delete rok dete hain).
         let local = self
             .writes
@@ -942,6 +1094,11 @@ impl Txn {
         // Ab `Drop` dobara finish na kare; neeche har raaste par `finish` khud bulate hain.
         self.finished = true;
 
+        // Lock nahi mil paya tha: aadhi padhi transaction commit nahi hoti.
+        if let Some(deadlock) = self.aborted {
+            manager.finish(read_ts);
+            return Err(lock_abort(deadlock));
+        }
         // Pehle ek write fail ho chuka: koi naya commit nahi (fail-stop).
         if manager.poisoned.get().is_some() {
             manager.finish(read_ts);
@@ -972,10 +1129,23 @@ impl Txn {
 
         // ---- Charan 1: sirf apni keys ke shards lock karke faisla.
         let plan = manager.shards.plan(self.writes.keys());
+        // Commit ke waqt jin locked keys ke liye rukna pada.
+        let mut waited: HashSet<Bytes> = HashSet::new();
         let commit_ts = loop {
             let mut locked = manager.shards.lock(&plan, &manager.meters);
+            // Koi aur row lock pakde hai: shard locks chhod kar uski line mein lago, phir dobara. Check aur record ek
+            // hi shard lock mein hain, isliye beech mein naya lock nahi aa sakta.
+            if let Some(key) = locked.locked_by_other(&plan, self.id) {
+                drop(locked);
+                if let Err(e) = self.acquire(&key) {
+                    manager.finish(read_ts);
+                    return Err(e);
+                }
+                waited.insert(key);
+                continue;
+            }
             let horizon = manager.horizon.load(Ordering::SeqCst);
-            if let Some(key) = locked.conflicts(&plan, read_ts, horizon, &skip) {
+            if let Some(key) = locked.conflicts(&plan, read_ts, horizon, &skip, &self.pinned_at) {
                 drop(locked);
                 Counters::inc(&manager.counters.conflicts);
                 manager.hot.record(&key);
@@ -984,7 +1154,11 @@ impl Txn {
                     "commit conflict: kisi aur ne likhi key commit kar di"
                 );
                 manager.finish(read_ts);
-                return Err(TxnError::Conflict);
+                return Err(if waited.contains(&key) {
+                    TxnError::LockedConflict { key }
+                } else {
+                    TxnError::Conflict
+                });
             }
             // Ts shard locks ke ANDAR: same key ka agla commit ye locks baad mein payega, to uska ts bhi bada hoga.
             if let Some(ts) = manager.allot_ts() {
@@ -1164,6 +1338,8 @@ impl Snapshot {
 impl Drop for Txn {
     // Commit/rollback na hua ho to bhi chalte transactions ki list se hatao, warna conflict history kabhi saaf nahi hoti.
     fn drop(&mut self) {
+        // Row locks har raaste par yahin chhootte hain (commit mein: WAL append + register ke baad).
+        self.release_locks();
         if !self.finished {
             Counters::inc(&self.manager.counters.rollbacks);
             self.manager.finish(self.read_ts.0);

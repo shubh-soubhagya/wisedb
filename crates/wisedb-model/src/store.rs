@@ -318,6 +318,8 @@ impl ModelStore {
         let pk: Vec<Datum> = schema.primary_key.iter().map(|&i| row[i].clone()).collect();
         let key = row_key(schema.id, &pk)?;
         let old = txn.get(&key)?;
+        // Day 42: locked row ke index / vector keys bhi lock karke likho, warna unka conflict check purane snapshot se hota.
+        let locked = txn.holds_lock(&key);
         if old.is_some() && !upsert {
             return Err(ModelError::RowExists);
         }
@@ -326,6 +328,10 @@ impl ModelStore {
         let mut entries = Vec::with_capacity(schema.indexes.len());
         for ix in &schema.indexes {
             let entry = index_entry(ix, &row, &pk)?;
+            // Unique jaanch se PEHLE lock: jaanch abhi ke maalik ko dekhe.
+            if locked {
+                txn.lock_key(&entry.0)?;
+            }
             // unique key mein pk nahi hota: kisi aur pk ki value mili = duplicate. Do concurrent txns yahi key
             // likhte hain, to MVCC write-write conflict doosre ko rok deta hai.
             if ix.unique && !entry.1.is_empty() {
@@ -340,11 +346,19 @@ impl ModelStore {
         if let Some(old) = old {
             let old_row = decode_row(&old, schema.columns.len())?;
             for ix in &schema.indexes {
-                txn.delete(&index_entry(ix, &old_row, &pk)?.0)?;
+                let entry = index_entry(ix, &old_row, &pk)?.0;
+                if locked {
+                    txn.lock_key(&entry)?;
+                }
+                txn.delete(&entry)?;
             }
             // Purana vector bhi hatao (naya Null ho sakta hai).
             for vc in &schema.vector_cols {
-                txn.delete(&vector_key(vc.index_id, &pk)?)?;
+                let vkey = vector_key(vc.index_id, &pk)?;
+                if locked {
+                    txn.lock_key(&vkey)?;
+                }
+                txn.delete(&vkey)?;
             }
         }
         txn.put(&key, &encode_row(&row))?;
@@ -378,11 +392,20 @@ impl ModelStore {
             return Ok(false);
         };
         let old_row = decode_row(&old, schema.columns.len())?;
+        let locked = txn.holds_lock(&key);
         for ix in &schema.indexes {
-            txn.delete(&index_entry(ix, &old_row, pk)?.0)?;
+            let entry = index_entry(ix, &old_row, pk)?.0;
+            if locked {
+                txn.lock_key(&entry)?;
+            }
+            txn.delete(&entry)?;
         }
         for vc in &schema.vector_cols {
-            txn.delete(&vector_key(vc.index_id, pk)?)?;
+            let vkey = vector_key(vc.index_id, pk)?;
+            if locked {
+                txn.lock_key(&vkey)?;
+            }
+            txn.delete(&vkey)?;
         }
         txn.delete(&key)?;
         Ok(true)

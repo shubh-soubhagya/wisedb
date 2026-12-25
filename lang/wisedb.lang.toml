@@ -163,3 +163,8 @@ levels = { strict = "{{MODE_STRICT}}", last_writer_wins = "{{MODE_LAST_WRITER_WI
 [commands.show_conflicts]
 op = "ShowConflicts"
 pattern = "{{KW_CONFLICT_STATS}}"
+
+# Day 42: khuli transaction mein rows lock karke abhi ki values padho (lock commit / rollback tak).
+[commands.lock_rows]
+op = "LockRows"
+pattern = "{{KW_LOCK_ROWS}} <cols:projection> {{KW_FROM}} <table:ident> [ {{KW_FILTER}} <filter:expr> ] [ {{KW_LIMIT}} <limit:int> ]"

@@ -240,4 +240,16 @@ pub enum Op {
     },
     /// Kahan conflict ho rahe hain: table ke hisaab se aur garam keys.
     ShowConflicts,
+    // Day 42 (aakhir mein: purane Raft log entries ka encoding na badle).
+    /// Khuli transaction mein matching rows ke row locks lo aur unki abhi ki committed values lautao.
+    LockRows {
+        /// Table.
+        table: String,
+        /// Columns.
+        cols: Projection,
+        /// Filter (`None` = saari rows).
+        filter: Option<Expr>,
+        /// Max rows.
+        limit: Option<usize>,
+    },
 }

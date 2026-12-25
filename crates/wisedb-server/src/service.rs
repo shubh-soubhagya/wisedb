@@ -167,13 +167,25 @@ impl WiseDbService {
         }
     }
 
+    // Session ke paas row lock hai? (Lock busy = uski request abhi chal rahi hai: "nahi".) Cluster mein row lock nahi.
+    fn holds_row_locks(&self, session_id: &str) -> bool {
+        self.cluster.is_none()
+            && !session_id.is_empty()
+            && self
+                .sessions
+                .get(session_id)
+                .is_some_and(|s| s.try_lock().is_ok_and(|s| s.holds_row_locks()))
+    }
+
     // Execute / ExecuteStream ka darwaza: khuli txn wali session ko memory dabav se nahi rokte.
     async fn admit_statement(
         &self,
         session_id: &str,
         class: Class,
     ) -> Result<crate::gate::Admission, Status> {
-        if self.has_open_txn(session_id) {
+        if self.holds_row_locks(session_id) {
+            self.gate.admit_holder()
+        } else if self.has_open_txn(session_id) {
             self.gate.admit_existing(class).await
         } else {
             self.gate.admit(class).await
@@ -233,6 +245,37 @@ fn shedding_gate(cfg: &ServiceConfig, exec: &Arc<Executor>) -> Arc<Gate> {
     let exec = Arc::clone(exec);
     gate.set_pressure_check(Box::new(move || exec.memory_pressure()));
     gate
+}
+
+// Executor ka blocking kaam. `holder` (row lock pakde session) apne alag thread par: blocking pool ke saare threads
+// usi lock ke waiters se bhare ho sakte hain.
+fn run_blocking<T: Send + 'static>(
+    holder: bool,
+    job: impl FnOnce() -> T + Send + 'static,
+) -> tokio::task::JoinHandle<T> {
+    if !holder {
+        return tokio::task::spawn_blocking(job);
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    // Stream ka `Emitter` runtime handle maangta hai: apne thread ko bhi usi runtime ke context mein rakho.
+    let runtime = tokio::runtime::Handle::current();
+    let spawned = std::thread::Builder::new()
+        .name("wisedb-lock-holder".into())
+        .spawn(move || {
+            let _runtime = runtime.enter();
+            // Receiver gaya (request timeout) to nateeja phenk do.
+            let _ = tx.send(job());
+        });
+    tokio::spawn(async move {
+        if let Err(e) = spawned {
+            eprintln!("lock holder ka thread nahi bana: {e}");
+        }
+        match rx.await {
+            Ok(value) => value,
+            // Thread bana hi nahi ya panic hua: `spawn_blocking` jaisa panic, taaki `JoinError` bane.
+            Err(_) => std::panic::resume_unwind(Box::new("lock holder thread fail")),
+        }
+    })
 }
 
 // Ek response jisme sirf galti hai.
@@ -376,11 +419,12 @@ impl WiseDb for WiseDbService {
             statement_id: req.statement_id,
             params: req.params,
         };
+        let holder = self.holds_row_locks(&req.session_id);
         let timeout = self.cfg.request_timeout;
         let max_rows = self.cfg.max_result_rows;
         let mut limits = self.limits(Instant::now(), Some(max_rows));
         // Executor sync aur blocking (disk) hai: tokio worker ko na rokne ke liye alag thread.
-        let work = tokio::task::spawn_blocking(move || {
+        let work = run_blocking(holder, move || {
             // Admission isi thread ke saath chhootegi (timeout ke baad bhi kaam khatam hone tak ginti rehti hai).
             let _admission = admission;
             let mut s = lock(&session);
@@ -525,7 +569,7 @@ impl WiseDb for WiseDbService {
         let (lang, exec) = (Arc::clone(&self.lang), Arc::clone(&self.exec));
         let mut limits = self.limits(Instant::now(), None);
         // Executor sync aur blocking hai: scan alag thread par, chunks channel se.
-        tokio::task::spawn_blocking(move || {
+        run_blocking(self.holds_row_locks(&req.session_id), move || {
             let _admission = admission;
             let input = StmtInput {
                 text: req.text,

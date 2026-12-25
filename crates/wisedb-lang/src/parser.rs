@@ -832,6 +832,18 @@ impl Language {
                 },
             },
             OpKind::ShowConflicts => Op::ShowConflicts,
+            OpKind::LockRows => {
+                let cols = match c.remove("cols") {
+                    Some(Value::Projection(p)) => p,
+                    _ => return Err("slot `cols` nahi mila".into()),
+                };
+                Op::LockRows {
+                    table: ident(c, "table")?,
+                    cols,
+                    filter: expr(c, "filter"),
+                    limit: uint(c, "limit")?,
+                }
+            }
         })
     }
 

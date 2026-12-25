@@ -5,11 +5,12 @@ use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard, TryLockError};
+use std::sync::{Condvar, Mutex, MutexGuard, TryLockError};
 
 use bytes::Bytes;
 
 use crate::lock;
+use crate::locks::LockEntry;
 use crate::metrics::Meters;
 
 /// Conflict table ke shards.
@@ -76,6 +77,8 @@ impl Prefix {
 pub(crate) struct Shard {
     recent: HashMap<Bytes, u64>,
     log: VecDeque<(u64, Vec<Bytes>)>,
+    // Day 42: is shard ki keys par row locks (key -> maalik + line).
+    pub(crate) locks: HashMap<Bytes, LockEntry>,
 }
 
 impl Shard {
@@ -102,6 +105,19 @@ pub(crate) type Plan = Vec<(usize, Vec<Bytes>)>;
 pub(crate) struct Locked<'a>(Vec<MutexGuard<'a, Shard>>);
 
 impl Locked<'_> {
+    /// Meri pehli key jiska row lock kisi aur (`txn` nahi) ke paas hai.
+    pub(crate) fn locked_by_other(&self, plan: &Plan, txn: u64) -> Option<Bytes> {
+        self.0.iter().zip(plan).find_map(|(shard, (_, keys))| {
+            // Kisi ne lock liya hi nahi to ek `is_empty` ka kharcha.
+            if shard.locks.is_empty() {
+                return None;
+            }
+            keys.iter()
+                .find(|key| shard.locks.get(*key).is_some_and(|e| e.owner != txn))
+                .cloned()
+        })
+    }
+
     /// Meri pehli key jise `read_ts` ke baad kisi aur ne commit kiya (`skip` wali keys jaanchi nahi jaati, par `record`
     /// hoti hain, taaki doosre unhe dekhein). Saath mein purani history saaf.
     pub(crate) fn conflicts(
@@ -110,12 +126,15 @@ impl Locked<'_> {
         read_ts: u64,
         horizon: u64,
         skip: &HashSet<Bytes>,
+        pinned: &HashMap<Bytes, u64>,
     ) -> Option<Bytes> {
         self.0.iter_mut().zip(plan).find_map(|(shard, (_, keys))| {
             shard.prune(horizon);
             keys.iter()
                 .find(|key| {
-                    !skip.contains(*key) && shard.recent.get(*key).is_some_and(|&ts| ts > read_ts)
+                    // Locked key lock ke waqt dobara padhi gayi: uska snapshot wahi ts hai, `read_ts` nahi.
+                    let seen = pinned.get(*key).copied().unwrap_or(read_ts);
+                    !skip.contains(*key) && shard.recent.get(*key).is_some_and(|&ts| ts > seen)
                 })
                 .cloned()
         })
@@ -138,6 +157,8 @@ pub(crate) struct Shards {
     shards: Box<[Mutex<Shard>]>,
     // Key -> shard ka hash.
     hasher: RandomState,
+    // Har shard ka condvar: us shard ka koi row lock chhoota (ya koi waiter victim bana).
+    released: Box<[Condvar]>,
     // Round-robin: jin shards par naye commit nahi aate unki history bhi dheere-dheere saaf ho.
     next_prune: AtomicUsize,
 }
@@ -147,15 +168,41 @@ impl Shards {
         Self {
             shards: (0..SHARDS).map(|_| Mutex::default()).collect(),
             hasher: RandomState::new(),
+            released: (0..SHARDS).map(|_| Condvar::new()).collect(),
             next_prune: AtomicUsize::new(0),
         }
+    }
+
+    /// `key` kis shard mein.
+    pub(crate) fn index_of(&self, key: &Bytes) -> usize {
+        (self.hasher.hash_one(key) % SHARDS as u64) as usize
+    }
+
+    /// Ek shard lock karo (row lock ke kaam ke liye; contention metric commit ka hi rehta hai).
+    pub(crate) fn shard(&self, index: usize) -> MutexGuard<'_, Shard> {
+        lock(&self.shards[index])
+    }
+
+    /// Shard `index` ke row-lock waiters ka condvar.
+    pub(crate) fn released(&self, index: usize) -> &Condvar {
+        &self.released[index]
+    }
+
+    /// Kisi shard mein koi row lock hai?
+    pub(crate) fn any_locked(&self) -> bool {
+        self.shards.iter().any(|m| !lock(m).locks.is_empty())
+    }
+
+    /// `key` ka aakhri commit ts, agar history mein hai.
+    pub(crate) fn last_commit(&self, key: &Bytes) -> Option<u64> {
+        self.shard(self.index_of(key)).recent.get(key).copied()
     }
 
     /// Keys ko shards mein baanto (shard index ke order mein).
     pub(crate) fn plan<'a>(&self, keys: impl Iterator<Item = &'a Bytes>) -> Plan {
         let mut by_shard: BTreeMap<usize, Vec<Bytes>> = BTreeMap::new();
         for key in keys {
-            let shard = (self.hasher.hash_one(key) % SHARDS as u64) as usize;
+            let shard = self.index_of(key);
             by_shard.entry(shard).or_default().push(key.clone());
         }
         // BTreeMap se nikla order = shard index badhta hua.

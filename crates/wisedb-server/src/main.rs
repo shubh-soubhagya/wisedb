@@ -26,7 +26,7 @@ use wisedb_server::{
 use wisedb_storage::{Db, Durability, MemoryAccountant, MvccDb, SyncMode};
 use wisedb_txn::TxnManager;
 
-const USAGE: &str = "use: wisedb-server --data <dir> [--addr 127.0.0.1:7878] [--lang <file.lang.toml>] [--id N --peer-addr host:port (--peers 1=peer#client,2=peer#client,... | --join <leader-peer-addr>)] [--peer-tls-cert <pem> --peer-tls-key <pem> --peer-tls-ca <pem>] [--apply-sync batch|every] [--durability strict|periodic] [--session-idle-secs 300] [--txn-max-secs 300] [--auth-token-file <file>] [--admin-token-file <file>] [--insecure] [--tls-cert <pem> --tls-key <pem>] [--request-timeout-secs 30] [--max-result-rows 100000] [--max-inflight cores*4] [--max-inflight-reads N] [--max-inflight-writes N] [--max-queued inflight*4] [--queue-timeout-ms 50] [--max-prepared 256] [--drain-secs 10] [--ann-max-delta 1000] [--memory-budget <RAM ka 50%>] [--work-mem 64M] [--max-txn-bytes 64M]";
+const USAGE: &str = "use: wisedb-server --data <dir> [--addr 127.0.0.1:7878] [--lang <file.lang.toml>] [--id N --peer-addr host:port (--peers 1=peer#client,2=peer#client,... | --join <leader-peer-addr>)] [--peer-tls-cert <pem> --peer-tls-key <pem> --peer-tls-ca <pem>] [--apply-sync batch|every] [--durability strict|periodic] [--session-idle-secs 300] [--txn-max-secs 300] [--auth-token-file <file>] [--admin-token-file <file>] [--insecure] [--tls-cert <pem> --tls-key <pem>] [--request-timeout-secs 30] [--max-result-rows 100000] [--max-inflight cores*4] [--max-inflight-reads N] [--max-inflight-writes N] [--max-queued inflight*4] [--queue-timeout-ms 50] [--max-prepared 256] [--drain-secs 10] [--ann-max-delta 1000] [--memory-budget <RAM ka 50%>] [--work-mem 64M] [--max-txn-bytes 64M] [--lock-wait-ms 5000]";
 
 // Chhota flag parser (bahari crate ki zaroorat nahi): `--naam value` jodiyan.
 fn arg(args: &[String], name: &str) -> Option<String> {
@@ -236,6 +236,13 @@ fn run() -> Result<(), String> {
         .map_err(|e| format!("data dir {}: {e}", db_dir.display()))?;
     let mgr = TxnManager::open(Arc::new(engine)).map_err(|e| e.to_string())?;
     mgr.set_default_durability(default_durability);
+    // Row lock ke liye adhiktam intezaar (Day 42); flag na ho to manager ka default (5s).
+    if let Some(v) = arg(&args, "--lock-wait-ms") {
+        let ms = v
+            .parse()
+            .map_err(|_| format!("--lock-wait-ms `{v}`: poora number chahiye"))?;
+        mgr.set_lock_wait(std::time::Duration::from_millis(ms));
+    }
     let db = ModelDb::new(mgr);
     // Async vector indexer ka backlog limit: isse upar naye vector commits dheere hote hain.
     if let Some(v) = arg(&args, "--ann-max-delta") {
