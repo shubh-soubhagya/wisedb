@@ -31474,3 +31474,7 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 cargo test --workspace, 2 runs: har run passed=586 failed=0 ignored=8. clippy aur doc -D warnings saaf.
 
 Aage se: har merge par 1 run (locking / txn / storage / Raft code badle to 3), yahan sirf summary.
+
+## Fix: row lock + secondary index
+
+cargo test --workspace, 3 runs: har run passed=587 failed=0 ignored=8. clippy aur doc -D warnings saaf.
