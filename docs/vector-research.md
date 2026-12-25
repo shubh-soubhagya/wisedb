@@ -193,3 +193,20 @@ locality), to flat layout ka fayda yahan kam dikh sakta hai.
 
 **Nahi naapa:** AVX-512 (is CPU par nahi; kernel compile hota hai, chala kabhi nahi) aur NEON (aarch64 target nahi: na
 compile, na chalaya). Int8 kernels Day 62 ke saath.
+
+## Day 61: graph file se load vs dobara build
+
+**Hypothesis:** graph + vectors ki ek file se restart seconds se kam mein, recall wahi.
+
+**Setup:** `bench_ann_load`, SIFT1M ke pehle 100k (L2, default params), agle 200 vectors queries, truth brute force se. DB ke
+andar (transactions + snapshot verify samet), sirf ek hi `ef` (64): QPS curve nahi, kyunki graph wahi rehta hai. Battery par.
+
+| | waqt | recall@10 (ef 64) |
+|---|---|---|
+| restart, file nahi: poora build | 11.52 s | 0.9935 |
+| restart, file se (3 runs) | 0.29 / 0.36 / 0.35 s | 0.9935 |
+| checkpoint likhna (67.2 MB) | 0.46 s; us dauran sabse lambi search 3.4 ms | - |
+| 30% delete: log lagana + cleanup | 7.75 s; graph 81.8 -> 57.3 MB | 0.9910 -> 0.9935 |
+
+**Faisla:** default. Load build se 32-40x tez, recall barabar. Cleanup ke baad recall kam nahi hua. Bade dataset (1M, 1536d) aur
+thande page cache par naapa nahi.
