@@ -169,10 +169,15 @@ impl Locks {
                 return;
             };
             drop(shard);
+            // Lock mil chuka, bas graph se hatna baaki: ye intezaar khatam hai. `start` ke liye bhi (line mein lagne aur
+            // is check ke beech holder ne chhoda ho), warna naya maalik khud ko hi deadlock victim bana leta.
+            if owner == current {
+                return;
+            }
             if owner == start {
                 break;
             }
-            // `owner == current`: lock mil chuka, bas graph se hatna baaki. Doosri dohrav = meri cycle nahi.
+            // Cycle jisme main nahi: meri nahi.
             if cycle.contains(&owner) {
                 return;
             }
@@ -279,5 +284,32 @@ fn pass_on(shards: &Shards, locks: &mut HashMap<Bytes, LockEntry>, key: &Bytes) 
             locks.remove(key);
             shards.locked_keys.fetch_sub(1, Ordering::SeqCst);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Race: waiter line mein laga, aur cycle detector chalne se PEHLE holder ne lock usi ko de diya. Tab "main jis key ke
+    // liye ruka hoon wo meri hi hai" deadlock nahi hai.
+    #[test]
+    fn a_lock_granted_before_detection_is_not_a_deadlock() {
+        let shards = Shards::new();
+        let locks = Locks::default();
+        let key = Bytes::from_static(b"k");
+        let at = shards.index_of(&key);
+        insert(&shards, &mut shards.shard(at).locks, &key, 7);
+        let doomed = Arc::new(AtomicBool::new(false));
+        let waits = HashMap::from([(
+            7,
+            Waiting {
+                key: key.clone(),
+                weight: 0,
+                doomed: Arc::clone(&doomed),
+            },
+        )]);
+        locks.break_cycle(&shards, &waits, 7);
+        assert!(!doomed.load(Ordering::SeqCst));
     }
 }
