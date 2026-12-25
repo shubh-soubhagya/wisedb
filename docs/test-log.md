@@ -31490,3 +31490,7 @@ Merged tree par cargo test --workspace 3 runs: har run passed=625 failed=0 ignor
 ## Day 57: aggregation pipeline (+ Day 51 merge)
 
 Merged tree par cargo test --workspace 1 run: passed=641 failed=0. clippy aur doc -D warnings saaf.
+
+## Benchmarks + space-amp estimate fix
+
+cargo test --workspace, 3 runs: har run passed=642 failed=0 ignored=8. clippy aur doc -D warnings saaf.
