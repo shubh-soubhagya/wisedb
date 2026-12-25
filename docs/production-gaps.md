@@ -49,6 +49,7 @@ Note: list ke claims code padh kar the; P0 ke teeno maine pehle verify/reproduce
 - [x] **Clock-sweep block cache** (Day 45): hit par sirf atomics. Decision 0036. Baaki: slot table (~2%) memory budget mein nahi gini.
 - [x] **Compaction alag thread, L0 stall, rate limiter, checkpoint, manifest rewrite** (Day 46). Decision 0035. Baaki: parallel compaction, metrics endpoint.
 - [x] **Range + composite + unique index, ORDER BY via index** (Day 52). Decision 0039.
+- [x] **Nested JSON paths, array contains, partial update** (Day 54). Decision 0044. Baaki: path index (Day 55), paths par ORDER BY, document fields par blind merge.
 - [x] **Durability levels** (Day 40): Strict (default) / Async per session, request ya table. Decision 0037. Baaki: cluster mein Async ka asar nahi, table level ka ALTER nahi.
 - [ ] Async durability: 16 threads par max lag 401 ms napa jabki `--async-sync-ms` 10 hai; loss window ka wada tab tak pakka nahi.
 - [x] **Merge operators + conflict mode** (Day 41): hot counters par conflict nahi. Decision 0038. Baaki: indexed columns par merge nahi, non-commutative hot rows ke liye row locks (Day 42), conflict stats restart par reset.

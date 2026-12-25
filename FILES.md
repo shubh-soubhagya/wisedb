@@ -224,6 +224,12 @@ Docs intent ke hisaab se folders mein baante gaye hain. Index: [docs/README.md](
 | [crates/wisedb-storage/src/leveled_tests.rs](crates/wisedb-storage/src/leveled_tests.rs) | Leveled compaction, tombstone/merge safety, model tests. | Test. |
 | [docs/daily-log/day-47-48-leveled-compaction.md](docs/daily-log/day-47-48-leveled-compaction.md) | Day 47-48 record. | Roz ka record. |
 | [docs/decisions/0041-leveled-compaction.md](docs/decisions/0041-leveled-compaction.md) | Leveled compaction faisle. | Docs. |
+| [crates/wisedb-model/src/json_path.rs](crates/wisedb-model/src/json_path.rs) | `JsonPath`: resolve, write slot, depth check. | Code. |
+| [crates/wisedb-lang/tests/paths.rs](crates/wisedb-lang/tests/paths.rs) | Path syntax aur `Op` encoding tests. | Test. |
+| [crates/wisedb-exec/tests/paths.rs](crates/wisedb-exec/tests/paths.rs) | Nested filter, update, lock, model tests. | Test. |
+| [crates/wisedb-bench/src/bin/bench_json.rs](crates/wisedb-bench/src/bin/bench_json.rs) | Nested filter / partial update benchmark. | Bench. |
+| [docs/daily-log/day-54-json-paths.md](docs/daily-log/day-54-json-paths.md) | Day 54 record. | Roz ka record. |
+| [docs/decisions/0044-json-paths.md](docs/decisions/0044-json-paths.md) | JSON path faisle. | Docs. |
 | [docs/daily-log/day-43-streaming-cursors.md](docs/daily-log/day-43-streaming-cursors.md) | Day 43 record. | Roz ka record. |
 | [docs/decisions/0029-streaming-cursors.md](docs/decisions/0029-streaming-cursors.md) | Streaming/cursor faisle. | Docs. |
 | [crates/wisedb-exec/src/stream.rs](crates/wisedb-exec/src/stream.rs) | `execute_stream` aur `Cursor`. | Bade nateeje chunks mein. |
