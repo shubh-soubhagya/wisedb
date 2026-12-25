@@ -17,7 +17,14 @@
 //! `crc32 (4B) | len (4B) | payload`. crc `len | payload` par.
 //! Payload: `flags (1B) | [min_log (8B)] | [next_file_id (8B)] | add_count (4B) | (id 8B, level 4B)* |
 //! remove_count (4B) | (id 8B)*`. `flags` bit0 = min_log hai, bit1 = next_file_id hai.
-//! Version header (v2, `MANIFEST-*` ka pehla record aur stub): payload `0x04 | version (4B)`.
+//! `flags` bit3 (Day 47) = compact pointers: `count (4B) | (level 4B, len 4B, key bytes)*`, remove list ke baad.
+//! Ek edit mein pehle remove, phir add laagu hota hai: table ko ek level se doosre mein "khiskana" isi se hota hai.
+//! Version header (v2+, `MANIFEST-*` ka pehla record aur stub): payload `0x04 | version (4B)`.
+//!
+//! # Version 3 (leveled)
+//! Level 2+ ya compact pointer wala pehla edit likhne se **pehle** manifest v3 header ke saath naya likha jaata hai,
+//! taaki purana binary saaf error de (khiskaayi table ko "hataayi gayi" na samjhe). Sirf L0/L1 wala database v1/v2
+//! hi rehta hai.
 //!
 //! # Replay ke niyam (WAL jaise)
 //! Aakhri record adhoora ya bad-crc ho aur uske baad kuch na ho: crash, wahin ruko aur use kaat do.
@@ -40,8 +47,12 @@ const LEGACY_FILE: &str = "MANIFEST";
 const CURRENT_FILE: &str = "CURRENT";
 // Version header ka pehla byte (purane decoder ke liye anjaan flag, isliye wo saaf error deta hai).
 const FLAG_VERSION: u8 = 0b100;
-// Manifest format ka version jo hum likhte hain.
-const FORMAT_VERSION: u32 = 2;
+// Edit ke flags mein compact pointers wala bit.
+const FLAG_POINTERS: u8 = 0b1000;
+// L0/L1 wale database ka rewrite isi version mein (purane binary bhi padh sakein).
+const BASE_VERSION: u32 = 2;
+// Level 2+ / compact pointers wala format. Isse bade version samajh nahi aate.
+const LEVELED_VERSION: u32 = 3;
 
 /// Ek atomic badlav: kuch tables jodna/hatana, aur "is WAL se pehle ke sab WAL bekaar" batana.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -54,13 +65,25 @@ pub(crate) struct VersionEdit {
     pub min_log: Option<u64>,
     /// Agla free file id (taaki restart par id dobara use na ho).
     pub next_file_id: Option<u64>,
+    /// `(level, key)`: is level mein agli compaction is key ke baad wali file se (round-robin).
+    pub compact_pointers: Vec<(u32, Vec<u8>)>,
 }
 
 impl VersionEdit {
+    // Ye edit sirf leveled (v3) manifest mein likha ja sakta hai?
+    fn needs_leveled(&self) -> bool {
+        !self.compact_pointers.is_empty() || self.add_tables.iter().any(|&(_, level)| level > 1)
+    }
+
     // Edit ke payload bytes.
     fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
-        let flags = u8::from(self.min_log.is_some()) | (u8::from(self.next_file_id.is_some()) << 1);
+        let mut flags =
+            u8::from(self.min_log.is_some()) | (u8::from(self.next_file_id.is_some()) << 1);
+        // Pointer na ho to bit nahi: purane jaisa hi byte-for-byte record.
+        if !self.compact_pointers.is_empty() {
+            flags |= FLAG_POINTERS;
+        }
         out.push(flags);
         if let Some(v) = self.min_log {
             out.extend_from_slice(&v.to_le_bytes());
@@ -77,6 +100,15 @@ impl VersionEdit {
         for id in &self.remove_tables {
             out.extend_from_slice(&id.to_le_bytes());
         }
+        if !self.compact_pointers.is_empty() {
+            out.extend_from_slice(&(self.compact_pointers.len() as u32).to_le_bytes());
+            for (level, key) in &self.compact_pointers {
+                out.extend_from_slice(&level.to_le_bytes());
+                // Key: lambai + bytes.
+                out.extend_from_slice(&(key.len() as u32).to_le_bytes());
+                out.extend_from_slice(key);
+            }
+        }
         out
     }
 
@@ -84,7 +116,7 @@ impl VersionEdit {
     fn decode(payload: &[u8]) -> Result<Self> {
         let mut r = Reader::new(payload);
         let flags = r.u8()?;
-        if flags & !0b11 != 0 {
+        if flags & !(0b11 | FLAG_POINTERS) != 0 {
             return Err(StorageError::Corruption("manifest flags galat hain".into()));
         }
         let min_log = if flags & 1 != 0 { Some(r.u64()?) } else { None };
@@ -110,6 +142,15 @@ impl VersionEdit {
         for _ in 0..remove_count {
             remove_tables.push(r.u64()?);
         }
+        let mut compact_pointers = Vec::new();
+        if flags & FLAG_POINTERS != 0 {
+            let count = r.u32()?;
+            // `with_capacity` nahi: jhoota count pehle hi `u32()` error par ruk jaata hai.
+            for _ in 0..count {
+                let level = r.u32()?;
+                compact_pointers.push((level, r.bytes()?.to_vec()));
+            }
+        }
         if !r.is_done() {
             return Err(StorageError::Corruption(
                 "manifest record mein faltu bytes".into(),
@@ -120,6 +161,7 @@ impl VersionEdit {
             remove_tables,
             min_log,
             next_file_id,
+            compact_pointers,
         })
     }
 }
@@ -133,16 +175,22 @@ pub(crate) struct ManifestState {
     pub min_log: u64,
     /// Agla free file id.
     pub next_file_id: u64,
+    /// Level -> pichhli compaction ki aakhri key (round-robin).
+    pub compact_pointers: BTreeMap<u32, Vec<u8>>,
 }
 
 impl ManifestState {
     // Ek edit ko state par laagu karo.
     fn apply(&mut self, edit: &VersionEdit) {
+        // Pehle remove, phir add: ek hi id dono mein ho to matlab "level badla" (purane edits mein aisa nahi hota).
+        for id in &edit.remove_tables {
+            self.tables.remove(id);
+        }
         for (id, level) in &edit.add_tables {
             self.tables.insert(*id, *level);
         }
-        for id in &edit.remove_tables {
-            self.tables.remove(id);
+        for (level, key) in &edit.compact_pointers {
+            self.compact_pointers.insert(*level, key.clone());
         }
         // max: ye number kabhi peeche nahi jaane chahiye.
         if let Some(v) = edit.min_log {
@@ -185,9 +233,9 @@ fn peek_frame(buf: &[u8]) -> Option<(usize, bool)> {
 }
 
 // Version header record.
-fn version_frame() -> Vec<u8> {
+fn version_frame(version: u32) -> Vec<u8> {
     let mut payload = vec![FLAG_VERSION];
-    payload.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+    payload.extend_from_slice(&version.to_le_bytes());
     let mut frame = vec![0u8; 4];
     frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
     frame.extend_from_slice(&payload);
@@ -223,8 +271,9 @@ fn replace_file(path: &Path, data: &[u8]) -> io::Result<()> {
     fs::rename(&tmp, path)
 }
 
-// `data` ke records `state` par chalao. Return: sahi records ki byte length. `header` = version header padha ya nahi.
-fn replay(data: &[u8], state: &mut ManifestState, header: &mut bool) -> Result<usize> {
+// `data` ke records `state` par chalao. Return: sahi records ki byte length. `header` = padha hua version header
+// (na ho to `None`).
+fn replay(data: &[u8], state: &mut ManifestState, header: &mut Option<u32>) -> Result<usize> {
     let mut offset = 0usize;
     while offset < data.len() {
         match peek_frame(&data[offset..]) {
@@ -236,12 +285,13 @@ fn replay(data: &[u8], state: &mut ManifestState, header: &mut bool) -> Result<u
                     let mut r = Reader::new(&payload[1..]);
                     let version = r.u32()?;
                     // Aage ke version ko andaaze se padhna khatarnak hai.
-                    if offset != 0 || version != FORMAT_VERSION || !r.is_done() {
+                    let known = (BASE_VERSION..=LEVELED_VERSION).contains(&version);
+                    if offset != 0 || !known || !r.is_done() {
                         return Err(StorageError::Corruption(format!(
                             "manifest version {version} samajh nahi aata (ya galat jagah)"
                         )));
                     }
-                    *header = true;
+                    *header = Some(version);
                 } else {
                     state.apply(&VersionEdit::decode(payload)?);
                 }
@@ -272,6 +322,8 @@ pub(crate) struct Manifest {
     state: ManifestState,
     // 0 = legacy layout, warna `MANIFEST-N` ka N.
     generation: u64,
+    // Abhi ki file ka format version (legacy = 1).
+    version: u32,
     // Abhi ki file ka size.
     size: u64,
     // Isse bada hote hi rewrite (0 = kabhi nahi).
@@ -330,14 +382,14 @@ impl Manifest {
             }
         };
         let mut state = ManifestState::default();
-        let mut header = false;
+        let mut header = None;
         let offset = replay(&data, &mut state, &mut header)?;
-        if generation == 0 && header {
+        if generation == 0 && header.is_some() {
             return Err(StorageError::Corruption(
                 "MANIFEST v2 stub hai par CURRENT gayab hai".into(),
             ));
         }
-        if generation != 0 && !header {
+        if generation != 0 && header.is_none() {
             return Err(StorageError::Corruption(format!(
                 "{} mein version header nahi (khaali ya kharab file)",
                 path.display()
@@ -355,6 +407,7 @@ impl Manifest {
             file,
             state: state.clone(),
             generation,
+            version: header.unwrap_or(1),
             size: offset as u64,
             limit: 0,
             snapshot_size: 0,
@@ -380,6 +433,11 @@ impl Manifest {
     /// Ek edit likhta hai aur `sync_all` se disk par pakka karta hai. Return hone ke baad edit crash-safe hai.
     /// `Ok(true)` = is edit ke baad manifest naya (chhota) likha gaya.
     pub(crate) fn append(&mut self, edit: &VersionEdit) -> Result<bool> {
+        // Pehla leveled edit: pehle v3 header wala manifest. Na ban paaye to edit likhna hi nahi.
+        let upgraded = edit.needs_leveled() && self.version < LEVELED_VERSION;
+        if upgraded && !self.rewrite(LEVELED_VERSION)? {
+            return Err(io::Error::other("manifest ko v3 mein badal nahi paaye").into());
+        }
         let frame = encode_frame(edit)?;
         self.file.write_all(&frame)?;
         // Manifest chhota aur kam badalne wala hai, isliye har edit par fsync sasta hai aur zaroori bhi.
@@ -388,9 +446,11 @@ impl Manifest {
         self.size += frame.len() as u64;
         // Seema paar (aur pichhle snapshot se kam se kam dugna) to chhota karo.
         if self.limit == 0 || self.size <= self.limit.max(2 * self.snapshot_size) {
-            return Ok(false);
+            return Ok(upgraded);
         }
-        self.rewrite()
+        // Version kabhi neeche nahi jaata.
+        let version = self.version.max(BASE_VERSION);
+        Ok(self.rewrite(version)? || upgraded)
     }
 
     // Abhi ki state ek edit ke roop mein.
@@ -400,15 +460,21 @@ impl Manifest {
             remove_tables: Vec::new(),
             min_log: Some(self.state.min_log),
             next_file_id: Some(self.state.next_file_id),
+            compact_pointers: self
+                .state
+                .compact_pointers
+                .iter()
+                .map(|(&level, key)| (level, key.clone()))
+                .collect(),
         }
     }
 
     // Naya `MANIFEST-N` + `CURRENT` atomically. `CURRENT` ke rename se pehle ki fail koi nuksaan nahi karti (purana
     // manifest chalta rehta hai, edit pehle se pakka hai), isliye `Ok(false)`.
-    fn rewrite(&mut self) -> Result<bool> {
+    fn rewrite(&mut self, version: u32) -> Result<bool> {
         let generation = self.generation + 1;
         let path = self.dir.join(manifest_name(generation));
-        let mut data = version_frame();
+        let mut data = version_frame(version);
         data.extend_from_slice(&encode_frame(&self.snapshot_edit())?);
         let file = match self.prepare(&path, &data, generation) {
             Ok(file) => file,
@@ -426,6 +492,7 @@ impl Manifest {
         // Commit ho chuka: aage ke edits naye manifest mein hi jaane chahiye.
         self.file = file;
         self.generation = generation;
+        self.version = version;
         self.size = data.len() as u64;
         self.snapshot_size = self.size;
         // Rename disk par pakka (unix; Windows par no-op). Fail = pata nahi kaunsa CURRENT bachega: caller fail-stop kare.
@@ -487,7 +554,7 @@ impl Manifest {
         }
         if self.generation != 0 {
             let legacy = self.dir.join(LEGACY_FILE);
-            let stub = version_frame();
+            let stub = version_frame(self.version);
             if fs::read(&legacy).ok().as_deref() != Some(&stub[..]) {
                 replace_file(&legacy, &stub)?;
                 sync_dir(&self.dir)?;
@@ -513,6 +580,7 @@ mod tests {
             remove_tables: remove.to_vec(),
             min_log,
             next_file_id: next,
+            compact_pointers: Vec::new(),
         }
     }
 
@@ -648,7 +716,8 @@ mod tests {
         assert_eq!((again.min_log, again.next_file_id), (3, 10));
         // Legacy file ab stub hai: purana decoder ise khaali state nahi, error maanta hai.
         let stub = fs::read(dir.path().join("MANIFEST")).unwrap();
-        assert_eq!(stub, version_frame(), "MANIFEST stub nahi bana");
+        // L0/L1 wala database v2 hi rehta hai (purane binary padh sakein).
+        assert_eq!(stub, version_frame(BASE_VERSION), "MANIFEST stub nahi bana");
         assert!(VersionEdit::decode(&stub[HEADER_LEN..]).is_err());
     }
 
@@ -714,6 +783,72 @@ mod tests {
                 let (_, again) = Manifest::open(dir.path()).expect(&what);
                 assert_eq!(again.tables.len(), 3, "{what}");
             }
+        }
+    }
+
+    // Level 2+ / compact pointer wala pehla edit: manifest pehle v3 banta hai; move (remove + add same id) aur pointer
+    // reopen aur agle rewrite ke baad bhi wahi. Purane v1 aur v2 dono se.
+    #[test]
+    fn first_leveled_edit_upgrades_to_v3() {
+        for already_v2 in [false, true] {
+            let dir = tempdir().unwrap();
+            let (mut m, _) = Manifest::open(dir.path()).unwrap();
+            if already_v2 {
+                m.set_limit(1);
+                assert!(m.append(&edit(&[(1, 1)], &[], None, Some(2))).unwrap());
+                m.set_limit(0);
+            } else {
+                m.append(&edit(&[(1, 1)], &[], None, Some(2))).unwrap();
+            }
+            drop(m);
+            // v1/v2 database aaj ke code se khulta hai.
+            let (mut m, state) = Manifest::open(dir.path()).unwrap();
+            assert!(m.version < LEVELED_VERSION && state.compact_pointers.is_empty());
+            let mut moved = edit(&[(1, 2)], &[1], None, None);
+            moved.compact_pointers = vec![(1, b"kuch".to_vec())];
+            assert!(m.append(&moved).unwrap(), "upgrade rewrite nahi hua");
+            drop(m);
+            let stub = fs::read(dir.path().join("MANIFEST")).unwrap();
+            assert_eq!(stub, version_frame(LEVELED_VERSION), "v2={already_v2}");
+            let (mut m, state) = Manifest::open(dir.path()).unwrap();
+            assert_eq!(m.version, LEVELED_VERSION);
+            assert_eq!(
+                state.tables.clone().into_iter().collect::<Vec<_>>(),
+                [(1, 2)]
+            );
+            assert_eq!(state.compact_pointers[&1], b"kuch");
+            // Size-limit wala rewrite snapshot mein pointer rakhe aur version na ghataye.
+            m.set_limit(1);
+            m.snapshot_size = 0;
+            assert!(m.append(&edit(&[], &[], Some(1), None)).unwrap());
+            drop(m);
+            let (m, again) = Manifest::open(dir.path()).unwrap();
+            assert_eq!(m.version, LEVELED_VERSION);
+            assert_eq!(again.compact_pointers[&1], b"kuch");
+            assert_eq!(again.tables, state.tables);
+        }
+    }
+
+    // Upgrade ke beech crash: edit nahi likha gaya, purani state poori.
+    #[test]
+    fn crash_during_v3_upgrade_keeps_the_old_state() {
+        for point in [
+            CrashPoint::HalfWritten,
+            CrashPoint::BeforeCurrent,
+            CrashPoint::AfterCurrent,
+        ] {
+            let dir = tempdir().unwrap();
+            let (mut m, _) = Manifest::open(dir.path()).unwrap();
+            m.append(&edit(&[(1, 1)], &[], None, Some(2))).unwrap();
+            m.crash_next_rewrite(point);
+            assert!(m.append(&edit(&[(1, 2)], &[1], None, None)).is_err());
+            drop(m);
+            let (_, state) = Manifest::open(dir.path()).unwrap();
+            assert_eq!(
+                state.tables.into_iter().collect::<Vec<_>>(),
+                [(1, 1)],
+                "{point:?}"
+            );
         }
     }
 

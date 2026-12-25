@@ -453,6 +453,7 @@ impl CompactionFilter for MvccGc {
             resolved: false,
             merger: Arc::clone(&self.merger),
             pending: None,
+            bottommost: true,
         })
     }
 }
@@ -467,23 +468,58 @@ struct GcSession {
     merger: Merger,
     // Wo version merge tha: base milne tak roka hua.
     pending: Option<PendingFold>,
+    // Abhi wali user key ka data output level ke neeche ho hi nahi sakta (Day 47). Tabhi tombstone ya bina base ke
+    // merge operand hataye ja sakte hain.
+    bottommost: bool,
 }
 
 // Watermark par/neeche ka merge jo abhi base dhoondh raha hai.
 struct PendingFold {
-    // Sabse naye (watermark ke andar) merge ki internal key: folded value isi ts par likhi jaayegi.
-    key: Bytes,
-    // Merge versions ke operands, naye pehle.
-    merges: Vec<Vec<Bytes>>,
+    // Merge versions jaise aaye (naye pehle, kabhi khaali nahi). Folded value pehli ki internal key (ts) par likhi
+    // jaati hai; base is compaction mein na mile aur neeche ho sakta ho to yahi waise hi wapas likhte hain.
+    held: Vec<(Bytes, Entry)>,
+    // Ye user key bottommost hai?
+    bottommost: bool,
+}
+
+// Base mila hi nahi: sabse neeche hain to row hai hi nahi (operands bekaar); warna base neeche ho sakta hai, to
+// operand **kabhi** mat hatao.
+fn release(pending: &mut Option<PendingFold>, out: &mut Vec<(Bytes, Entry)>) {
+    if let Some(p) = pending.take() {
+        if !p.bottommost {
+            out.extend(p.held);
+        }
+    }
+}
+
+// Ek held merge entry ke operands.
+fn operands(entry: &Entry) -> Result<Vec<Bytes>> {
+    match entry {
+        Entry::Put(stored) => decode_merge(stored),
+        // `held` mein sirf merge `Put` jaate hain.
+        Entry::Delete => Ok(Vec::new()),
+    }
 }
 
 impl CompactionSession for GcSession {
+    fn process_leveled(
+        &mut self,
+        key: &[u8],
+        entry: Entry,
+        bottommost: bool,
+        out: &mut Vec<(Bytes, Entry)>,
+    ) -> Result<()> {
+        // Ek user key ke saare versions ke liye jawab ek hi (expand_range poori key deta hai).
+        self.bottommost = bottommost;
+        self.process(key, entry, out)
+    }
+
     fn process(&mut self, key: &[u8], entry: Entry, out: &mut Vec<(Bytes, Entry)>) -> Result<()> {
         let (user, ts) = decode_key(key)?;
         let same = self.current_key.as_deref() == Some(&user[..]);
         if !same {
-            // Pichhli key ka base mila hi nahi: merge ka koi asar nahi, chhod do (`expand_range`: aur koi version nahi).
-            self.pending = None;
+            // Pichhli key ka base is compaction mein mila hi nahi.
+            release(&mut self.pending, out);
         }
         let stored = match &entry {
             Entry::Put(stored) => Some(stored),
@@ -491,30 +527,42 @@ impl CompactionSession for GcSession {
         };
         let is_merge = stored.is_some_and(|s| s.first() == Some(&TAG_MERGE));
         // Roka hua fold: is purane version se base ya aur operands.
-        if let Some(pending) = self.pending.as_mut() {
-            match stored {
-                Some(s) if is_merge => pending.merges.push(decode_merge(s)?),
-                Some(s) => {
-                    if let (Some(base), Some(p)) = (decode_value(s)?, self.pending.take()) {
-                        let value = fold(&self.merger, base, &p.merges)?;
-                        out.push((p.key, Entry::Put(encode_put(&value))));
+        if let Some(mut pending) = self.pending.take() {
+            if is_merge {
+                pending
+                    .held
+                    .push((Bytes::copy_from_slice(key), entry.clone()));
+                self.pending = Some(pending);
+                return Ok(());
+            }
+            match stored.map(decode_value).transpose()?.flatten() {
+                Some(base) => {
+                    let merges = pending
+                        .held
+                        .iter()
+                        .map(|(_, e)| operands(e))
+                        .collect::<Result<Vec<_>>>()?;
+                    let value = fold(&self.merger, base, &merges)?;
+                    if let Some((newest, _)) = pending.held.into_iter().next() {
+                        out.push((newest, Entry::Put(encode_put(&value))));
                     }
-                    // Base tombstone tha to kuch nahi; dono surat mein fold khatam.
-                    self.pending = None;
                 }
-                None => self.pending = None,
+                // Base tombstone: operands ka koi asar nahi. Par neeche purani value ho sakti hai to tombstone rahe.
+                None if !pending.bottommost => {
+                    out.push((Bytes::copy_from_slice(key), entry));
+                }
+                None => {}
             }
             return Ok(());
         }
         // Watermark par/neeche ka pehla (visible) version merge hai aur operator hai: use roko.
         if is_merge && ts.0 <= self.watermark && !(same && self.resolved) {
             if self.merger.get().is_some() {
-                let merges = stored.map(decode_merge).transpose()?;
                 self.current_key = Some(user);
                 self.resolved = true;
                 self.pending = Some(PendingFold {
-                    key: Bytes::copy_from_slice(key),
-                    merges: merges.into_iter().collect(),
+                    held: vec![(Bytes::copy_from_slice(key), entry)],
+                    bottommost: self.bottommost,
                 });
             } else {
                 // Operator nahi: fold nahi kar sakte, to is key ka kuch mat hatao (base tak sab chahiye).
@@ -530,9 +578,9 @@ impl CompactionSession for GcSession {
         Ok(())
     }
 
-    fn finish(&mut self, _out: &mut Vec<(Bytes, Entry)>) -> Result<()> {
-        // Aakhri key ka base nahi mila: merge gira do.
-        self.pending = None;
+    fn finish(&mut self, out: &mut Vec<(Bytes, Entry)>) -> Result<()> {
+        // Aakhri key ka base is compaction mein nahi mila.
+        release(&mut self.pending, out);
         Ok(())
     }
 
@@ -552,12 +600,14 @@ impl CompactionSession for GcSession {
             return Ok(false);
         }
         self.resolved = true;
-        // Wo sabse naya version tombstone ho to key is point par "nahi hai": use bhi hata do (purane sab pehle
-        // hi hat chuke, aur `expand_range` ne pakka kiya ki koi purana version kahin aur nahi bacha).
-        match entry {
-            Entry::Put(stored) => Ok(!matches!(stored.first(), Some(&TAG_DELETE))),
-            Entry::Delete => Ok(false),
-        }
+        // Wo sabse naya version tombstone ho to key is point par "nahi hai": use bhi hata do, par **tabhi** jab neeche
+        // ki levels mein is key ka koi purana version na ho sake (isi level/output ke versions `expand_range` ne saath
+        // laaye aur abhi hat jaayenge).
+        let tombstone = match entry {
+            Entry::Put(stored) => matches!(stored.first(), Some(&TAG_DELETE)),
+            Entry::Delete => true,
+        };
+        Ok(!tombstone || !self.bottommost)
     }
 }
 

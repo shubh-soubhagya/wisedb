@@ -11,8 +11,13 @@
 //! chhota delay, `l0_stop_trigger` par writes tab tak rukte hain jab tak compaction L0 kam na kare.
 //!
 //! # Read ka rasta (pehla match jeet-ta hai)
-//! `MemTable -> immutables (newest pehle) -> L0 SSTables (newest pehle)`. Match `Delete` (tombstone) ho
-//! to "nahi mila": neeche ki purani value dikhni nahi chahiye.
+//! `MemTable -> immutables (newest pehle) -> L0 SSTables (newest pehle) -> L1 -> L2 ...`. L1 se neeche har level mein
+//! files aapas mein overlap nahi karti, to ek key ke liye ek hi file. Match `Delete` (tombstone) ho to "nahi mila":
+//! neeche ki purani value dikhni nahi chahiye.
+//!
+//! # Leveled compaction (Day 47-48)
+//! Picker (compaction.rs) sabse bhari level se ek file (L0 se saari) agli level ki overlap files ke saath merge karwata
+//! hai. Tombstone tabhi hatta hai jab output ke neeche kisi level mein us key ka data ho hi nahi sakta.
 //!
 //! # Directory ki files
 //! - `MANIFEST`: kaun si SSTable live hai aur kaun se WAL bekaar (dekho manifest.rs).
@@ -29,7 +34,7 @@
 //! (SSTable orphan hai, startup par hata di jaati hai); kadam 2 ke baad SSTable manifest mein hai aur
 //! WAL bekaar ginta hai (startup par hata diya jaata hai).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -40,7 +45,9 @@ use std::time::{Duration, Instant};
 
 use crate::batch::{BatchOp, WriteBatch};
 use crate::cache::BlockCache;
-use crate::compaction::{CompactionJob, CompactionPicker, L0Picker, PickInput, TableMeta};
+use crate::compaction::{
+    CompactionJob, CompactionPicker, ExpandRange, LeveledPicker, PickInput, TableMeta,
+};
 use crate::engine::{Engine, Key, ScanIter, Value};
 use crate::error::{Result, StorageError};
 use crate::filter::{CompactionFilter, CompactionSession};
@@ -63,6 +70,11 @@ const WAIT_SLICE: Duration = Duration::from_millis(200);
 const FLUSH_IDLE: Duration = Duration::from_millis(500);
 /// Compaction thread bina signal ke bhi itni der mein ek baar dekhta hai.
 const COMPACT_IDLE: Duration = Duration::from_secs(1);
+/// Manifest mein isse gehra level = kharab data (hostile number par bada allocation na ho).
+const MAX_LEVEL: u32 = 63;
+/// Output file level+2 ki itne `target_file_size` se zyada data ko dhak le to wahin kaat do, warna agli compaction
+/// mehngi hogi (grandparent overlap limit).
+const GRANDPARENT_LIMIT_FILES: u64 = 10;
 /// Async writes ka bina-fsync buffer itne bytes paar kare to likhne wala khud sync karwata hai (memory ki seema).
 const ASYNC_BUFFER_LIMIT: usize = 4 * 1024 * 1024;
 
@@ -90,7 +102,7 @@ pub struct DbOptions {
     pub max_wal_age_secs: u64,
     /// Abhi ka WAL itne bytes ka ho jaaye to flush. Default 64 MiB; 0 = band.
     pub max_wal_bytes: u64,
-    /// `wisedb-compact-N` threads. Default 1. (Sirf L0/L1 ke saath ek waqt par ek hi compaction chal sakti hai.)
+    /// `wisedb-compact-N` threads. Default 1. (Abhi ek waqt par ek hi compaction chalti hai.)
     pub compaction_threads: usize,
     /// L0 mein itni ya zyada tables hon to har write ko `l0_slowdown_micros` ka delay. Default 12.
     pub l0_slowdown_trigger: usize,
@@ -106,6 +118,12 @@ pub struct DbOptions {
     /// `Durability::Async` writes ko background thread itne milliseconds ke andar fsync karta hai. Default 10. Crash mein
     /// lagbhag itni der ke Async writes ja sakte hain. Sirf `SyncMode::EveryWrite` mein maayne rakhta hai.
     pub async_sync_ms: u64,
+    /// Kul levels, L0 samet (7 = L0..L6). Default 7. Pehle se isse gehra data ho to wo waise hi padha jaata hai.
+    pub max_levels: usize,
+    /// L1 ka lakshya size (bytes); isse bada ho to compaction data L2 mein bhejti hai. Default 64 MiB.
+    pub l1_bytes: u64,
+    /// L2 se har level pichhle se itne guna bada. Default 10.
+    pub level_multiplier: u64,
 }
 
 impl DbOptions {
@@ -137,6 +155,9 @@ impl Default for DbOptions {
             compaction_rate_bytes: 0,
             max_manifest_bytes: 4 * 1024 * 1024,
             async_sync_ms: 10,
+            max_levels: 7,
+            l1_bytes: 64 * 1024 * 1024,
+            level_multiplier: 10,
         }
     }
 }
@@ -152,6 +173,10 @@ pub struct DbStats {
     pub l0_table_ids: Vec<u64>,
     /// Live L1 SSTable ke file ids, key order mein (chhoti keys pehle).
     pub l1_table_ids: Vec<u64>,
+    /// Har level ke file ids: `[0]` = L0, `[n]` = Ln (key order mein).
+    pub level_table_ids: Vec<Vec<u64>>,
+    /// Har level ki files ka kul size (bytes); index wahi.
+    pub level_bytes: Vec<u64>,
     /// `EveryWrite` mein group commit ke kitne `sync_all` chale (writes se kam hone chahiye jab kai writers hon).
     pub group_syncs: u64,
 }
@@ -194,12 +219,13 @@ struct LsmState {
     memtable_wal: u64,
     // Frozen MemTables, newest pehle.
     immutables: Vec<Arc<ImmMem>>,
-    // L0 SSTables, newest pehle.
-    l0: Vec<Arc<TableHandle>>,
-    // L1 SSTables: keys ke hisaab se sorted aur **ek dusre se overlap nahi karte**, isliye ek key ke liye
-    // zyada se zyada ek table dekhni padti hai.
-    l1: Vec<Arc<TableHandle>>,
+    // `levels[0]` = L0 SSTables, newest pehle. `levels[n]` (n >= 1): keys ke hisaab se sorted aur **ek dusre se overlap
+    // nahi karte**, isliye ek key ke liye har level mein zyada se zyada ek table. Kam se kam `max_levels` lambi.
+    levels: Levels,
 }
+
+// Har level ki tables.
+type Levels = Vec<Vec<Arc<TableHandle>>>;
 
 // Sirf writer ke paas rehne wali cheezein (ek waqt par ek writer).
 #[derive(Debug)]
@@ -269,8 +295,9 @@ struct Inner {
     group_cv: Condvar,
     // Saanjhi cheezein jo har SSTable ko milti hain (block cache, counters).
     ctx: TableCtx,
-    // Ek waqt par ek hi compaction (background thread ka ya `Db::compact` ka): har L0 job saari L0 leti hai.
-    compaction: Mutex<()>,
+    // Ek waqt par ek hi compaction (background thread ka ya `Db::compact` ka). Andar round-robin pointers:
+    // level -> pichhli compaction ki aakhri key (manifest mein bhi).
+    compaction: Mutex<BTreeMap<u32, Vec<u8>>>,
     // "Naya L0 table aaya" ka signal compaction threads ko (flag taaki signal na chhoote).
     compact_pending: Mutex<bool>,
     compact_cv: Condvar,
@@ -378,13 +405,27 @@ fn open_table(dir: &Path, id: u64, ctx: &TableCtx) -> Result<Arc<TableHandle>> {
     }))
 }
 
-// Table ki sabse chhoti/badi key. L0/L1 mein khaali table nahi hoti (flush/compaction khaali table nahi banate).
+// Table ki sabse chhoti/badi key. Kisi level mein khaali table nahi hoti (flush/compaction khaali table nahi banate).
 fn table_first(t: &TableHandle) -> &[u8] {
     t.table.first_key().map_or(&[][..], |k| &k[..])
 }
 
 fn table_last(t: &TableHandle) -> &[u8] {
     t.table.last_key().map_or(&[][..], |k| &k[..])
+}
+
+// Sorted, non-overlapping level mein pehli table jiski last key `key` ya usse badi ho (binary search).
+fn first_reaching(level: &[Arc<TableHandle>], key: &[u8]) -> usize {
+    level.partition_point(|t| table_last(t) < key)
+}
+
+// In levels (L1+) mein se kisi ki table `[lo, hi]` ko chhooti hai?
+fn any_overlap(levels: &[Vec<Arc<TableHandle>>], lo: &[u8], hi: &[u8]) -> bool {
+    levels.iter().any(|level| {
+        level
+            .get(first_reaching(level, lo))
+            .is_some_and(|t| table_first(t) <= hi)
+    })
 }
 
 impl Inner {
@@ -502,7 +543,7 @@ impl Inner {
     // flush/checkpoint na rukein. Stop trigger wala intezaar `write` ke andar hota hai.
     fn slow_down_if_needed(&self) {
         let (slowdown, stop) = self.options.stall_limits();
-        let l0 = self.snapshot().l0.len();
+        let l0 = self.snapshot().levels[0].len();
         if l0 >= slowdown && l0 < stop {
             let started = Instant::now();
             std::thread::sleep(Duration::from_micros(self.options.l0_slowdown_micros));
@@ -533,7 +574,7 @@ impl Inner {
         loop {
             self.check_error()?;
             let state = self.snapshot();
-            let l0_full = state.l0.len() >= stop;
+            let l0_full = state.levels[0].len() >= stop;
             if !l0_full && state.immutables.len() < self.options.max_immutables.max(1) {
                 break;
             }
@@ -784,6 +825,7 @@ impl Inner {
         write_memtable_with(&imm.mem, &path, self.options.sstable)?;
         let table = open_table(&self.dir, id, &self.ctx)?;
         let (entries, bytes) = (table.table.entry_count(), table.table.file_size());
+        Metrics::add(&self.ctx.metrics.flush_bytes_written, bytes);
 
         // 2. Manifest: table jodo + wo WAL bekaar karo jinka data ab SSTable mein hai. `min_log` = bache hue
         //    sabse purane MemTable ka WAL. (Snapshot purana ho sakta hai, par tab bhi ye sirf kam-ya-barabar
@@ -799,6 +841,7 @@ impl Inner {
             remove_tables: Vec::new(),
             min_log: Some(min_log),
             next_file_id: Some(self.next_file_id.load(Ordering::SeqCst)),
+            compact_pointers: Vec::new(),
         })?;
 
         // Counter state swap se PEHLE: `Db::flush()` ka waiter "immutables khaali" dekh kar laut jaata hai, aur wo state
@@ -814,12 +857,12 @@ impl Inner {
                 .filter(|i| !Arc::ptr_eq(i, &imm))
                 .cloned()
                 .collect();
-            let mut l0 = Vec::with_capacity(current.l0.len() + 1);
-            l0.push(table);
-            l0.extend(current.l0.iter().cloned());
+            let mut levels = current.levels.clone();
+            // Naya flush L0 mein sabse aage (newest).
+            levels[0].insert(0, table);
             LsmState {
                 immutables,
-                l0,
+                levels,
                 ..current.clone()
             }
         });
@@ -935,30 +978,32 @@ impl Inner {
             }
         }
         // Error ko aage nahi nikalte (neeche ki purani table se jawab dena galat hota).
-        for table in &state.l0 {
+        for table in &state.levels[0] {
             if let Some(entry) = table.table.get(key)? {
                 return Ok(Some(entry));
             }
         }
-        // L1 non-overlapping hai: binary search se wo ek table dhoondo jiski last_key >= key, phir check karo
-        // ki key uski range mein hai.
-        let idx = state.l1.partition_point(|t| table_last(t) < key);
-        if let Some(t) = state.l1.get(idx) {
-            if table_first(t) <= key {
-                return t.table.get(key);
+        // L1 se neeche, upar se: har level mein binary search se wo ek table jiski range mein key ho sakti hai.
+        for level in &state.levels[1..] {
+            if let Some(t) = level.get(first_reaching(level, key)) {
+                if table_first(t) <= key {
+                    if let Some(entry) = t.table.get(key)? {
+                        return Ok(Some(entry));
+                    }
+                }
             }
         }
         Ok(None)
     }
 
-    // Picker se job lo aur use merge karo. `force = false` ho to tabhi jab L0 mein trigger se zyada tables hon;
-    // `full` = L0 khaali ho tab bhi L1 ki saari tables dobara likho (GC ke liye: filter naye watermark se purane
-    // versions tab hi hata sakta hai jab table compaction mein shamil ho). `true` agar kuch compact hua.
+    // Picker se job lo aur use merge karo. `force` = L0 ko trigger ke bina bhi L1 mein; `full` = saari levels ki saari
+    // tables dobara likho (GC ke liye: filter naye watermark se purane versions tab hi hata sakta hai jab table
+    // compaction mein shamil ho). `true` agar kuch compact hua.
     //
-    // Compaction ke baad tombstones (`Delete`) aur dabe hue purane versions **gayab** ho jaate hain. Ye tabhi
-    // surakshit hai jab output sabse neeche ki level ho (L1): neeche koi purani value nahi bachti.
+    // Tombstones aur dabe hue purane versions tabhi **gayab** hote hain jab output ke neeche kisi level mein us key ka
+    // data na ho (bottommost): warna wahan ki purani value "zinda" ho jaati.
     fn compact(&self, force: bool, full: bool) -> Result<bool> {
-        let _serial = self.compaction.lock().map_err(|_| poisoned("compaction"))?;
+        let mut pointers = self.compaction.lock().map_err(|_| poisoned("compaction"))?;
         let snapshot = self.snapshot();
         let filter = self
             .filter
@@ -966,81 +1011,114 @@ impl Inner {
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         let picker = Arc::clone(&self.picker.read().unwrap_or_else(PoisonError::into_inner));
-        // Filter laga ho to range failao: boundary ki logical key ke saare versions L1 se bhi aayein.
+        // Filter laga ho to range failao: boundary ki logical key ke saare versions saath aayein.
         let expand = |lo: &[u8], hi: &[u8]| match &filter {
             Some(f) => f.expand_range(lo, hi),
             None => (lo.to_vec(), hi.to_vec()),
         };
         let job = picker.pick(&PickInput {
-            levels: vec![table_metas(&snapshot.l0), table_metas(&snapshot.l1)],
+            levels: snapshot.levels.iter().map(|l| table_metas(l)).collect(),
             force,
             full,
             expand: &expand,
+            pointers: &pointers,
         });
         let Some(job) = job else {
             return Ok(false);
         };
-        let (inputs_l0, inputs_l1) = job_inputs(&snapshot, &job)?;
-        let input_bytes: u64 = inputs_l0
-            .iter()
-            .chain(&inputs_l1)
-            .map(|t| t.table.file_size())
-            .sum();
+        let inputs = job_inputs(&snapshot, &job, &expand)?;
+        let output_level = job.output_level as usize;
+        // Sabse upar wali level jisse kuch liya gaya.
+        let source_level = inputs.iter().position(|l| !l.is_empty()).unwrap_or(0);
+        let removed: Vec<u64> = inputs.iter().flatten().map(|t| t.id).collect();
+        let input_bytes: u64 = inputs.iter().flatten().map(|t| t.table.file_size()).sum();
+        // Agli baar isi level ki agli file: aaj ki aakhri key yaad rakho.
+        let pointer = (source_level > 0 && !full)
+            .then(|| inputs[source_level].iter().map(|t| table_last(t)).max())
+            .flatten()
+            .map(|key| (source_level as u32, key.to_vec()));
+        // Output ke neeche ki levels (bottommost check), aur unme pehli wali "grandparent".
+        let lower = &snapshot.levels[output_level + 1..];
+        // Trivial move: agli level mein overlap hi nahi, to file dobara likhe bina manifest mein level badal do. Sabse
+        // neeche jaate waqt nahi (tab rewrite se tombstones aur purane versions hatte hain).
+        let moved = !full
+            && source_level > 0
+            && source_level + 1 == output_level
+            && inputs[output_level].is_empty()
+            && lower.iter().any(|l| !l.is_empty())
+            && self.grandparent_overlap(&inputs[source_level], lower) <= self.grandparent_limit();
         let started = Instant::now();
 
-        // Sources nayi se purani: pehle L0 (newest pehle), phir L1 (alag-alag keys, to order maayne nahi rakhta).
-        let sources: Vec<Box<dyn Iterator<Item = EntryResult>>> = inputs_l0
-            .iter()
-            .chain(inputs_l1.iter())
-            .map(|t| {
-                Box::new(SsTable::iter_owned(&t.table)) as Box<dyn Iterator<Item = EntryResult>>
-            })
-            .collect();
-
-        // Merge karke naye tables likho. Koi bhi error aaye to adhoori outputs hata do; inputs ko chhua nahi gaya.
         let mut outputs: Vec<Arc<TableHandle>> = Vec::new();
-        let written = self.write_compaction_outputs(sources, filter.as_deref(), &mut outputs);
-        if !matches!(written, Ok(true)) {
-            for t in &outputs {
-                let _ = fs::remove_file(sst_path(&self.dir, t.id));
+        if moved {
+            outputs.extend(inputs[source_level].iter().cloned());
+        } else {
+            // Sources nayi se purani: L0 ki har table alag (newest pehle), phir har level ek lazy iterator.
+            let mut sources: Vec<Box<dyn Iterator<Item = EntryResult>>> = Vec::new();
+            for t in &inputs[0] {
+                sources.push(Box::new(SsTable::iter_owned(&t.table)));
             }
-            // `Ok(false)` = Db band ho raha hai, kaam beech mein chhoda (inputs waise hi hain).
-            return written;
+            for level in inputs[1..].iter().filter(|l| !l.is_empty()) {
+                // Ek level ki files key order mein hain: ek ke baad ek, zaroorat par hi kholo.
+                let tables = level.clone();
+                sources.push(Box::new(
+                    tables
+                        .into_iter()
+                        .flat_map(|t| SsTable::iter_owned(&t.table)),
+                ));
+            }
+            // Merge karke naye tables likho. Error aaye to adhoori outputs hata do; inputs ko chhua nahi gaya.
+            let written =
+                self.write_compaction_outputs(sources, filter.as_deref(), lower, &mut outputs);
+            if !matches!(written, Ok(true)) {
+                for t in &outputs {
+                    let _ = fs::remove_file(sst_path(&self.dir, t.id));
+                }
+                // `Ok(false)` = Db band ho raha hai, kaam beech mein chhoda (inputs waise hi hain).
+                return written;
+            }
         }
 
         // Manifest: ek atomic edit "ye hatao, ye jodo". Iske baad hi state badalti hai.
-        let removed: Vec<u64> = inputs_l0.iter().chain(&inputs_l1).map(|t| t.id).collect();
         self.append_manifest(&VersionEdit {
             add_tables: outputs.iter().map(|t| (t.id, job.output_level)).collect(),
             remove_tables: removed.clone(),
             min_log: None,
             next_file_id: Some(self.next_file_id.load(Ordering::SeqCst)),
+            compact_pointers: pointer.clone().into_iter().collect(),
         })?;
+        if let Some((level, key)) = pointer {
+            pointers.insert(level, key);
+        }
 
         // Counter state swap se pehle (flush jaisi hi wajah): jo `compact()` ke baad ya state dekh kar intezaar kare use
         // purana count na dikhe. Manifest edit commit-point hai.
-        Metrics::inc(&self.ctx.metrics.compactions);
+        if moved {
+            Metrics::inc(&self.ctx.metrics.trivial_moves);
+        } else {
+            Metrics::inc(&self.ctx.metrics.compactions);
+            let written_bytes = outputs.iter().map(|t| t.table.file_size()).sum();
+            Metrics::add(&self.ctx.metrics.compaction_bytes_written, written_bytes);
+        }
 
         // State swap. Is beech flusher ne naye L0 tables jode ho sakte hain (wo humare inputs se nayi hain):
         // sirf apne inputs hatao, baaki rakho.
         self.update_state(|current| {
-            let l0 = current
-                .l0
+            let mut levels: Levels = current
+                .levels
                 .iter()
-                .filter(|t| !removed.contains(&t.id))
-                .cloned()
+                .map(|level| {
+                    level
+                        .iter()
+                        .filter(|t| !removed.contains(&t.id))
+                        .cloned()
+                        .collect()
+                })
                 .collect();
-            let mut l1: Vec<Arc<TableHandle>> = current
-                .l1
-                .iter()
-                .filter(|t| !removed.contains(&t.id))
-                .cloned()
-                .chain(outputs.iter().cloned())
-                .collect();
-            l1.sort_by(|a, b| table_first(a).cmp(table_first(b)));
+            levels[output_level].extend(outputs.iter().cloned());
+            levels[output_level].sort_by(|a, b| table_first(a).cmp(table_first(b)));
             LsmState {
-                l0,
-                l1,
+                levels,
                 ..current.clone()
             }
         });
@@ -1050,18 +1128,48 @@ impl Inner {
         // L0 kam hua: stop trigger par ruke writers ko jagao.
         self.notify_space();
         let removed_count = removed.len();
-        for id in removed {
-            let _ = fs::remove_file(sst_path(&self.dir, id));
+        if !moved {
+            // Trivial move ki file wahi rehti hai.
+            for id in removed {
+                let _ = fs::remove_file(sst_path(&self.dir, id));
+            }
         }
         tracing::info!(
+            source_level,
+            output_level,
             inputs = removed_count,
             input_bytes,
             outputs = outputs.len(),
+            moved,
             full,
             elapsed_ms = started.elapsed().as_millis() as u64,
             "compaction poora hua"
         );
         Ok(true)
+    }
+
+    fn grandparent_limit(&self) -> u64 {
+        (self.options.target_file_size as u64).saturating_mul(GRANDPARENT_LIMIT_FILES)
+    }
+
+    // `tables` ki range do level neeche (lower[0]) ke kitne bytes ko dhakti hai.
+    fn grandparent_overlap(
+        &self,
+        tables: &[Arc<TableHandle>],
+        lower: &[Vec<Arc<TableHandle>>],
+    ) -> u64 {
+        let Some(grand) = lower.first() else {
+            return 0;
+        };
+        tables
+            .iter()
+            .flat_map(|t| {
+                grand[first_reaching(grand, table_first(t))..]
+                    .iter()
+                    .take_while(|g| table_first(g) <= table_last(t))
+            })
+            .map(|g| g.table.file_size())
+            .sum()
     }
 
     // Rate limiter se `bytes` ke I/O ki ijazat lo aur ginti rakho.
@@ -1074,20 +1182,23 @@ impl Inner {
         );
     }
 
-    // Merge ka nateeja ~target_file_size ki files mein likho. Tombstones yahin drop hote hain.
+    // Merge ka nateeja ~target_file_size ki files mein likho. `lower` = output level ke neeche ki levels: tombstone
+    // aur merge operand ka faisla isi par tikta hai.
     // `Ok(false)` = shutdown ki wajah se beech mein chhoda.
     fn write_compaction_outputs(
         &self,
         sources: Vec<Box<dyn Iterator<Item = EntryResult>>>,
         filter: Option<&dyn CompactionFilter>,
+        lower: &[Vec<Arc<TableHandle>>],
         outputs: &mut Vec<Arc<TableHandle>>,
     ) -> Result<bool> {
         // Limiter se chhote tukdon mein ijazat, har entry par lock nahi.
         let chunk = self.limiter.chunk();
         let mut unpaid = 0u64;
         let mut session: Option<Box<dyn CompactionSession>> = filter.map(|f| f.begin());
-        let target = self.options.target_file_size.max(1);
-        let mut builder = SsTableBuilder::with_options(self.options.sstable);
+        let mut out = OutputWriter::new(self, filter, lower.first());
+        // Neeche kuch hai hi nahi to har key bottommost: per-key check ki zaroorat nahi.
+        let nothing_below = lower.iter().all(|l| l.is_empty());
         // Session se nikli, likhne ko tayyar entries (har chakkar mein khaali ho jaati hai).
         let mut ready: Vec<(Bytes, Entry)> = Vec::new();
         for item in MergeIterator::new(sources) {
@@ -1105,57 +1216,31 @@ impl Inner {
             if unpaid >= chunk {
                 self.charge_compaction(std::mem::take(&mut unpaid));
             }
-            // L1 sabse neeche hai: tombstone ko shadow karne ko kuch nahi bacha, to use rakhna bekaar.
-            if matches!(entry, Entry::Delete) {
-                continue;
-            }
+            // Kya neeche ki kisi level mein is logical key (saare versions) ka data ho sakta hai?
+            let bottommost = nothing_below || {
+                let (lo, hi) = match filter {
+                    Some(f) => f.expand_range(&key, &key),
+                    None => (key.to_vec(), key.to_vec()),
+                };
+                !any_overlap(lower, &lo, &hi)
+            };
             // Upar ki layer (MVCC) ka niyam: purane versions hatao, merge operands ko fold karo (entry badal sakti hai).
             match session.as_mut() {
-                Some(session) => session.process(&key, entry, &mut ready)?,
+                Some(session) => session.process_leveled(&key, entry, bottommost, &mut ready)?,
+                // Tombstone: shadow karne ko neeche kuch na bacha ho tabhi hatao.
+                None if bottommost && matches!(entry, Entry::Delete) => {}
                 None => ready.push((key, entry)),
             }
-            unpaid = unpaid.saturating_add(self.write_ready(
-                &mut ready,
-                &mut builder,
-                target,
-                outputs,
-            )?);
+            unpaid = unpaid.saturating_add(out.write(&mut ready, outputs)?);
         }
         // Session ne koi entry roki ho (merge ka base nahi mila) to use nikaalo.
         if let Some(session) = session.as_mut() {
             session.finish(&mut ready)?;
         }
-        unpaid =
-            unpaid.saturating_add(self.write_ready(&mut ready, &mut builder, target, outputs)?);
+        unpaid = unpaid.saturating_add(out.write(&mut ready, outputs)?);
         self.charge_compaction(unpaid);
-        self.finish_output(builder, outputs)?;
+        self.finish_output(out.builder, outputs)?;
         Ok(true)
-    }
-
-    // `ready` ki entries builder mein daalo, file bhar jaaye to nayi shuru karo. Likhe gaye bytes lautata hai.
-    fn write_ready(
-        &self,
-        ready: &mut Vec<(Bytes, Entry)>,
-        builder: &mut SsTableBuilder,
-        target: usize,
-        outputs: &mut Vec<Arc<TableHandle>>,
-    ) -> Result<u64> {
-        let mut written = 0u64;
-        for (key, entry) in ready.drain(..) {
-            builder.add(&key, &entry)?;
-            // Likhne ka hisaab.
-            written += key.len() as u64
-                + match &entry {
-                    Entry::Put(value) => value.len() as u64,
-                    Entry::Delete => 0,
-                };
-            if builder.estimated_size() >= target {
-                let full =
-                    std::mem::replace(builder, SsTableBuilder::with_options(self.options.sstable));
-                self.finish_output(full, outputs)?;
-            }
-        }
-        Ok(written)
     }
 
     // Builder ko nayi file mein likho (khaali ho to kuch nahi) aur `outputs` mein jodo.
@@ -1184,6 +1269,89 @@ impl Inner {
     }
 }
 
+// Compaction ki output files: `target_file_size` ya grandparent overlap limit par nayi file, par ek logical key ke
+// versions do files mein kabhi nahi bantte.
+struct OutputWriter<'a> {
+    inner: &'a Inner,
+    filter: Option<&'a dyn CompactionFilter>,
+    builder: SsTableBuilder,
+    // Builder mein daali aakhri key.
+    last: Option<Bytes>,
+    // Output level ke neeche wali level ki tables; `next` tak gin li gayi.
+    grand: &'a [Arc<TableHandle>],
+    next: usize,
+    // Abhi ki file ne grandparent ke kitne bytes dhake.
+    overlapped: u64,
+}
+
+impl<'a> OutputWriter<'a> {
+    fn new(
+        inner: &'a Inner,
+        filter: Option<&'a dyn CompactionFilter>,
+        grand: Option<&'a Vec<Arc<TableHandle>>>,
+    ) -> Self {
+        Self {
+            inner,
+            filter,
+            builder: SsTableBuilder::with_options(inner.options.sstable),
+            last: None,
+            grand: grand.map_or(&[][..], |g| &g[..]),
+            next: 0,
+            overlapped: 0,
+        }
+    }
+
+    // `ready` ki entries builder mein daalo. Likhe gaye key+value bytes lautata hai.
+    fn write(
+        &mut self,
+        ready: &mut Vec<(Bytes, Entry)>,
+        outputs: &mut Vec<Arc<TableHandle>>,
+    ) -> Result<u64> {
+        let mut written = 0u64;
+        for (key, entry) in ready.drain(..) {
+            // Is key se peeche reh gayi grandparent files ab is output file ke overlap mein gino.
+            while let Some(g) = self.grand.get(self.next) {
+                if table_last(g) >= &key[..] {
+                    break;
+                }
+                if self.last.is_some() {
+                    self.overlapped += g.table.file_size();
+                }
+                self.next += 1;
+            }
+            let full = self.builder.estimated_size() >= self.inner.options.target_file_size
+                || self.overlapped > self.inner.grandparent_limit();
+            if full
+                && self
+                    .last
+                    .as_ref()
+                    .is_some_and(|l| !self.same_group(l, &key))
+            {
+                let next = SsTableBuilder::with_options(self.inner.options.sstable);
+                let done = std::mem::replace(&mut self.builder, next);
+                self.inner.finish_output(done, outputs)?;
+                self.last = None;
+                self.overlapped = 0;
+            }
+            self.builder.add(&key, &entry)?;
+            // Likhne ka hisaab.
+            written += key.len() as u64
+                + match &entry {
+                    Entry::Put(value) => value.len() as u64,
+                    Entry::Delete => 0,
+                };
+            self.last = Some(key);
+        }
+        Ok(written)
+    }
+
+    // `key` (> `last`) usi logical key ka hai? (Bina filter ke har key alag.)
+    fn same_group(&self, last: &[u8], key: &[u8]) -> bool {
+        self.filter
+            .is_some_and(|f| key <= &f.expand_range(last, last).1[..])
+    }
+}
+
 // Picker ko dikhane ke liye tables ki jaankari.
 fn table_metas(tables: &[Arc<TableHandle>]) -> Vec<TableMeta<'_>> {
     tables
@@ -1197,40 +1365,53 @@ fn table_metas(tables: &[Arc<TableHandle>]) -> Vec<TableMeta<'_>> {
         .collect()
 }
 
-// Job ke inputs: (L0 newest pehle, L1).
-type JobInputs = (Vec<Arc<TableHandle>>, Vec<Arc<TableHandle>>);
-
-// Picker ke faisle ko snapshot ke handles mein badlo, aur wo shartein jaancho jinke bina data galat ho jaata
-// (dekho compaction.rs): galat job par Err, data chhue bina.
-fn job_inputs(state: &LsmState, job: &CompactionJob) -> Result<JobInputs> {
+// Picker ke faisle ko snapshot ke handles mein badlo (level-wise, level ka apna order), aur wo shartein jaancho jinke
+// bina data galat ho jaata (dekho compaction.rs): galat job par Err, data chhue bina.
+fn job_inputs(state: &LsmState, job: &CompactionJob, expand: &ExpandRange<'_>) -> Result<Levels> {
     let bad =
         |why: &str| StorageError::Corruption(format!("compaction picker ka job galat: {why}"));
-    let chosen = |t: &&Arc<TableHandle>| job.inputs.contains(&t.id);
-    let l0: Vec<_> = state.l0.iter().filter(chosen).cloned().collect();
-    let l1: Vec<_> = state.l1.iter().filter(chosen).cloned().collect();
-    if job.output_level != 1 {
-        return Err(bad("sirf level 1 output supported hai"));
+    let output = job.output_level as usize;
+    if output == 0 || output >= state.levels.len() {
+        return Err(bad("output level seema se bahar"));
     }
-    if l0.len() + l1.len() != job.inputs.len() || job.inputs.is_empty() {
-        return Err(bad("anjaan ya dohraya gaya table id"));
+    let chosen = |t: &&Arc<TableHandle>| job.inputs.contains(&t.id);
+    let inputs: Levels = state
+        .levels
+        .iter()
+        .enumerate()
+        .map(|(n, level)| {
+            // Output se neeche ki tables chuni hi nahi ja sakti (ginti mismatch se pakda jaata hai).
+            let level = if n <= output { &level[..] } else { &[] };
+            level.iter().filter(chosen).cloned().collect()
+        })
+        .collect();
+    if inputs.iter().map(Vec::len).sum::<usize>() != job.inputs.len() || job.inputs.is_empty() {
+        return Err(bad("anjaan, dohraya gaya ya output se neeche ka table id"));
     }
     // L0 newest pehle hai: chune hue tables uska aakhri (sabse purana) hissa hone chahiye.
-    let oldest = &state.l0[state.l0.len() - l0.len()..];
-    if !oldest.iter().zip(&l0).all(|(a, b)| a.id == b.id) {
+    let oldest = &state.levels[0][state.levels[0].len() - inputs[0].len()..];
+    if !oldest.iter().zip(&inputs[0]).all(|(a, b)| a.id == b.id) {
         return Err(bad("L0 ke sabse purane tables nahi chune"));
     }
-    // Inputs ki range ko chhoone wali koi L1 table bahar nahi rehni chahiye (warna L1 overlap karegi).
-    let lo = l0.iter().chain(&l1).map(|t| table_first(t)).min();
-    let hi = l0.iter().chain(&l1).map(|t| table_last(t)).max();
-    if let (Some(lo), Some(hi)) = (lo, hi) {
-        let left_out = |t: &Arc<TableHandle>| {
-            !job.inputs.contains(&t.id) && table_last(t) >= lo && table_first(t) <= hi
-        };
-        if state.l1.iter().any(left_out) {
-            return Err(bad("overlap karti L1 table chhoot gayi"));
+    // Upar se neeche: ab tak chune data ki range ko chhoone wali koi table is level mein bahar nahi rehni chahiye.
+    let (mut lo, mut hi): (Option<&[u8]>, Option<&[u8]>) = (None, None);
+    for (n, level) in state.levels.iter().enumerate().take(output + 1) {
+        for t in &inputs[n] {
+            lo = Some(lo.map_or(table_first(t), |k| k.min(table_first(t))));
+            hi = Some(hi.map_or(table_last(t), |k| k.max(table_last(t))));
+        }
+        // L0 upar "sabse purana hissa" wali shart se dhaka hai.
+        if let (true, Some(lo), Some(hi)) = (n > 0, lo, hi) {
+            let (lo, hi) = expand(lo, hi);
+            let left_out = |t: &Arc<TableHandle>| {
+                !job.inputs.contains(&t.id) && table_last(t) >= &lo[..] && table_first(t) <= &hi[..]
+            };
+            if level.iter().any(left_out) {
+                return Err(bad("overlap karti table chhoot gayi"));
+            }
         }
     }
-    Ok((l0, l1))
+    Ok(inputs)
 }
 
 /// LSM key-value engine: crash-safe, background flush aur compaction ke saath.
@@ -1325,31 +1506,33 @@ impl Db {
 
         // Manifest ke live tables kholo (newest = sabse bada id, pehle). Koi gayab/kharab ho to open fail:
         // chupchaap data chhod dena galat hoga.
-        let mut l0: Vec<Arc<TableHandle>> = Vec::new();
-        let mut l1: Vec<Arc<TableHandle>> = Vec::new();
+        let deepest = mstate.tables.values().copied().max().unwrap_or(0);
+        if deepest > MAX_LEVEL {
+            return Err(StorageError::Corruption(format!(
+                "manifest mein level {deepest} hai (seema {MAX_LEVEL})"
+            )));
+        }
+        // `max_levels` ghata kar kholne par bhi gehra data padha jaata hai.
+        let mut levels: Levels = vec![Vec::new(); options.max_levels.max(deepest as usize + 1)];
         for (&id, &level) in mstate.tables.iter().rev() {
-            match level {
-                0 => l0.push(open_table(&dir, id, &ctx)?),
-                1 => l1.push(open_table(&dir, id, &ctx)?),
-                _ => {
-                    return Err(StorageError::Corruption(format!(
-                        "table {id} level {level} par hai, par sirf level 0 aur 1 supported hain"
-                    )))
-                }
+            levels[level as usize].push(open_table(&dir, id, &ctx)?);
+        }
+        // L1 se neeche har level key order mein, aur overlap nahi hona chahiye (warna lookup galat jawab dega).
+        for (n, level) in levels.iter_mut().enumerate().skip(1) {
+            level.sort_by(|a, b| table_first(a).cmp(table_first(b)));
+            if level.iter().any(|t| t.table.first_key().is_none()) {
+                return Err(StorageError::Corruption(format!(
+                    "L{n} mein khaali table hai"
+                )));
             }
-        }
-        // L1 key order mein, aur overlap nahi hona chahiye (warna lookup galat jawab dega).
-        l1.sort_by(|a, b| table_first(a).cmp(table_first(b)));
-        if l1.iter().any(|t| t.table.first_key().is_none()) {
-            return Err(StorageError::Corruption("L1 mein khaali table hai".into()));
-        }
-        if l1
-            .windows(2)
-            .any(|w| table_last(&w[0]) >= table_first(&w[1]))
-        {
-            return Err(StorageError::Corruption(
-                "L1 tables overlap kar rahi hain".into(),
-            ));
+            if level
+                .windows(2)
+                .any(|w| table_last(&w[0]) >= table_first(&w[1]))
+            {
+                return Err(StorageError::Corruption(format!(
+                    "L{n} tables overlap kar rahi hain"
+                )));
+            }
         }
         // Manifest mein na hone wali SSTable orphan hai (flush ke beech crash). Uska data WAL mein abhi bhi hai.
         for id in sst_ids.difference(&mstate.tables.keys().copied().collect()) {
@@ -1383,7 +1566,7 @@ impl Db {
             if !recovered.is_empty() {
                 let id = next_file_id.fetch_add(1, Ordering::SeqCst);
                 write_memtable_with(&recovered, &sst_path(&dir, id), options.sstable)?;
-                l0.insert(0, open_table(&dir, id, &ctx)?);
+                levels[0].insert(0, open_table(&dir, id, &ctx)?);
                 edit.add_tables.push((id, 0));
             }
             edit.next_file_id = Some(next_file_id.load(Ordering::SeqCst));
@@ -1397,8 +1580,8 @@ impl Db {
         sync_dir(&dir)?;
         tracing::info!(
             dir = %dir.display(),
-            l0_tables = l0.len(),
-            l1_tables = l1.len(),
+            l0_tables = levels[0].len(),
+            tables = levels.iter().map(Vec::len).sum::<usize>(),
             recovered_wals = replayed_count,
             "wisedb khula"
         );
@@ -1410,8 +1593,7 @@ impl Db {
                 memtable: Arc::new(MemTable::new()),
                 memtable_wal: new_wal_id,
                 immutables: Vec::new(),
-                l0,
-                l1,
+                levels,
             })),
             group: Mutex::new(Group {
                 pending: Vec::new(),
@@ -1437,11 +1619,14 @@ impl Db {
             flush_cv: Condvar::new(),
             manifest: Mutex::new(manifest),
             ctx,
-            compaction: Mutex::new(()),
+            compaction: Mutex::new(mstate.compact_pointers),
             compact_pending: Mutex::new(false),
             compact_cv: Condvar::new(),
-            picker: RwLock::new(Arc::new(L0Picker {
-                trigger: options.l0_compaction_trigger.max(1),
+            picker: RwLock::new(Arc::new(LeveledPicker {
+                l0_trigger: options.l0_compaction_trigger.max(1),
+                l1_bytes: options.l1_bytes,
+                multiplier: options.level_multiplier,
+                max_levels: options.max_levels,
             })),
             limiter: RateLimiter::new(options.compaction_rate_bytes),
             filter: RwLock::new(None),
@@ -1489,9 +1674,9 @@ impl Db {
             memtables: mem(&state.memtable)
                 + state.immutables.iter().map(|i| mem(&i.mem)).sum::<usize>(),
             table_meta: state
-                .l0
+                .levels
                 .iter()
-                .chain(&state.l1)
+                .flatten()
                 .map(|t| t.table.meta_bytes())
                 .sum(),
         }
@@ -1598,6 +1783,22 @@ impl Db {
             .unwrap_or_else(PoisonError::into_inner) = picker;
     }
 
+    // Sirf tests: score wali ek compaction abhi isi thread par. `false` = koi level bhari nahi.
+    #[cfg(test)]
+    pub(crate) fn compact_step(&self) -> Result<bool> {
+        self.inner.compact(false, false)
+    }
+
+    // Sirf tests: manifest ka agla rewrite `point` par "crash" kare.
+    #[cfg(test)]
+    pub(crate) fn crash_next_manifest_rewrite(&self, point: crate::manifest::CrashPoint) {
+        self.inner
+            .manifest
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .crash_next_rewrite(point);
+    }
+
     // Sirf tests: flusher state swap ke baad `hook` chalayega (use rok kar race ko deterministic banate hain).
     #[cfg(test)]
     pub(crate) fn set_after_swap_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
@@ -1633,13 +1834,24 @@ impl Db {
         DbStats {
             memtable_bytes: state.memtable.approx_size(),
             immutable_memtables: state.immutables.len(),
-            l0_table_ids: state.l0.iter().map(|t| t.id).collect(),
-            l1_table_ids: state.l1.iter().map(|t| t.id).collect(),
+            l0_table_ids: state.levels[0].iter().map(|t| t.id).collect(),
+            l1_table_ids: state.levels[1].iter().map(|t| t.id).collect(),
+            level_table_ids: state
+                .levels
+                .iter()
+                .map(|l| l.iter().map(|t| t.id).collect())
+                .collect(),
+            level_bytes: state
+                .levels
+                .iter()
+                .map(|l| l.iter().map(|t| t.table.file_size()).sum())
+                .collect(),
             group_syncs: self.inner.lock_group().sync_calls,
         }
     }
 
-    /// Poora compaction: L0 ke saath **saari** L1 tables dobara likhta hai (L0 khaali ho tab bhi).
+    /// Poora compaction: **saari** levels ki saari tables merge karke sabse gehri bhari level (kam se kam L1) mein dobara
+    /// likhta hai (L0 khaali ho tab bhi).
     ///
     /// Compaction filter (jaise MVCC GC) naye watermark se jo purane versions ab hata sakta hai, unhe hatane ka
     /// tareeka. Mehnga hai (poora data dobara likhta hai), isliye kabhi-kabhi ke liye.
@@ -1658,11 +1870,15 @@ impl Db {
     }
 
     /// L0 ki saari tables ko abhi L1 mein compact karta hai (trigger ka intezaar nahi) aur khatam hone tak ruka rehta hai.
+    /// L1 lakshya se bada ho jaaye to aage ki levels background thread sambhalta hai.
     ///
     /// Pehle `flush` nahi hota: sirf disk par pahunch chuka data compact hota hai.
     pub fn compact(&self) -> Result<()> {
         self.inner.check_error()?;
-        self.inner.compact(true, false).map(|_| ())
+        self.inner.compact(true, false)?;
+        // L1 bhar gaya ho to background ko turant jagao.
+        self.inner.notify_compactors();
+        Ok(())
     }
 }
 
@@ -1719,7 +1935,7 @@ impl Engine for Db {
 
     fn scan(&self, start: &[u8], end: &[u8]) -> Result<ScanIter<'_>> {
         // Lazy k-way merge: har layer ek sorted source hai, nayi se purani order mein
-        // (active MemTable, immutables, phir L0 tables). Same key par nayi layer jeet-ti hai.
+        // (active MemTable, immutables, L0 tables, phir L1, L2 ...). Same key par nayi layer jeet-ti hai.
         // Sources `Arc` rakhte hain, isliye iterator `Db` ko borrow nahi karta aur flush/swap se nahi tootta.
         // Note: MemTable cursor live hai, to scan chalte waqt hui nayi writes dikh sakti hain
         // (snapshot isolation nahi; wo Week 2 ke MVCC mein aayega).
@@ -1734,14 +1950,26 @@ impl Engine for Db {
                 MemTableCursor::new(Arc::clone(&imm.mem), start, end).map(Ok),
             ));
         }
-        for handle in &state.l0 {
+        for handle in &state.levels[0] {
             sources.push(Box::new(SsTable::range_owned(&handle.table, start, end)));
         }
-        // L1: sirf wahi tables jo [start, end) se overlap karti hain (aur ek key kai tables mein nahi hoti).
-        for handle in &state.l1 {
-            if table_last(handle) >= start && table_first(handle) < end {
-                sources.push(Box::new(SsTable::range_owned(&handle.table, start, end)));
+        // L1 se neeche har level ka ek "level iterator": sirf [start, end) wali files, aur file tabhi kholo jab pichhli
+        // khatam ho (ek level mein ek key kai files mein nahi hoti).
+        for level in &state.levels[1..] {
+            let tables: Vec<Arc<TableHandle>> = level[first_reaching(level, start)..]
+                .iter()
+                .take_while(|t| table_first(t) < end)
+                .cloned()
+                .collect();
+            if tables.is_empty() {
+                continue;
             }
+            let (start, end) = (start.to_vec(), end.to_vec());
+            sources.push(Box::new(
+                tables
+                    .into_iter()
+                    .flat_map(move |t| SsTable::range_owned(&t.table, &start, &end)),
+            ));
         }
         // Tombstones yahin hatate hain; error aage pass hota hai.
         let live = MergeIterator::new(sources).filter_map(|item| match item {

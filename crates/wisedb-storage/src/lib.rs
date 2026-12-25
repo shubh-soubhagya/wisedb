@@ -30,6 +30,8 @@ mod wal;
 
 #[cfg(test)]
 mod db_tests;
+#[cfg(test)]
+mod leveled_tests;
 
 // Public API.
 //

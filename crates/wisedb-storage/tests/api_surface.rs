@@ -76,6 +76,9 @@ fn option_and_stats_shapes_are_frozen() {
         compaction_rate_bytes: 0,
         max_manifest_bytes: 0,
         async_sync_ms: 1,
+        max_levels: 2,
+        l1_bytes: 1,
+        level_multiplier: 2,
     };
     assert!(options.validate().is_ok());
     let _: fn(&str) -> Result<DbOptions> = DbOptions::from_toml_str;
@@ -85,6 +88,8 @@ fn option_and_stats_shapes_are_frozen() {
         immutable_memtables: _,
         l0_table_ids: _,
         l1_table_ids: _,
+        level_table_ids: _,
+        level_bytes: _,
         group_syncs: _,
     } = Db::open_with_options(tempfile::tempdir().unwrap().path(), options)
         .unwrap()
@@ -117,6 +122,9 @@ fn option_and_stats_shapes_are_frozen() {
         async_writes: _,
         async_lag_ms: _,
         async_lag_max_ms: _,
+        flush_bytes_written: _,
+        compaction_bytes_written: _,
+        trivial_moves: _,
     } = MetricsSnapshot::default();
 }
 
