@@ -52,6 +52,7 @@ Note: list ke claims code padh kar the; P0 ke teeno maine pehle verify/reproduce
 - [x] **Nested JSON paths, array contains, partial update** (Day 54). Decision 0044. Baaki: path index (Day 55), paths par ORDER BY, document fields par blind merge.
 - [x] **JSON field / array element inverted index** (Day 55). Decision 0045. Baaki: range aur `exists` index se, drop index, online build.
 - [x] **Stats, cost-based planner, EXPLAIN** (Day 56, Day 53 ka PkPrefix bhi). Decision 0047. Baaki: cost constants naape nahi, non-indexed columns ke stats nahi, auto-analyze stats restart par nahi bachte.
+- [x] **TTL + tombstone-heavy compaction** (Day 51). Decision 0046. Baaki: expired vectors HNSW mein rebuild tak; idle cluster physical drop agle write par; rolling upgrade ke dauran TTL use na karein; raw KV par TTL nahi.
 - [x] **Row lock + secondary index:** lock pakadne wali txn ki index query locked rows ko purani snapshot entries se dekhti thi (badli row chhoot jaati, hati row par `Decode` error). Ab locked rows ki entries unki abhi ki value se banti hain. Test: `wisedb-model/tests/locked_index.rs`.
 - [x] **Durability levels** (Day 40): Strict (default) / Async per session, request ya table. Decision 0037. Baaki: cluster mein Async ka asar nahi, table level ka ALTER nahi.
 - [ ] Async durability: 16 threads par max lag 401 ms napa jabki `--async-sync-ms` 10 hai; loss window ka wada tab tak pakka nahi.
