@@ -108,14 +108,31 @@ fn every_op_type_parses() {
             col: "emb".into(),
             kind: IndexKind::Hnsw {
                 m: Some(16),
-                ef: Some(200)
+                ef: Some(200),
+                recall: None,
             }
         }
     );
+    // Day 60: recall target (percent).
+    assert!(matches!(
+        l.parse("kw_make kw_ann docs.emb kw_recall 95").unwrap(),
+        Op::CreateIndex {
+            kind: IndexKind::Hnsw {
+                m: None,
+                ef: None,
+                recall: Some(95),
+            },
+            ..
+        }
+    ));
     assert!(matches!(
         l.parse("kw_make kw_ann docs.emb").unwrap(),
         Op::CreateIndex {
-            kind: IndexKind::Hnsw { m: None, ef: None },
+            kind: IndexKind::Hnsw {
+                m: None,
+                ef: None,
+                recall: None,
+            },
             ..
         }
     ));

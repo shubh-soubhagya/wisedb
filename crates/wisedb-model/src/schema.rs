@@ -94,6 +94,9 @@ pub struct HnswSettings {
     pub m: Option<usize>,
     /// Search ka default `ef` (beam ki chaudai).
     pub ef: Option<usize>,
+    /// Day 60: recall target, percent (1..=100). Ho to `ef` graph banate waqt khud chuna jaata hai.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recall: Option<u8>,
 }
 
 /// Vector column ka index-setting.

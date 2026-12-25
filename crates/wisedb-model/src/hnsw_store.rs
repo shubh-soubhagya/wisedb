@@ -82,6 +82,16 @@ impl Vectors {
         }
     }
 
+    // Usi kism ka khaali storage (reorder ke liye).
+    pub(crate) fn empty_like(&self, dim: usize) -> Self {
+        match self {
+            Self::Nested(_) => Self::new(false, dim),
+            Self::Flat(_) => Self::new(true, dim),
+            #[cfg(feature = "vec-f16")]
+            Self::F16(..) => Self::F16(Vec::new(), dim),
+        }
+    }
+
     pub(crate) fn push(&mut self, v: &[f32]) {
         match self {
             Self::Nested(all) => all.push(v.to_vec()),

@@ -111,7 +111,7 @@ pattern = "{{KW_CREATE_INVERTED_INDEX}} <table:ident> [ . <path:path> ]"
 [commands.create_vector_index]
 op = "CreateIndex"
 index = "hnsw"
-pattern = "{{KW_CREATE_VECTOR_INDEX}} <table:ident> . <col:ident> [ {{KW_M}} <m:int> ] [ {{KW_EF}} <ef:int> ]"
+pattern = "{{KW_CREATE_VECTOR_INDEX}} <table:ident> . <col:ident> [ {{KW_M}} <m:int> ] [ {{KW_EF}} <ef:int> ] [ {{KW_RECALL}} <recall:int> ]"
 
 [commands.insert]
 op = "Insert"

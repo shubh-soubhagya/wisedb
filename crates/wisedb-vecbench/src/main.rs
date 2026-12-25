@@ -3,7 +3,7 @@
 //! ```text
 //! vecbench run --data <dir> --name sift1m --metric l2 [--variants flat,hnsw_flat] [--m 16] [--efc 200]
 //!              [--ef 10,20,40] [--threads N] [--runs 3] [--limit N] [--flat-queries 100] [--recall100]
-//!              [--out results]
+//!              [--out results] [--build-threads 1] [--targets 0.9,0.95]
 //! vecbench run ... --base all --variants legacy,legacy+simd,all   # ek build, kai layouts (A/B)
 //! vecbench chart <out.svg> <title> <label=file.csv>... [--col qps_1t|qps_mt]
 //! ```
@@ -103,6 +103,16 @@ fn run(args: &[String]) -> Result<(), String> {
         flat_queries: num("flat-queries", 100)?,
         recall100: opt.contains_key("recall100"),
         out: PathBuf::from(get("out", "results")),
+        build_threads: num("build-threads", 1)?,
+        targets: opt
+            .get("targets")
+            .map(|t| {
+                t.split(',')
+                    .map(|x| x.parse().map_err(|_| format!("target? {x}")))
+                    .collect::<Result<Vec<f64>, String>>()
+            })
+            .transpose()?
+            .unwrap_or_default(),
     };
     println!(
         "{}: {} x {}d, {} queries",

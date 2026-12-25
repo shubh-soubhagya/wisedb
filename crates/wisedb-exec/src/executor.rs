@@ -548,9 +548,23 @@ impl Executor {
                         let name = format!("{prefix}{}", parts.join(","));
                         txn.create_index_with(&table, &name, &cols, unique)?;
                     }
-                    IndexKind::Hnsw { m, ef } => {
+                    IndexKind::Hnsw { m, ef, recall } => {
                         self.table(txn, &table)?;
-                        txn.enable_ann(&table, &col, HnswSettings { m, ef })?;
+                        let recall = match recall {
+                            None => None,
+                            Some(p @ 1..=100) if ef.is_none() => Some(p as u8),
+                            Some(1..=100) => {
+                                return Err(ExecError::BadValue(
+                                    "recall target aur ef ek saath nahi".into(),
+                                ))
+                            }
+                            Some(p) => {
+                                return Err(ExecError::BadValue(format!(
+                                    "recall target 1..=100 percent, {p} mila"
+                                )))
+                            }
+                        };
+                        txn.enable_ann(&table, &col, HnswSettings { m, ef, recall })?;
                     }
                     IndexKind::Inverted { path } => {
                         let schema = self.table(txn, &table)?;
@@ -1300,7 +1314,13 @@ impl Executor {
             .iter()
             .find(|v| v.col == ci)
             .ok_or_else(|| ExecError::BadValue(format!("`{col}` vector column nahi")))?;
-        let ef = vc.hnsw.and_then(|h| h.ef).unwrap_or(DEFAULT_EF);
+        // Recall target ho to graph ka auto-tuned `ef`, warna DDL wala / default.
+        let ef = match vc.hnsw {
+            Some(h) if h.recall.is_some() => txn.tuned_ef(schema, col)?,
+            Some(h) => h.ef,
+            None => None,
+        }
+        .unwrap_or(DEFAULT_EF);
         let cols = schema.columns.iter().map(|c| c.name.clone()).collect();
         let mut used = None;
         let rows: Vec<(Vec<Datum>, f32)> = match filter {
