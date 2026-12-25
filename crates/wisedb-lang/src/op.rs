@@ -317,4 +317,12 @@ pub enum Op {
         /// Filter (zaroori).
         filter: Expr,
     },
+    // Day 56 (aakhir mein, upar wali wajah se).
+    /// Table ke statistics dobara banao (planner inse rasta chunta hai).
+    Analyze {
+        /// Table / collection.
+        table: String,
+    },
+    /// Read statement chalao aur batao kaun sa plan chuna, andaazan aur asli rows.
+    Explain(Box<Op>),
 }

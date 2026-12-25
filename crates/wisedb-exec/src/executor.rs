@@ -40,6 +40,13 @@ pub struct Executor {
     cache_capacity: usize,
 }
 
+impl Drop for Executor {
+    // Background auto-analyze database ko pakde rehta hai: executor ke saath wo bhi khatam ho.
+    fn drop(&mut self) {
+        self.db.wait_auto_analyze();
+    }
+}
+
 // Ek script ke pipelined commits (dekho `execute_script`).
 struct Pipeline {
     // Statement ka number aur uska abhi tak na-durable commit.
@@ -237,6 +244,8 @@ impl Executor {
                 p.commits.push((p.statement, commit));
             }
         }
+        // 10% badal chuka ho to stats background mein (query path nahi rukta)
+        self.db.maybe_auto_analyze();
         Ok(())
     }
 
@@ -410,6 +419,7 @@ impl Executor {
             txn.meta_put(k, v)?;
         }
         self.applier.commit(txn)?;
+        self.db.maybe_auto_analyze();
         Ok(out)
     }
 
@@ -434,6 +444,23 @@ impl Executor {
     }
 
     fn run(&self, txn: &mut ModelTxn, op: Op, work: &mut WorkMem) -> Result<QueryResult> {
+        // Auto-analyze ki ginti (Day 56). Rollback hua to thodi zyada ginti: bas ek analyze jaldi.
+        let written = match &op {
+            Op::Insert { table, .. }
+            | Op::Remove { table, .. }
+            | Op::Modify { table, .. }
+            | Op::Merge { table, .. }
+            | Op::Update { table, .. } => Some(table.clone()),
+            _ => None,
+        };
+        let out = self.apply(txn, op, work)?;
+        if let (Some(table), QueryResult::Affected(n)) = (written, &out) {
+            self.db.note_changes(&table, *n);
+        }
+        Ok(out)
+    }
+
+    fn apply(&self, txn: &mut ModelTxn, op: Op, work: &mut WorkMem) -> Result<QueryResult> {
         match op {
             Op::CreateTable {
                 name,
@@ -448,6 +475,12 @@ impl Executor {
                 txn.create_table_with(schema, compaction)?;
                 Ok(QueryResult::Ok)
             }
+            Op::Analyze { table } => {
+                let schema = self.table(txn, &table)?;
+                txn.analyze(&schema)?;
+                Ok(QueryResult::Ok)
+            }
+            Op::Explain(inner) => self.explain(txn, *inner, work),
             Op::DropTable { name } => {
                 if txn.get_table(&name)?.is_none() {
                     return Err(ExecError::NoSuchTable(name));
@@ -527,7 +560,9 @@ impl Executor {
                 filter,
             } => {
                 let schema = self.table(txn, &table)?;
-                self.nearest(txn, &schema, &col, &query, k, filter.as_ref(), work)
+                let (out, _) =
+                    self.nearest(txn, &schema, &col, &query, k, filter.as_ref(), work)?;
+                Ok(out)
             }
             Op::PutKv { key, value } => {
                 txn.kv_put(&key, &value)?;
@@ -1201,7 +1236,8 @@ impl Executor {
         k: usize,
         filter: Option<&Expr>,
         work: &mut WorkMem,
-    ) -> Result<QueryResult> {
+        // doosri value: filter tha to asal mein chali hybrid strategy
+    ) -> Result<(QueryResult, Option<HybridStrategy>)> {
         if schema.model != DataModel::Relational {
             return Err(ExecError::Unsupported(
                 "nearest sirf relational table ke vector column par".into(),
@@ -1222,6 +1258,7 @@ impl Executor {
             .ok_or_else(|| ExecError::BadValue(format!("`{col}` vector column nahi")))?;
         let ef = vc.hnsw.and_then(|h| h.ef).unwrap_or(DEFAULT_EF);
         let cols = schema.columns.iter().map(|c| c.name.clone()).collect();
+        let mut used = None;
         let rows: Vec<(Vec<Datum>, f32)> = match filter {
             None if vc.hnsw.is_some() => {
                 let mut out = Vec::new();
@@ -1253,16 +1290,93 @@ impl Executor {
                     } else {
                         HybridStrategy::PreFilter
                     },
-                    ..HybridOptions::default()
+                    prefilter_threshold: self.prefilter_threshold(schema, ef),
                 };
-                txn.hybrid_search_bounded(schema, col, query, k, &plan, &opts, work)?
+                let found = txn.hybrid_search_bounded(schema, col, query, k, &plan, &opts, work)?;
+                used = Some(found.strategy);
+                found
                     .hits
                     .into_iter()
                     .map(|h| (h.row, h.distance))
                     .collect()
             }
         };
-        Ok(QueryResult::Scored { cols, rows })
+        Ok((QueryResult::Scored { cols, rows }, used))
+    }
+
+    // Kitni matching rows tak PreFilter (exact) sasta hai? PreFilter `matched` distance naapta hai; FilteredAnn lagbhag
+    // `ef * M / selectivity`. Barabari `matched = sqrt(ef * M * rows)` par. Stats na hon to purana default.
+    fn prefilter_threshold(&self, schema: &TableSchema, ef: usize) -> usize {
+        const GRAPH_DEGREE: f64 = 16.0;
+        match self.db.table_stats(schema) {
+            Some(s) if s.rows > 0 => (ef as f64 * GRAPH_DEGREE * s.rows as f64).sqrt() as usize,
+            _ => HybridOptions::default().prefilter_threshold,
+        }
+    }
+
+    // ---- EXPLAIN (Day 56): statement chalao (sirf read), plan, andaazan rows (stats hon to) aur asli rows batao.
+    fn explain(&self, txn: &ModelTxn, op: Op, work: &mut WorkMem) -> Result<QueryResult> {
+        let (plan, estimate, actual) = match op {
+            Op::Fetch {
+                table,
+                filter,
+                limit,
+                order,
+                ..
+            } => {
+                let schema = self.table(txn, &table)?;
+                let plan = self.plan_select(&schema, filter.as_ref(), &order, limit)?;
+                let estimate = self.db.table_stats(&schema).map(|s| {
+                    let mut rows = crate::cost::estimate_rows(&schema, &s, filter.as_ref());
+                    if plan.is_point() {
+                        rows = rows.min(1.0);
+                    }
+                    rows.min(limit.map_or(f64::MAX, |l| l as f64))
+                });
+                let rows = self.select(txn, &schema, filter.as_ref(), &order, limit, work)?;
+                (plan.describe(), estimate, rows.len())
+            }
+            Op::Nearest {
+                table,
+                col,
+                query,
+                k,
+                filter,
+            } => {
+                let schema = self.table(txn, &table)?;
+                let estimate = self.db.table_stats(&schema).map(|s| {
+                    crate::cost::estimate_rows(&schema, &s, filter.as_ref()).min(k as f64)
+                });
+                let (out, used) =
+                    self.nearest(txn, &schema, &col, &query, k, filter.as_ref(), work)?;
+                let plan = match (used, filter.as_ref()) {
+                    (Some(strategy), Some(f)) => {
+                        let source = self.plan_select(&schema, Some(f), &[], None)?;
+                        format!("Nearest[{strategy:?}] filter={}", source.describe())
+                    }
+                    _ => "Nearest".into(),
+                };
+                let n = match out {
+                    QueryResult::Scored { rows, .. } => rows.len(),
+                    _ => 0,
+                };
+                (plan, estimate, n)
+            }
+            _ => {
+                return Err(ExecError::Unsupported(
+                    "explain sirf read statement (fetch / nearest) ka".into(),
+                ))
+            }
+        };
+        let int = |n: usize| Datum::Int(i64::try_from(n).unwrap_or(i64::MAX));
+        Ok(QueryResult::Rows {
+            cols: vec!["plan".into(), "estimated_rows".into(), "actual_rows".into()],
+            rows: vec![vec![
+                Datum::Text(plan),
+                estimate.map_or(Datum::Null, |e| int(e.round() as usize)),
+                int(actual),
+            ]],
+        })
     }
 
     // Expr -> model ka `Filter`: ek indexed `==` seedha index se, baaki sab ke liye matching pks scan se.

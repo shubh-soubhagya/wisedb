@@ -19,6 +19,7 @@ pub mod merge;
 pub mod range;
 mod rowlock;
 pub mod schema;
+pub mod stats;
 pub mod store;
 pub mod vector;
 
@@ -42,6 +43,7 @@ pub use schema::{
     ColType, ColumnDef, ConflictMode, DataModel, HnswSettings, IndexDef, Metric, TableSchema,
     VectorColDef,
 };
+pub use stats::{stat_value, ColumnStats, TableStats, TermStats};
 pub use store::{Keyed, ModelStore, VectorHit, WideRow};
 /// Commit / table ka durability level (Day 40).
 pub use wisedb_storage::Durability;

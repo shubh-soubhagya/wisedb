@@ -93,6 +93,8 @@ fn is_write(op: &Op) -> bool {
             | Op::Merge { .. }
             | Op::Update { .. }
             | Op::SetConflictMode { .. }
+            // Stats har node apne data se banata hai: log se jaaye taaki sab nodes par ho.
+            | Op::Analyze { .. }
             | Op::PutKv { .. }
     )
 }
@@ -780,5 +782,18 @@ impl ClusterBackend {
                 .map_err(|e| Stop::Error(e.to_string(), code_of(e.kind())))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn analyze_is_replicated_and_explain_is_a_read() {
+        // ANALYZE storage mein likhta hai: Raft log se hi jaana chahiye, warna sirf ek node par hota
+        let analyze = Op::Analyze { table: "t".into() };
+        assert!(is_write(&analyze));
+        assert!(!is_write(&Op::Explain(Box::new(analyze))));
     }
 }

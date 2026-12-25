@@ -39,6 +39,8 @@ pub enum SlotKind {
     OrderList,
     /// JSON path `a.b[0]` (Day 55: inverted index ka path).
     Path,
+    /// Poora read statement (Day 56: explain ke andar).
+    Statement,
 }
 
 impl SlotKind {
@@ -59,6 +61,7 @@ impl SlotKind {
             "compaction" => Self::Compaction,
             "order_list" => Self::OrderList,
             "path" => Self::Path,
+            "statement" => Self::Statement,
             _ => return None,
         })
     }

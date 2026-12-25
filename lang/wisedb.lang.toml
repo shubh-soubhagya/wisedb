@@ -182,3 +182,13 @@ pattern = "{{KW_CONFLICT_STATS}}"
 [commands.lock_rows]
 op = "LockRows"
 pattern = "{{KW_LOCK_ROWS}} <cols:projection> {{KW_FROM}} <table:ident> [ {{KW_FILTER}} <filter:expr> ] [ {{KW_LIMIT}} <limit:int> ]"
+
+# Day 56: table ke stats banao (planner inse rasta chunta hai).
+[commands.analyze]
+op = "Analyze"
+pattern = "{{KW_ANALYZE}} <table:ident>"
+
+# Day 56: chuna hua plan, andaazan aur asli rows. Andar koi fetch / nearest statement.
+[commands.explain]
+op = "Explain"
+pattern = "{{KW_EXPLAIN}} <stmt:statement>"

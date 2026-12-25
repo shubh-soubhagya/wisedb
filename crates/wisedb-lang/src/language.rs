@@ -151,6 +151,10 @@ pub enum OpKind {
     ShowConflicts,
     /// `Op::LockRows`.
     LockRows,
+    /// `Op::Analyze`.
+    Analyze,
+    /// `Op::Explain`.
+    Explain,
 }
 
 impl OpKind {
@@ -178,6 +182,8 @@ impl OpKind {
             "SetConflictMode" => Self::SetConflictMode,
             "ShowConflicts" => Self::ShowConflicts,
             "LockRows" => Self::LockRows,
+            "Analyze" => Self::Analyze,
+            "Explain" => Self::Explain,
             _ => return None,
         })
     }
@@ -197,6 +203,9 @@ impl OpKind {
                 ("window", Int, false),
             ],
             Self::DropTable => &[("name", Ident, true)],
+            Self::Analyze => &[("table", Ident, true)],
+            // Poora andar wala statement (fetch / nearest).
+            Self::Explain => &[("stmt", Statement, true)],
             // `col` (ek column) ya `cols` (list): dono mein se theek ek, neeche alag se jaancha jaata hai.
             Self::CreateIndex => &[
                 ("table", Ident, true),
