@@ -317,7 +317,10 @@ fn a_damaged_file_falls_back_to_a_full_build() {
     }
     let db = open(dir.path());
     assert_eq!(answers(&db, &s).len(), want.len());
-    assert_eq!((db.ann_stats().loads, db.ann_stats().rejected_files), (1, 0));
+    assert_eq!(
+        (db.ann_stats().loads, db.ann_stats().rejected_files),
+        (1, 0)
+    );
 }
 
 // Doosre index / metric / params ki (crc se sahi) file: kabhi use nahi hoti.
@@ -589,9 +592,7 @@ fn checkpoints_happen_in_the_background() {
     let done = db.ann_stats().checkpoints;
     db.set_ann_checkpoint(usize::MAX, Duration::from_millis(1));
     put(&db, &s, 1_000, far(3.0));
-    until("waqt wala checkpoint", || {
-        db.ann_stats().checkpoints > done
-    });
+    until("waqt wala checkpoint", || db.ann_stats().checkpoints > done);
 }
 
 // Search, insert, delete, checkpoint aur cleanup sab saath; phir restart ke baad data poora.
@@ -658,5 +659,8 @@ fn searches_writes_checkpoints_and_cleanups_together() {
     drop(db);
     let db = open(dir.path());
     check(&db);
-    assert_eq!((db.ann_stats().loads, db.ann_stats().rejected_files), (1, 0));
+    assert_eq!(
+        (db.ann_stats().loads, db.ann_stats().rejected_files),
+        (1, 0)
+    );
 }

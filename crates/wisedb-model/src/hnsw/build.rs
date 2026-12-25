@@ -180,7 +180,10 @@ impl Hnsw {
             let ef = self.params.ef_construction;
             self.search_layer(g, &q, &eps, ef, layer, 0, &|n| n != idx, &mut st, sc);
             std::mem::swap(&mut eps, &mut sc.found);
-            plan.push((layer, self.select(&eps, self.params.m, &|a, b| self.score_nodes(a, b))));
+            plan.push((
+                layer,
+                self.select(&eps, self.params.m, &|a, b| self.score_nodes(a, b)),
+            ));
         }
         // Layer 0 pehle. Har layer par pehle apni poori list, phir ulte links.
         for (layer, chosen) in plan.into_iter().rev() {

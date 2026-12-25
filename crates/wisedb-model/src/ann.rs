@@ -72,13 +72,13 @@ pub(crate) struct Entry {
 pub struct AnnIndex {
     pub(crate) hnsw: Hnsw,
     pub(crate) pks: HashMap<Vec<u8>, Entry>, // encoded pk -> haal
-    pub(crate) rev: HashMap<u64, Vec<u8>>, // node id -> encoded pk
+    pub(crate) rev: HashMap<u64, Vec<u8>>,   // node id -> encoded pk
     pub(crate) next_node: u64,
     /// Poore data ka "janam number" (restore par badalta hai): checkpoint file kisi purane data ki to nahi?
     pub(crate) epoch: u64,
     /// Is ts tak ke saare commits graph mein hain; isse aage wale search index log se uthati hai.
     pub(crate) indexed_ts: u64,
-    target: Option<f64>,     // recall target (0..=1); `None` = auto-tune band
+    target: Option<f64>, // recall target (0..=1); `None` = auto-tune band
     pub(crate) tuned_ef: AtomicUsize, // chuna hua `ef` (0 = abhi nahi). Atomic: tune read lock mein chalta hai.
     pub(crate) tuned_rows: AtomicUsize, // tune ke waqt kitne live vectors the
 }
