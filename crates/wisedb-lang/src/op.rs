@@ -1,7 +1,7 @@
 //! `Op`: database **kya** kar sakta hai (logical operations). Isme koi keyword nahi hai: `Fetch`, `Remove`, `Nearest`
 //! sirf Rust ke andar ke naam hain. User kaise likhta hai, wo language file tay karti hai.
 
-use wisedb_model::{ColumnDef, ConflictMode, DataModel, Datum, Durability, MergeKind};
+use wisedb_model::{ColumnDef, ConflictMode, DataModel, Datum, Durability, JsonPath, MergeKind};
 
 /// Table ki keys. Relational mein `primary`; wide-column mein `partition` + `clustering`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -54,6 +54,28 @@ pub enum Projection {
     All,
     /// Ye columns, is order mein.
     Columns(Vec<String>),
+    /// Day 54: kam se kam ek nested path (`address.city`, `tags[0]`). Sirf top-level naam hon to `Columns` hi rehta hai.
+    Paths(Vec<PathColumn>),
+}
+
+/// Projection ka ek nested column.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PathColumn {
+    /// Result column ka naam: poora path, language ke separator ke saath.
+    pub name: String,
+    /// Path.
+    pub path: JsonPath,
+}
+
+/// Day 54 partial update ka ek assignment.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct PathAssign {
+    /// Kya badalna hai (column, ya JSON ke andar ki jagah).
+    pub path: JsonPath,
+    /// `None` = seedha set; warna merge operator (add / max / min / set-append).
+    pub merge: Option<MergeKind>,
+    /// Nayi value / operand.
+    pub value: Datum,
 }
 
 /// Tulna ka operator.
@@ -89,6 +111,28 @@ pub enum Expr {
     Or(Box<Expr>, Box<Expr>),
     /// Ulta.
     Not(Box<Expr>),
+    // Day 54 (aakhir mein: purane Raft log entries ka encoding na badle).
+    /// Nested path ki tulna. Path na ho ya type alag ho to match nahi (error nahi).
+    PathCmp {
+        /// Path (kam se kam do segment).
+        path: JsonPath,
+        /// Operator.
+        op: CmpOp,
+        /// Value.
+        value: Datum,
+    },
+    /// Path par array hai aur usme ye scalar value hai.
+    Contains {
+        /// Path.
+        path: JsonPath,
+        /// Value.
+        value: Datum,
+    },
+    /// Path maujood hai (JSON `null` bhi maujood hai).
+    Exists {
+        /// Path.
+        path: JsonPath,
+    },
 }
 
 /// Read ki consistency.
@@ -251,5 +295,15 @@ pub enum Op {
         filter: Option<Expr>,
         /// Max rows.
         limit: Option<usize>,
+    },
+    // Day 54 (aakhir mein, upar wali wajah se).
+    /// Partial update: JSON ke andar ki jagah badlo. Ek hi transaction mein read-modify-write.
+    Update {
+        /// Table / collection.
+        table: String,
+        /// Assignments, order mein lagte hain.
+        set: Vec<PathAssign>,
+        /// Filter (zaroori).
+        filter: Expr,
     },
 }

@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use wisedb_exec::{ExecLimits, Executor, QueryResult, Session};
 use wisedb_lang::{Consistency, Language, Op, Prepared, PreparedCache};
-use wisedb_model::Datum;
+use wisedb_model::{Datum, PathSeg};
 use wisedb_raft::addr::client_of;
 use wisedb_raft::{ProposeError, RaftNode};
 use wisedb_storage::{Component, Reservation};
@@ -91,6 +91,7 @@ fn is_write(op: &Op) -> bool {
             | Op::Remove { .. }
             | Op::Modify { .. }
             | Op::Merge { .. }
+            | Op::Update { .. }
             | Op::SetConflictMode { .. }
             | Op::PutKv { .. }
     )
@@ -106,6 +107,10 @@ fn op_bytes(op: &Op) -> usize {
             Op::PutKv { key, value } => key.len() + value.len(),
             Op::Modify { set, .. } => set.iter().map(|(n, v)| n.len() + v.mem_bytes()).sum(),
             Op::Merge { set, .. } => set.iter().map(|(n, _, v)| n.len() + v.mem_bytes()).sum(),
+            Op::Update { set, .. } => set
+                .iter()
+                .map(|a| a.path.segs.len() * std::mem::size_of::<PathSeg>() + a.value.mem_bytes())
+                .sum(),
             _ => 0,
         }
 }

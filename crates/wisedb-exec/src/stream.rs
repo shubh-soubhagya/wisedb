@@ -81,6 +81,7 @@ impl Cursor {
         match &self.projection {
             Projection::All => self.names.clone(),
             Projection::Columns(c) => c.clone(),
+            Projection::Paths(p) => p.iter().map(|c| c.name.clone()).collect(),
         }
     }
 

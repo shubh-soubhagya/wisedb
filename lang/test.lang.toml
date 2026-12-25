@@ -8,6 +8,7 @@ statement_end = ";"
 comment = "#"
 star = "kw_all"
 param = "kw_arg"
+path_sep = "."
 
 [operators]
 eq = "=="
@@ -23,6 +24,8 @@ append = "kw_push"
 le = "<="
 ge = ">="
 between = "kw_between"
+contains = "kw_has"
+exists = "kw_present"
 
 [ordering]
 asc = "kw_asc"

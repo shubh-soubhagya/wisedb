@@ -14,8 +14,8 @@ use wisedb_model::{
 use wisedb_storage::WorkMem;
 
 use crate::error::{ExecError, Result};
-use crate::eval::{columns as expr_columns, eq_conjuncts};
-use crate::executor::{coerce, out_columns, row_get, Executor, Rows};
+use crate::eval::{columns as expr_columns, eq_conjuncts, paths as expr_paths};
+use crate::executor::{check_path, coerce, out_columns, row_get, Executor, Rows};
 
 /// Select ka source: kuch padhe bina tay hota hai ki rows kahan se aayengi.
 #[derive(Clone, Debug)]
@@ -298,6 +298,14 @@ impl Executor {
                         column: c,
                     });
                 }
+            }
+        }
+        // nested path sirf JSON column par (document mein har field chalta hai)
+        if let Some(f) = filter {
+            let mut used = Vec::new();
+            expr_paths(f, &mut used);
+            for path in used {
+                check_path(schema, path)?;
             }
         }
         check_order(schema, order)?;

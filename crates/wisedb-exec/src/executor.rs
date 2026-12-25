@@ -4,20 +4,22 @@
 //! Planner `plan.rs` mein hai: pk / index prefix + range, aur ORDER BY index se ya sort se. Poora `Expr` hamesha
 //! candidates par dobara lagta hai, to planner sirf "kitni rows padhni" tay karta hai, "kaun si sahi hain" nahi.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use serde_json::Value;
-use wisedb_lang::{Expr, IndexKind, KeySpec, Op, OrderKey, Projection};
+use wisedb_lang::{Expr, IndexKind, KeySpec, Op, OrderKey, PathAssign, Projection};
 use wisedb_model::{
     ColType, ColumnDef, ConflictMode, DataModel, Datum, Filter, HnswSettings, HybridOptions,
-    HybridStrategy, MergeKind, Metric, ModelDb, ModelTxn, TableSchema, VectorColDef,
+    HybridStrategy, JsonPath, MergeKind, Metric, ModelDb, ModelTxn, PathSeg, TableSchema,
+    VectorColDef, MAX_JSON_DEPTH,
 };
 use wisedb_storage::{Component, MemoryAccountant, MemoryUsage, Reservation, Ts, WorkMem};
 
 use crate::applier::{Applier, LocalApplier, PendingCommit};
 use crate::error::{ExecError, Result};
-use crate::eval::{eval, json_to_datum};
+use crate::eval::{compare, eval, json_to_datum, RowView};
 use crate::plan::{sorted, Plan};
 use crate::session::{QueryResult, Session};
 
@@ -546,6 +548,10 @@ impl Executor {
                 let schema = self.table(txn, &table)?;
                 self.merge(txn, &schema, &set, &filter, work)
             }
+            Op::Update { table, set, filter } => {
+                let schema = self.table(txn, &table)?;
+                self.update(txn, &schema, &set, &filter, work)
+            }
             Op::SetConflictMode { table, mode } => {
                 self.table(txn, &table)?;
                 txn.set_conflict_mode(&table, mode)?;
@@ -816,10 +822,7 @@ impl Executor {
         Ok(Box::new(counted.filter_map(move |item| match item {
             Err(e) => Some(Err(e)),
             Ok((key, row)) => {
-                let keep = {
-                    let get = |c: &str| row_get(schema, &row, c);
-                    eval(f, &get, strict)
-                };
+                let keep = eval(f, &RowRef { schema, row: &row }, strict);
                 match keep {
                     Ok(true) => Some(Ok((key, row))),
                     Ok(false) => None,
@@ -897,10 +900,7 @@ impl Executor {
             };
             let Some(row) = row else { continue };
             let keep = match filter {
-                Some(f) => {
-                    let get = |c: &str| row_get(schema, &row, c);
-                    eval(f, &get, strict)?
-                }
+                Some(f) => eval(f, &RowRef { schema, row: &row }, strict)?,
                 None => true,
             };
             if keep {
@@ -937,10 +937,17 @@ impl Executor {
         filter: &Expr,
         work: &mut WorkMem,
     ) -> Result<QueryResult> {
+        // Document mein top-level field badalna bhi partial update hi hai.
         if schema.model == DataModel::Document {
-            return Err(ExecError::Unsupported(
-                "document modify (poora doc dobara insert karo)".into(),
-            ));
+            let set: Vec<PathAssign> = set
+                .iter()
+                .map(|(name, v)| PathAssign {
+                    path: JsonPath::key(name.clone()),
+                    merge: None,
+                    value: v.clone(),
+                })
+                .collect();
+            return self.update(txn, schema, &set, filter, work);
         }
         let mut changes = Vec::new();
         for (name, v) in set {
@@ -997,10 +1004,17 @@ impl Executor {
         filter: &Expr,
         work: &mut WorkMem,
     ) -> Result<QueryResult> {
+        // Document: JSON bytes par blind merge operator nahi hai, to read-modify-write (conflict check ke saath).
         if schema.model == DataModel::Document {
-            return Err(ExecError::Unsupported(
-                "document modify (poora doc dobara insert karo)".into(),
-            ));
+            let set: Vec<PathAssign> = set
+                .iter()
+                .map(|(name, merge, v)| PathAssign {
+                    path: JsonPath::key(name.clone()),
+                    merge: *merge,
+                    value: v.clone(),
+                })
+                .collect();
+            return self.update(txn, schema, &set, filter, work);
         }
         let mut changes = Vec::new();
         for (name, kind, v) in set {
@@ -1091,6 +1105,62 @@ impl Executor {
                     &pick(&row, &schema.clustering_key),
                     &cells,
                 )?;
+            }
+        }
+        Ok(QueryResult::Affected(n))
+    }
+
+    // ---- Partial update (Day 54). Read-modify-write ek hi transaction mein: row padhi (conflict set / row lock ke saath),
+    // JSON badla, poori row likhi. Do txns ek hi row ke alag paths badlein to ek ko Conflict milta hai, koi update
+    // chupchap nahi khota. Pehle saari nayi rows banti hain, phir likhti hain: beech ki row par error ho to is statement
+    // ka kuch nahi likha jaata.
+    fn update(
+        &self,
+        txn: &mut ModelTxn,
+        schema: &TableSchema,
+        set: &[PathAssign],
+        filter: &Expr,
+        work: &mut WorkMem,
+    ) -> Result<QueryResult> {
+        let targets = targets(schema, set)?;
+        let rows = self.select(txn, schema, Some(filter), &[], None, work)?;
+        let n = rows.len();
+        let mut new_rows = Vec::with_capacity(n);
+        for mut row in rows {
+            for t in &targets {
+                t.apply(&mut row)?;
+            }
+            for t in &targets {
+                if let Datum::Json(v) = &row[t.col] {
+                    if wisedb_model::json_path::json_depth(v) > MAX_JSON_DEPTH {
+                        return Err(ExecError::BadValue(format!(
+                            "JSON bahut gehra (adhiktam {MAX_JSON_DEPTH} level)"
+                        )));
+                    }
+                }
+            }
+            new_rows.push(row);
+        }
+        for row in new_rows {
+            match schema.model {
+                DataModel::Relational => txn.upsert_row(schema, row)?,
+                DataModel::WideColumn => {
+                    let cells: Vec<(&str, Datum)> = targets
+                        .iter()
+                        .map(|t| (schema.columns[t.col].name.as_str(), row[t.col].clone()))
+                        .collect();
+                    txn.put_cells(
+                        schema,
+                        &pick(&row, &schema.partition_key),
+                        &pick(&row, &schema.clustering_key),
+                        &cells,
+                    )?;
+                }
+                // Document row = (id, doc).
+                DataModel::Document => match &row[1] {
+                    Datum::Json(doc) => txn.put_doc(schema, &row[0], doc)?,
+                    _ => return Err(ExecError::BadValue("document JSON nahi hai".into())),
+                },
             }
         }
         Ok(QueryResult::Affected(n))
@@ -1248,6 +1318,258 @@ fn column_indices(schema: &TableSchema, names: &[String]) -> Result<Vec<usize>> 
     Ok(out)
 }
 
+// Ek update target: row ka kaun sa column, uske andar kahan, kya karna hai.
+struct Target<'a> {
+    col: usize,
+    // Column ke andar ka path (khaali = poora column).
+    inner: &'a [PathSeg],
+    merge: Option<MergeKind>,
+    // Poore column wali value (column ke type mein) aur JSON ke andar wali value.
+    value: Datum,
+    json: Value,
+}
+
+impl Target<'_> {
+    fn apply(&self, row: &mut [Datum]) -> Result<()> {
+        // poora column: seedha set ya Day 41 jaisa merge
+        let set_append = self.merge == Some(MergeKind::SetAppend);
+        if self.inner.is_empty() && !set_append {
+            row[self.col] = match self.merge {
+                Some(kind) => wisedb_model::merge::merge_datum(&row[self.col], kind, &self.value),
+                None => self.value.clone(),
+            };
+            return Ok(());
+        }
+        let mut doc = match std::mem::replace(&mut row[self.col], Datum::Null) {
+            Datum::Null => Value::Null,
+            Datum::Json(v) => v,
+            other => {
+                return Err(ExecError::BadValue(format!(
+                    "JSON chahiye tha, {} mila",
+                    other.type_name()
+                )))
+            }
+        };
+        let slot = wisedb_model::json_path::slot_mut(&mut doc, self.inner)?;
+        change(slot, self.merge, &self.json)?;
+        row[self.col] = Datum::Json(doc);
+        Ok(())
+    }
+}
+
+// JSON ke andar ki ek jagah par set / merge. Galat type par saaf error (purana data chupchap overwrite nahi).
+fn change(slot: &mut Value, merge: Option<MergeKind>, value: &Value) -> Result<()> {
+    let bad = |why: &str| Err(ExecError::BadValue(why.to_string()));
+    let Some(kind) = merge else {
+        *slot = value.clone();
+        return Ok(());
+    };
+    match kind {
+        // array mein unique jodo; gayab / null = naya array
+        MergeKind::SetAppend => match slot {
+            Value::Null => *slot = Value::Array(vec![value.clone()]),
+            Value::Array(items) => {
+                if !items.contains(value) {
+                    items.push(value.clone());
+                }
+            }
+            _ => return bad("set-append sirf JSON array par"),
+        },
+        MergeKind::AddInt => {
+            let Some(add) = value.as_i64() else {
+                return bad("add ko poora number chahiye");
+            };
+            match slot {
+                Value::Null => *slot = Value::from(add),
+                other => match other.as_i64() {
+                    Some(old) => *other = Value::from(old.saturating_add(add)),
+                    None => return bad("add sirf integer field par"),
+                },
+            }
+        }
+        MergeKind::Max | MergeKind::Min => {
+            if !(value.is_number() || value.is_string()) {
+                return bad("max / min ko number ya string chahiye");
+            }
+            if slot.is_null() {
+                *slot = value.clone();
+                return Ok(());
+            }
+            let comparable =
+                (slot.is_number() && value.is_number()) || (slot.is_string() && value.is_string());
+            let order = comparable
+                .then(|| compare(&json_to_datum(slot), &json_to_datum(value)))
+                .flatten();
+            let Some(order) = order else {
+                return bad("max / min: field ki kism value se alag hai");
+            };
+            let replace = match kind {
+                MergeKind::Max => order.is_lt(),
+                _ => order.is_gt(),
+            };
+            if replace {
+                *slot = value.clone();
+            }
+        }
+    }
+    Ok(())
+}
+
+// Literal / param ko JSON value mein. Text string hi rehta hai (andar parse nahi): object / array chahiye to JSON param.
+fn to_json(d: &Datum) -> Result<Value> {
+    Ok(match d {
+        Datum::Null => Value::Null,
+        Datum::Bool(b) => Value::from(*b),
+        Datum::Int(i) => Value::from(*i),
+        Datum::Float(f) => serde_json::Number::from_f64(*f)
+            .map(Value::Number)
+            .ok_or_else(|| ExecError::BadValue("NaN / infinity JSON mein nahi".into()))?,
+        Datum::Text(s) => Value::from(s.as_str()),
+        Datum::Json(j) => j.clone(),
+        // `[1,2]` literal f32 vector banta hai: JSON mein chupchap float ban jaata, isliye mana
+        Datum::Bytes(_) | Datum::Vector(_) => {
+            return Err(ExecError::BadValue(format!(
+                "JSON ke andar {} nahi (array ke liye JSON param do)",
+                d.type_name()
+            )))
+        }
+    })
+}
+
+/// Path is table par chal sakta hai? Document: koi bhi. Baaki: pehla segment column, aur andar jaana ho to JSON column.
+pub(crate) fn check_path(schema: &TableSchema, path: &JsonPath) -> Result<usize> {
+    if schema.model == DataModel::Document {
+        return Ok(1);
+    }
+    let i = schema
+        .columns
+        .iter()
+        .position(|c| c.name == path.root())
+        .ok_or_else(|| ExecError::NoSuchColumn {
+            table: schema.name.clone(),
+            column: path.root().to_string(),
+        })?;
+    if !path.rest().is_empty() && schema.columns[i].ty != ColType::Json {
+        return Err(ExecError::BadValue(format!(
+            "`{}` JSON column nahi: uske andar path nahi ho sakta",
+            path.root()
+        )));
+    }
+    Ok(i)
+}
+
+// Update ke assignments ko jaancho aur row ke columns par bithao (row padhne se pehle).
+fn targets<'a>(schema: &TableSchema, set: &'a [PathAssign]) -> Result<Vec<Target<'a>>> {
+    // ek path doosre ke andar ho (`a` aur `a.b`) to matlab order par tikta: mana
+    for (i, a) in set.iter().enumerate() {
+        for b in &set[i + 1..] {
+            let (x, y) = (&a.path.segs, &b.path.segs);
+            if x.len() != y.len() && (x.starts_with(y) || y.starts_with(x)) {
+                return Err(ExecError::BadValue(format!(
+                    "`{}` aur `{}` ek hi statement mein takraate hain",
+                    a.path.root(),
+                    b.path.root()
+                )));
+            }
+        }
+    }
+    set.iter()
+        .map(|a| {
+            if schema.model == DataModel::Document {
+                // `doc.x` = `x`. `id` key hai, aur poora `doc` insert se badalta hai.
+                let inner: &[PathSeg] = match a.path.root() {
+                    "id" => return Err(ExecError::BadValue("`id` badla nahi ja sakta".into())),
+                    "doc" => a.path.rest(),
+                    _ => &a.path.segs,
+                };
+                if inner.is_empty() {
+                    return Err(ExecError::BadValue(
+                        "poora `doc` insert se badlo; yahan andar ka field do".into(),
+                    ));
+                }
+                return Ok(Target {
+                    col: 1,
+                    inner,
+                    merge: a.merge,
+                    value: Datum::Null,
+                    json: to_json(&a.value)?,
+                });
+            }
+            let col = check_path(schema, &a.path)?;
+            let column = &schema.columns[col];
+            if schema.primary_key.contains(&col)
+                || schema.partition_key.contains(&col)
+                || schema.clustering_key.contains(&col)
+            {
+                return Err(ExecError::BadValue(format!(
+                    "key column `{}` badla nahi ja sakta",
+                    column.name
+                )));
+            }
+            let inner = a.path.rest();
+            let set_append = a.merge == Some(MergeKind::SetAppend);
+            // poore column wali value column ke type mein (set-append ka operand array ka element hai)
+            let value = match inner.is_empty() && !set_append {
+                true => coerce(column, a.value.clone())?,
+                false => Datum::Null,
+            };
+            let json = match inner.is_empty() && !set_append {
+                true => Value::Null,
+                false => to_json(&a.value)?,
+            };
+            if let (true, Some(kind)) = (inner.is_empty(), a.merge) {
+                let operand = if set_append { &a.value } else { &value };
+                wisedb_model::merge::check_merge(schema, col, kind, operand)?;
+            }
+            Ok(Target {
+                col,
+                inner,
+                merge: a.merge,
+                value,
+                json,
+            })
+        })
+        .collect()
+}
+
+// Filter ke liye ek row ka view.
+pub(crate) struct RowRef<'a> {
+    pub(crate) schema: &'a TableSchema,
+    pub(crate) row: &'a [Datum],
+}
+
+impl RowView for RowRef<'_> {
+    fn column(&self, col: &str) -> Result<Option<Datum>> {
+        row_get(self.schema, self.row, col)
+    }
+    fn path(&self, path: &JsonPath) -> Option<Cow<'_, Value>> {
+        row_path(self.schema, self.row, path)
+    }
+}
+
+// Row mein path ki value. JSON data borrow hota hai; scalar column ho to chhoti copy.
+fn row_path<'a>(schema: &TableSchema, row: &'a [Datum], path: &JsonPath) -> Option<Cow<'a, Value>> {
+    let (datum, segs): (&'a Datum, &[PathSeg]) = if schema.model == DataModel::Document {
+        match path.root() {
+            "id" => (&row[0], path.rest()),
+            "doc" => (&row[1], path.rest()),
+            _ => (&row[1], &path.segs),
+        }
+    } else {
+        let i = schema.columns.iter().position(|c| c.name == path.root())?;
+        (&row[i], path.rest())
+    };
+    match datum {
+        Datum::Json(v) => wisedb_model::json_path::resolve_segs(v, segs).map(Cow::Borrowed),
+        // SQL NULL column = kuch maujood nahi; scalar column ke andar bhi kuch nahi
+        Datum::Null => None,
+        _ if !segs.is_empty() => None,
+        // bytes / vector: maujood hain (exists), par array ki tarah nahi dekhe jaate
+        Datum::Bytes(_) | Datum::Vector(_) => Some(Cow::Owned(Value::Bool(true))),
+        other => to_json(other).ok().map(Cow::Owned),
+    }
+}
+
 // Row se column ki value. Document mein anjaan field = `None` (match nahi), baaki mein pehle hi validate ho chuka.
 pub(crate) fn row_get(schema: &TableSchema, row: &[Datum], col: &str) -> Result<Option<Datum>> {
     if schema.model == DataModel::Document {
@@ -1316,6 +1638,31 @@ pub(crate) fn project(
                 out.push(r);
             }
             Ok((cols.clone(), out))
+        }
+        Projection::Paths(items) => {
+            // rows na bhi hon to galat column / path pakda jaaye
+            for c in items {
+                check_path(schema, &c.path)?;
+            }
+            let out = rows
+                .iter()
+                .map(|row| {
+                    items
+                        .iter()
+                        .map(|c| match c.path.as_column() {
+                            // seedha column apne type mein hi (vector / bytes waise ke waise)
+                            Some(name) => match names.iter().position(|n| n == name) {
+                                Some(i) => Ok(row[i].clone()),
+                                None => Ok(row_get(schema, row, name)?.unwrap_or(Datum::Null)),
+                            },
+                            // gayab path = Null
+                            None => Ok(row_path(schema, row, &c.path)
+                                .map_or(Datum::Null, |v| json_to_datum(&v))),
+                        })
+                        .collect::<Result<Vec<_>>>()
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok((items.iter().map(|c| c.name.clone()).collect(), out))
         }
     }
 }

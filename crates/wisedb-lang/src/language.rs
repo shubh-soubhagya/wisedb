@@ -23,6 +23,8 @@ struct RawMeta {
     comment: Option<String>,
     star: Option<String>,
     param: Option<String>,
+    // Day 54: nested path ka separator (na ho to sirf `[index]` wale paths).
+    path_sep: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -43,6 +45,9 @@ struct RawOperators {
     le: Option<String>,
     ge: Option<String>,
     between: Option<String>,
+    // Day 54: JSON operators, optional (purani language files ke liye).
+    contains: Option<String>,
+    exists: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -284,6 +289,10 @@ pub struct Operators {
     pub ge: Option<Vec<Tok>>,
     /// `col between a <and> b`.
     pub between: Option<Vec<Tok>>,
+    /// `path <contains> value`: array mein value hai (Day 54).
+    pub contains: Option<Vec<Tok>>,
+    /// `path <exists>`: path maujood hai (Day 54).
+    pub exists: Option<Vec<Tok>>,
     /// Assignment mein merge operators (jo language mein diye hain).
     pub merges: Vec<(Vec<Tok>, MergeKind)>,
 }
@@ -341,6 +350,10 @@ pub struct Language {
     pub star: Option<Vec<Tok>>,
     /// Prepared statement mein value ki jagah likha jaane wala token (`[meta] param`; na ho to params nahi).
     pub param: Option<Tok>,
+    /// Nested path ka separator (`[meta] path_sep`, Day 54).
+    pub path_sep: Option<Tok>,
+    /// Separator jaisa likha gaya (result column ke naam ke liye).
+    pub path_sep_text: String,
     /// Ascending ka word (`[ordering] asc`).
     pub asc: Option<Vec<Tok>>,
     /// Descending ka word.
@@ -399,6 +412,7 @@ impl Language {
         all.extend([m.statement_end.clone()]);
         all.extend(m.star.clone());
         all.extend(m.param.clone());
+        all.extend(m.path_sep.clone());
         let o = &raw.operators;
         all.extend([
             o.eq.clone(),
@@ -411,6 +425,8 @@ impl Language {
         all.extend(o.le.clone());
         all.extend(o.ge.clone());
         all.extend(o.between.clone());
+        all.extend(o.contains.clone());
+        all.extend(o.exists.clone());
         if let Some(d) = &raw.ordering {
             all.extend([d.asc.clone(), d.desc.clone()]);
         }
@@ -521,6 +537,8 @@ impl Language {
             le: opt(&o.le, "operators.le")?,
             ge: opt(&o.ge, "operators.ge")?,
             between: opt(&o.between, "operators.between")?,
+            contains: opt(&o.contains, "operators.contains")?,
+            exists: opt(&o.exists, "operators.exists")?,
         };
         let literals = Literals {
             true_: toks(&l.true_, "literals.true")?,
@@ -549,6 +567,25 @@ impl Language {
                 let v = toks(s, "meta.param")?;
                 if v.len() != 1 {
                     return Err(invalid("meta.param ek hi token hona chahiye".into()));
+                }
+                Some(v[0].clone())
+            }
+        };
+
+        // Path separator: ek token, aur brackets / comma / statement ant se alag (warna path ka ant pata na chale).
+        let path_sep = match m.path_sep.as_deref() {
+            None => None,
+            Some(s) => {
+                let v = toks(s, "meta.path_sep")?;
+                let clash = |t: &Tok| {
+                    matches!(t, Tok::Sym(s) if ["(", ")", ",", "[", "]"].contains(&s.as_str()))
+                        || *t == statement_end
+                };
+                if v.len() != 1 || clash(&v[0]) {
+                    return Err(invalid(
+                        "meta.path_sep ek token ho, aur ( ) , [ ] ya statement ke ant jaisa na ho"
+                            .into(),
+                    ));
                 }
                 Some(v[0].clone())
             }
@@ -729,6 +766,8 @@ impl Language {
             types,
             star,
             param,
+            path_sep,
+            path_sep_text: m.path_sep.as_deref().unwrap_or_default().trim().to_string(),
             asc,
             desc,
             commands,
@@ -810,13 +849,22 @@ impl Language {
         ] {
             all.extend(v.iter().cloned());
         }
-        for v in [&o.le, &o.ge, &o.between, &self.asc, &self.desc] {
+        for v in [
+            &o.le,
+            &o.ge,
+            &o.between,
+            &o.contains,
+            &o.exists,
+            &self.asc,
+            &self.desc,
+        ] {
             all.extend(v.iter().flatten().cloned());
         }
         for (t, _) in &o.merges {
             all.extend(t.iter().cloned());
         }
         all.extend(self.star.iter().flatten().cloned());
+        all.extend(self.path_sep.iter().cloned());
         all
     }
 
