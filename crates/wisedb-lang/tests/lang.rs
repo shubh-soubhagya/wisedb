@@ -28,6 +28,7 @@ fn every_op_type_parses() {
         )
         .unwrap(),
         Op::CreateTable {
+            default_ttl: None,
             compaction: None,
             durability: None,
             name: "users".into(),
@@ -122,6 +123,7 @@ fn every_op_type_parses() {
     assert_eq!(
         l.parse("kw_put users ( id, name, ok ) kw_rows ( 1, 'a b', kw_yes ), ( -2, \"c\\\"d\", kw_nil )").unwrap(),
         Op::Insert {
+            ttl: None,
             table: "users".into(),
             cols: vec!["id".into(), "name".into(), "ok".into()],
             rows: vec![
@@ -942,4 +944,40 @@ fn create_table_takes_a_compaction_strategy() {
     ] {
         assert!(lang.parse(bad).is_err(), "{bad}");
     }
+}
+
+// Day 51: TTL slot insert aur table banane par; 0 / negative mana; purane Raft log ke op (bina field) khulte hain.
+#[test]
+fn ttl_slot_parses_on_insert_and_create() {
+    let l = test_lang();
+    let ttl = |text: &str| match l.parse(text).unwrap() {
+        Op::Insert { ttl, .. } => ttl,
+        Op::CreateTable { default_ttl, .. } => default_ttl,
+        other => panic!("{other:?}"),
+    };
+    for (base, want) in [
+        ("kw_put t ( a ) kw_rows ( 1 )", None),
+        ("kw_put t ( a ) kw_rows ( 1 ) kw_ttl 30", Some(30)),
+        (
+            "kw_make kw_tbl t ( a t_int ) kw_key ( a ) kw_ttl 60",
+            Some(60),
+        ),
+        ("kw_make kw_doc d kw_ttl 60", Some(60)),
+    ] {
+        assert_eq!(ttl(base), want, "{base}");
+    }
+    for bad in [
+        "kw_put t ( a ) kw_rows ( 1 ) kw_ttl 0",
+        "kw_put t ( a ) kw_rows ( 1 ) kw_ttl -5",
+        "kw_put t ( a ) kw_rows ( 1 ) kw_ttl",
+        "kw_make kw_doc d kw_ttl 0",
+    ] {
+        assert!(l.parse(bad).is_err(), "{bad}");
+    }
+    let mut old = serde_json::to_value(l.parse("kw_put t ( a ) kw_rows ( 1 )").unwrap()).unwrap();
+    old["Insert"].as_object_mut().unwrap().remove("ttl");
+    assert!(matches!(
+        serde_json::from_value::<Op>(old).unwrap(),
+        Op::Insert { ttl: None, .. }
+    ));
 }

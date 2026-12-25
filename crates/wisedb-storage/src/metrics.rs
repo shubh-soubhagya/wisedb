@@ -5,6 +5,11 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// `tombstones_skipped_per_scan` histogram ke buckets ki ginti.
+pub const SCAN_SKIP_BUCKETS: usize = 5;
+/// Har bucket ki upar wali seema (shaamil); aakhri bucket ki koi seema nahi.
+pub const SCAN_SKIP_BOUNDS: [u64; SCAN_SKIP_BUCKETS - 1] = [0, 10, 100, 1000];
+
 /// Live counters (andar ke).
 #[derive(Debug, Default)]
 pub(crate) struct Metrics {
@@ -31,6 +36,11 @@ pub(crate) struct Metrics {
     pub manifest_rewrites: AtomicU64,
     pub strict_writes: AtomicU64,
     pub async_writes: AtomicU64,
+    pub expired_dropped: AtomicU64,
+    pub expired_files_dropped: AtomicU64,
+    pub tombstone_compactions: AtomicU64,
+    pub tombstones_skipped: AtomicU64,
+    pub scan_skips: [AtomicU64; SCAN_SKIP_BUCKETS],
 }
 
 impl Metrics {
@@ -41,6 +51,13 @@ impl Metrics {
 
     pub(crate) fn add(counter: &AtomicU64, n: u64) {
         counter.fetch_add(n, Ordering::Relaxed);
+    }
+
+    // Ek MVCC scan ne `n` deleted / expired keys laanghi.
+    pub(crate) fn record_scan_skips(&self, n: u64) {
+        let bucket = SCAN_SKIP_BOUNDS.partition_point(|&bound| bound < n);
+        Self::inc(&self.scan_skips[bucket]);
+        Self::add(&self.tombstones_skipped, n);
     }
 
     fn load(counter: &AtomicU64) -> u64 {
@@ -80,6 +97,11 @@ impl Metrics {
             async_writes: Self::load(&self.async_writes),
             async_lag_ms: 0,
             async_lag_max_ms: 0,
+            expired_dropped: Self::load(&self.expired_dropped),
+            expired_files_dropped: Self::load(&self.expired_files_dropped),
+            tombstone_compactions: Self::load(&self.tombstone_compactions),
+            tombstones_skipped: Self::load(&self.tombstones_skipped),
+            tombstones_skipped_per_scan: std::array::from_fn(|i| Self::load(&self.scan_skips[i])),
         }
     }
 }
@@ -147,6 +169,16 @@ pub struct MetricsSnapshot {
     pub async_lag_ms: u64,
     /// Ab tak ka sabse bada "Async append se fsync tak" ka waqt (ms).
     pub async_lag_max_ms: u64,
+    /// Compaction ne kitni expired (TTL) entries hataayi / tombstone banayi (file drop wali samet).
+    pub expired_dropped: u64,
+    /// Kitni poori-expired SSTable files bina padhe hataayi gayi.
+    pub expired_files_dropped: u64,
+    /// Tombstone ratio ki wajah se kitni compactions chali.
+    pub tombstone_compactions: u64,
+    /// MVCC scans ne kul kitni deleted / expired keys laanghi.
+    pub tombstones_skipped: u64,
+    /// Har scan ki laanghi keys ka histogram: `0`, `<=10`, `<=100`, `<=1000`, `>1000` (dekho [`SCAN_SKIP_BOUNDS`]).
+    pub tombstones_skipped_per_scan: [u64; SCAN_SKIP_BUCKETS],
 }
 
 impl std::fmt::Display for MetricsSnapshot {
@@ -159,7 +191,8 @@ impl std::fmt::Display for MetricsSnapshot {
              cache_insert_retries={} group_syncs={} write_slowdowns={} write_stops={} stall_micros={} \
              checkpoint_rotations={} compaction_bytes={} compaction_throttle_micros={} manifest_rewrites={} \
              strict_writes={} async_writes={} async_lag_ms={} async_lag_max_ms={} flush_bytes_written={} \
-             compaction_bytes_written={} trivial_moves={}",
+             compaction_bytes_written={} trivial_moves={} expired_dropped={} expired_files_dropped={} \
+             tombstone_compactions={} tombstones_skipped={} tombstones_skipped_per_scan={:?}",
             self.puts,
             self.deletes,
             self.batches,
@@ -190,6 +223,11 @@ impl std::fmt::Display for MetricsSnapshot {
             self.flush_bytes_written,
             self.compaction_bytes_written,
             self.trivial_moves,
+            self.expired_dropped,
+            self.expired_files_dropped,
+            self.tombstone_compactions,
+            self.tombstones_skipped,
+            self.tombstones_skipped_per_scan,
         )
     }
 }

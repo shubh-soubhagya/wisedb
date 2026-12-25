@@ -25,11 +25,18 @@
 //!
 //! Lambi chain read ko mehenga na kare isliye likhte waqt [`MAX_SUCCESSIVE_MERGES`] par poori value (Put) likh di jaati hai.
 //!
+//! # TTL version (Day 51, format version 1)
+//! `[3][1][expire_at u64 LE][value]`: aam Put, bas `expire_at` (unix seconds) se aage "hai hi nahi" (neeche ka purana
+//! version wapas **nahi** dikhta). Waqt padhne wala batata hai (`get_at_time`), taaki ek transaction ko poori umar ek hi
+//! "abhi" dikhe aur Raft ke saare nodes wahi faisla lein. Compaction expired value ko tombstone banati hai, par sirf
+//! [`MvccDb`] ke expiry horizon tak: `min(ghadi, sabse purane chalte transaction ka waqt, ceiling)`.
+//!
 //! # Seemayein
 //! Purane versions abhi kabhi nahi hatte (compaction version-unaware hai). Garbage collection Day 11 mein, watermark ke saath.
 
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 
 use bytes::Bytes;
 
@@ -38,8 +45,9 @@ use crate::db::Db;
 use crate::engine::{Engine, ScanIter, Value};
 use crate::error::{Result, StorageError};
 use crate::family::CompactionStrategy;
-use crate::filter::{CompactionFilter, CompactionSession};
+use crate::filter::{CompactionFilter, CompactionSession, EntryClass};
 use crate::memtable::Entry;
+use crate::metrics::Metrics;
 use crate::wal::Durability;
 
 /// Ek logical timestamp. Bada ts = baad ka. Koi bhi `u64` valid hai.
@@ -54,6 +62,14 @@ const TAG_PUT: u8 = 1;
 const TAG_MERGE: u8 = 2;
 /// Merge version ke andar ka format version.
 const MERGE_FORMAT: u8 = 1;
+/// Value ka tag: TTL wali value (Day 51).
+const TAG_TTL: u8 = 3;
+/// TTL version ke andar ka format version.
+const TTL_FORMAT: u8 = 1;
+/// TTL header: tag + format + expire_at.
+const TTL_HEADER: usize = 10;
+/// Ek scan itne se zyada deleted / expired keys lange to warning.
+const TOMBSTONE_WARN: u64 = 1000;
 /// Ek key par itne lagataar merge versions ke baad agla write operand ki jagah poori (folded) value likhta hai, taaki
 /// read kabhi isse zyada versions na chale.
 pub const MAX_SUCCESSIVE_MERGES: usize = 16;
@@ -64,6 +80,49 @@ pub const MAX_SUCCESSIVE_MERGES: usize = 16;
 pub trait MergeOperator: Send + Sync {
     /// `base` par `operand` lagakar nayi value.
     fn apply(&self, base: &[u8], operand: &[u8]) -> Result<Vec<u8>>;
+}
+
+/// Wall clock (unix seconds). Tests nakli ghadi dete hain.
+pub type ExpiryClock = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+// Asli ghadi. 1970 se pehle ho to 0 (tab kuch expire nahi hota).
+fn wall_clock() -> ExpiryClock {
+    Arc::new(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs())
+    })
+}
+
+// TTL ka saanjha waqt: ghadi, chalte transactions ke "abhi" (pins), aur upar ki seema (Raft).
+struct Expiry {
+    clock: RwLock<ExpiryClock>,
+    // Pin kiya hua waqt -> kitne transactions.
+    pins: Mutex<BTreeMap<u64, usize>>,
+    // Horizon isse aage nahi jaata (default koi seema nahi).
+    ceiling: AtomicU64,
+}
+
+impl Expiry {
+    fn now(&self) -> u64 {
+        let clock = self.clock.read().unwrap_or_else(PoisonError::into_inner);
+        clock()
+    }
+
+    // Compaction is waqt tak expire hua data hata sakti hai. Pins ke lock ke andar ghadi padhte hain, taaki beech mein
+    // koi transaction purane "abhi" ke saath na ghus jaaye.
+    fn horizon(&self) -> u64 {
+        let pins = self.pins.lock().unwrap_or_else(PoisonError::into_inner);
+        let oldest = pins.keys().next().copied().unwrap_or(u64::MAX);
+        self.now()
+            .min(oldest)
+            .min(self.ceiling.load(Ordering::SeqCst))
+    }
+}
+
+// `expire_at` (0 = kabhi nahi) `now` par beet chuka?
+fn expired(expire_at: u64, now: u64) -> bool {
+    expire_at != 0 && expire_at <= now
 }
 
 // Registered operator (na ho to merge padhna error).
@@ -175,10 +234,37 @@ fn encode_put(value: &[u8]) -> Bytes {
     Bytes::from(out)
 }
 
-// Value ko `Some(value)` (Put) ya `None` (Delete) mein kholo.
-fn decode_value(stored: &Bytes) -> Result<Option<Value>> {
+// `expire_at` 0 ho to aam Put (purana format hi), warna TTL version.
+fn encode_put_expiring(value: &[u8], expire_at: u64) -> Bytes {
+    if expire_at == 0 {
+        return encode_put(value);
+    }
+    let mut out = Vec::with_capacity(value.len() + TTL_HEADER);
+    out.extend_from_slice(&[TAG_TTL, TTL_FORMAT]);
+    out.extend_from_slice(&expire_at.to_le_bytes());
+    out.extend_from_slice(value);
+    Bytes::from(out)
+}
+
+// TTL version ka `expire_at`; baaki kisi bhi value ke liye 0.
+fn expire_of(stored: &[u8]) -> u64 {
+    match stored {
+        [TAG_TTL, TTL_FORMAT, rest @ ..] if rest.len() >= 8 => {
+            let mut raw = [0u8; 8];
+            raw.copy_from_slice(&rest[..8]);
+            u64::from_le_bytes(raw)
+        }
+        _ => 0,
+    }
+}
+
+// Value ko `Some((value, expire_at))` (Put) ya `None` (Delete) mein kholo. Expiry yahan **nahi** dekhte.
+fn decode_value(stored: &Bytes) -> Result<Option<(Value, u64)>> {
     match stored.first() {
-        Some(&TAG_PUT) => Ok(Some(stored.slice(1..))),
+        Some(&TAG_PUT) => Ok(Some((stored.slice(1..), 0))),
+        Some(&TAG_TTL) if stored.len() >= TTL_HEADER && stored[1] == TTL_FORMAT => {
+            Ok(Some((stored.slice(TTL_HEADER..), expire_of(stored))))
+        }
         Some(&TAG_DELETE) if stored.len() == 1 => Ok(None),
         _ => Err(StorageError::Corruption(
             "mvcc value ka tag galat hai".into(),
@@ -237,7 +323,8 @@ fn fold(merger: &Merger, base: Value, versions: &[Vec<Bytes>]) -> Result<Value> 
 // Ek key ki `ts` par dikhti chain: merge versions (naye pehle) aur unke neeche ka base.
 struct Chain {
     merges: Vec<Vec<Bytes>>,
-    base: Option<Value>,
+    // (value, expire_at): expiry ka faisla caller ka.
+    base: Option<(Value, u64)>,
 }
 
 /// `Db` ke upar multi-version layer.
@@ -248,6 +335,8 @@ pub struct MvccDb {
     watermark: Arc<AtomicU64>,
     // Merge operator (compaction filter ke saath shared; baad mein register hota hai).
     merger: Merger,
+    // TTL ka waqt (compaction filter ke saath shared).
+    expiry: Arc<Expiry>,
 }
 
 impl std::fmt::Debug for MvccDb {
@@ -261,16 +350,77 @@ impl MvccDb {
     pub fn new(db: Db) -> Self {
         let watermark = Arc::new(AtomicU64::new(0));
         let merger: Merger = Arc::default();
+        let expiry = Arc::new(Expiry {
+            clock: RwLock::new(wall_clock()),
+            pins: Mutex::default(),
+            ceiling: AtomicU64::new(u64::MAX),
+        });
         // Compaction ko MVCC ka niyam sikhao.
         db.set_compaction_filter(Arc::new(MvccGc {
             watermark: Arc::clone(&watermark),
             merger: Arc::clone(&merger),
+            expiry: Arc::clone(&expiry),
         }));
         Self {
             db,
             watermark,
             merger,
+            expiry,
         }
+    }
+
+    /// TTL ki ghadi badlo (tests: nakli ghadi).
+    pub fn set_clock(&self, clock: ExpiryClock) {
+        *self
+            .expiry
+            .clock
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = clock;
+    }
+
+    /// TTL ki ghadi ka abhi (unix seconds).
+    pub fn now(&self) -> u64 {
+        self.expiry.now()
+    }
+
+    /// Ek transaction ka "abhi" pakdo (`None` = ghadi se). Jab tak [`MvccDb::unpin_time`] na ho, compaction is waqt par
+    /// zinda data nahi hataati.
+    pub fn pin_time(&self, at: Option<u64>) -> u64 {
+        let mut pins = self
+            .expiry
+            .pins
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        // Ghadi lock ke andar: horizon() bhi isi lock mein padhta hai.
+        let now = at.unwrap_or_else(|| self.expiry.now());
+        *pins.entry(now).or_insert(0) += 1;
+        now
+    }
+
+    /// [`MvccDb::pin_time`] wala waqt chhodo.
+    pub fn unpin_time(&self, at: u64) {
+        let mut pins = self
+            .expiry
+            .pins
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = pins.get_mut(&at) {
+            *count -= 1;
+            if *count == 0 {
+                pins.remove(&at);
+            }
+        }
+    }
+
+    /// Compaction is waqt se aage ka expired data na hataaye. Raft node yahan aakhri apply hui entry ka waqt rakhta hai:
+    /// peeche chal rahe node ko aage aane wali entry ke liye data chahiye ho sakta hai.
+    pub fn set_expiry_ceiling(&self, at: u64) {
+        self.expiry.ceiling.store(at, Ordering::SeqCst);
+    }
+
+    /// Abhi ki expiry seema (`set_expiry_ceiling`); monitoring/tests.
+    pub fn expiry_ceiling(&self) -> u64 {
+        self.expiry.ceiling.load(Ordering::SeqCst)
     }
 
     /// Merge operator register karo (ek hi baar asar; dobara bulana chup-chaap ignore). Jab tak na ho, merge versions
@@ -315,16 +465,31 @@ impl MvccDb {
         commit_ts: Ts,
         durability: Durability,
     ) -> Result<u64> {
-        let mut out = versioned(&batch, commit_ts);
+        self.write_commit_deferred(batch, &HashMap::new(), merges, commit_ts, durability)
+    }
+
+    /// `write_merge_batch_deferred`, TTL ke saath: `expiries` = put wali key -> `expire_at` (unix seconds).
+    pub fn write_commit_deferred(
+        &self,
+        batch: WriteBatch,
+        expiries: &HashMap<Bytes, u64>,
+        merges: &[(Bytes, Vec<Bytes>)],
+        commit_ts: Ts,
+        durability: Durability,
+    ) -> Result<u64> {
+        let mut out = versioned(&batch, expiries, commit_ts);
         for (key, operands) in merges {
             let chain = self.chain(key, Ts(commit_ts.0.saturating_sub(1)))?;
             // Base hi nahi (row delete ho chuki): merge ka koi asar nahi, kuch likhne ki zaroorat nahi.
-            let Some(base) = chain.base else { continue };
+            // Expiry yahan nahi dekhte (ghadi par tika faisla write mein nahi): base ki expiry naye Put par bani rehti hai.
+            let Some((base, expire_at)) = chain.base else {
+                continue;
+            };
             let stored = if chain.merges.len() + 1 >= MAX_SUCCESSIVE_MERGES {
                 // Chain lambi ho gayi: poori value likho taaki agle reads chhote rahein.
                 let value = fold(&self.merger, base, &chain.merges)?;
                 let value = self.apply_merge(value, operands)?;
-                encode_put(&value)
+                encode_put_expiring(&value, expire_at)
             } else {
                 encode_merge(operands)?
             };
@@ -399,17 +564,57 @@ impl MvccDb {
             return Ok(0);
         }
         self.db
-            .write_batch_deferred_with(versioned(&batch, commit_ts), durability)
+            .write_batch_deferred_with(versioned(&batch, &HashMap::new(), commit_ts), durability)
+    }
+
+    /// `key` ki `read_ts` par dikhti value aur uski `expire_at` (0 = kabhi nahi), jab "abhi" `now` ho.
+    pub fn get_at_time(&self, key: &[u8], read_ts: Ts, now: u64) -> Result<Option<(Value, u64)>> {
+        // `ts <= read_ts` wala sabse naya version; wo merge ho to neeche base tak jaakar fold.
+        let chain = self.chain(key, read_ts)?;
+        match chain.base {
+            // Expired base = row hai hi nahi (merges bhi bekaar; purana version wapas nahi).
+            Some((_, expire_at)) if expired(expire_at, now) => Ok(None),
+            Some((base, expire_at)) if !chain.merges.is_empty() => {
+                Ok(Some((fold(&self.merger, base, &chain.merges)?, expire_at)))
+            }
+            // Merge nahi tha, ya base nahi (tab merge bekaar).
+            base => Ok(base),
+        }
+    }
+
+    /// [`MvccEngine::scan_at`], par TTL `now` par dekha jaata hai.
+    pub fn scan_at_time(
+        &self,
+        start: &[u8],
+        end: &[u8],
+        read_ts: Ts,
+        now: u64,
+    ) -> Result<ScanIter<'_>> {
+        let inner = self.db.scan(&range_bound(start), &range_bound(end))?;
+        Ok(Box::new(VisibleScan {
+            inner,
+            read_ts,
+            now,
+            skipped: 0,
+            metrics: self.db.metrics_handle(),
+            resolved: None,
+            merger: Arc::clone(&self.merger),
+            merging: None,
+        }))
     }
 }
 
 // Har op ek version ban jaata hai (key + ts); saare ek Db batch mein, to WAL ka ek record: atomic.
-fn versioned(batch: &WriteBatch, commit_ts: Ts) -> WriteBatch {
+fn versioned(batch: &WriteBatch, expiries: &HashMap<Bytes, u64>, commit_ts: Ts) -> WriteBatch {
     let mut out = WriteBatch::new();
     for op in batch.iter() {
         match op {
             BatchOp::Put { key, value } => {
-                out.put(Bytes::from(encode_key(key, commit_ts)), encode_put(value));
+                let expire_at = expiries.get(key).copied().unwrap_or(0);
+                out.put(
+                    Bytes::from(encode_key(key, commit_ts)),
+                    encode_put_expiring(value, expire_at),
+                );
             }
             BatchOp::Delete { key } => {
                 out.put(
@@ -424,33 +629,21 @@ fn versioned(batch: &WriteBatch, commit_ts: Ts) -> WriteBatch {
 
 impl MvccEngine for MvccDb {
     fn get_at(&self, key: &[u8], read_ts: Ts) -> Result<Option<Value>> {
-        // `ts <= read_ts` wala sabse naya version; wo merge ho to neeche base tak jaakar fold.
-        let chain = self.chain(key, read_ts)?;
-        match chain.base {
-            Some(base) if !chain.merges.is_empty() => {
-                Ok(Some(fold(&self.merger, base, &chain.merges)?))
-            }
-            // Merge nahi tha, ya base nahi (tab merge bekaar).
-            base => Ok(base),
-        }
+        Ok(self
+            .get_at_time(key, read_ts, self.now())?
+            .map(|(value, _)| value))
     }
 
     fn scan_at(&self, start: &[u8], end: &[u8], read_ts: Ts) -> Result<ScanIter<'_>> {
-        let inner = self.db.scan(&range_bound(start), &range_bound(end))?;
-        Ok(Box::new(VisibleScan {
-            inner,
-            read_ts,
-            resolved: None,
-            merger: Arc::clone(&self.merger),
-            merging: None,
-        }))
+        self.scan_at_time(start, end, read_ts, self.now())
     }
 
     fn write_batch_at(&self, batch: WriteBatch, commit_ts: Ts) -> Result<()> {
         if batch.is_empty() {
             return Ok(());
         }
-        self.db.write_batch(versioned(&batch, commit_ts))
+        self.db
+            .write_batch(versioned(&batch, &HashMap::new(), commit_ts))
     }
 }
 
@@ -458,6 +651,7 @@ impl MvccEngine for MvccDb {
 struct MvccGc {
     watermark: Arc<AtomicU64>,
     merger: Merger,
+    expiry: Arc<Expiry>,
 }
 
 impl CompactionFilter for MvccGc {
@@ -484,7 +678,24 @@ impl CompactionFilter for MvccGc {
             merger: Arc::clone(&self.merger),
             pending: None,
             bottommost: true,
+            horizon: self.expiry.horizon(),
+            expired_dropped: 0,
         })
+    }
+
+    fn classify(&self, _key: &[u8], entry: &Entry) -> EntryClass {
+        match entry {
+            Entry::Delete => EntryClass::of(entry),
+            // MVCC ka delete bhi ek `Put` hai: tag se pehchaano.
+            Entry::Put(stored) => EntryClass {
+                tombstone: matches!(stored.first(), Some(&TAG_DELETE)),
+                expire_at: expire_of(stored),
+            },
+        }
+    }
+
+    fn expiry_horizon(&self) -> u64 {
+        self.expiry.horizon()
     }
 }
 
@@ -501,6 +712,9 @@ struct GcSession {
     // Abhi wali user key ka data output level ke neeche ho hi nahi sakta (Day 47). Tabhi tombstone ya bina base ke
     // merge operand hataye ja sakte hain.
     bottommost: bool,
+    // Is waqt tak expire hua data kisi reader ko nahi dikhega (compaction shuru hone par ek baar).
+    horizon: u64,
+    expired_dropped: u64,
 }
 
 // Watermark par/neeche ka merge jo abhi base dhoondh raha hai.
@@ -545,6 +759,15 @@ impl CompactionSession for GcSession {
     }
 
     fn process(&mut self, key: &[u8], entry: Entry, out: &mut Vec<(Bytes, Entry)>) -> Result<()> {
+        // Expired TTL value = usi ts ka delete. Har reader ke liye dono ek jaise hain, to watermark ka intezaar nahi;
+        // neeche ka purana version hataane / tombstone rakhne ka faisla aam tombstone wale niyam karte hain.
+        let entry = match entry {
+            Entry::Put(stored) if expired(expire_of(&stored), self.horizon) => {
+                self.expired_dropped += 1;
+                Entry::Put(Bytes::from_static(&[TAG_DELETE]))
+            }
+            other => other,
+        };
         let (user, ts) = decode_key(key)?;
         let same = self.current_key.as_deref() == Some(&user[..]);
         if !same {
@@ -566,7 +789,7 @@ impl CompactionSession for GcSession {
                 return Ok(());
             }
             match stored.map(decode_value).transpose()?.flatten() {
-                Some(base) => {
+                Some((base, expire_at)) => {
                     let merges = pending
                         .held
                         .iter()
@@ -574,7 +797,8 @@ impl CompactionSession for GcSession {
                         .collect::<Result<Vec<_>>>()?;
                     let value = fold(&self.merger, base, &merges)?;
                     if let Some((newest, _)) = pending.held.into_iter().next() {
-                        out.push((newest, Entry::Put(encode_put(&value))));
+                        // Fold ke baad bhi row usi waqt expire ho.
+                        out.push((newest, Entry::Put(encode_put_expiring(&value, expire_at))));
                     }
                 }
                 // Base tombstone: operands ka koi asar nahi. Par neeche purani value ho sakti hai to tombstone rahe.
@@ -606,6 +830,10 @@ impl CompactionSession for GcSession {
             out.push((Bytes::copy_from_slice(key), entry));
         }
         Ok(())
+    }
+
+    fn expired_dropped(&self) -> u64 {
+        self.expired_dropped
     }
 
     fn finish(&mut self, out: &mut Vec<(Bytes, Entry)>) -> Result<()> {
@@ -645,11 +873,29 @@ impl CompactionSession for GcSession {
 struct VisibleScan<'a> {
     inner: ScanIter<'a>,
     read_ts: Ts,
+    // TTL ke liye "abhi".
+    now: u64,
+    // Is scan ne kitni deleted / expired keys laanghi.
+    skipped: u64,
+    metrics: Arc<Metrics>,
     // Jis user key ka visible version mil chuka (value ho ya tombstone), uske baaki versions skip.
     resolved: Option<Vec<u8>>,
     merger: Merger,
     // Visible version merge tha: is user key ka base abhi dhoondh rahe hain (operands naye pehle).
     merging: Option<(Vec<u8>, Vec<Vec<Bytes>>)>,
+}
+
+impl Drop for VisibleScan<'_> {
+    // Scan khatam (ya beech mein chhoda): laanghi gayi keys histogram mein, bahut zyada hon to warning.
+    fn drop(&mut self) {
+        self.metrics.record_scan_skips(self.skipped);
+        if self.skipped > TOMBSTONE_WARN {
+            tracing::warn!(
+                skipped = self.skipped,
+                "scan ne bahut saare tombstones / expired keys laanghe"
+            );
+        }
+    }
 }
 
 impl Iterator for VisibleScan<'_> {
@@ -690,14 +936,20 @@ impl Iterator for VisibleScan<'_> {
             }
             self.resolved = Some(user.clone());
             let merges = self.merging.take();
-            let value = decode_value(&stored).and_then(|base| match (base, merges) {
-                (Some(base), Some((_, merges))) => fold(&self.merger, base, &merges).map(Some),
-                (base, _) => Ok(base),
+            let now = self.now;
+            let value = decode_value(&stored).and_then(|base| {
+                // Expired = delete jaisa.
+                match (base.filter(|&(_, at)| !expired(at, now)), merges) {
+                    (Some((base, _)), Some((_, merges))) => {
+                        fold(&self.merger, base, &merges).map(Some)
+                    }
+                    (base, _) => Ok(base.map(|(value, _)| value)),
+                }
             });
             match value {
                 Ok(Some(value)) => return Some(Ok((Bytes::from(user), value))),
-                // Tombstone: ye key is ts par delete thi.
-                Ok(None) => {}
+                // Tombstone / expired: ye key is ts par "nahi hai".
+                Ok(None) => self.skipped += 1,
                 Err(e) => return Some(Err(e)),
             }
         }

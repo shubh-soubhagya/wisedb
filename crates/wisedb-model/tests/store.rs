@@ -38,6 +38,7 @@ fn base(name: &str, model: DataModel) -> TableSchema {
         inverted: vec![],
         clustering_desc: vec![],
         conflict_mode: Default::default(),
+        default_ttl_secs: None,
     }
 }
 
@@ -65,6 +66,7 @@ fn events() -> TableSchema {
         clustering_key: vec![1],
         clustering_desc: vec![true], // latest pehle
         conflict_mode: Default::default(),
+        default_ttl_secs: None,
         ..base("events", DataModel::WideColumn)
     }
 }

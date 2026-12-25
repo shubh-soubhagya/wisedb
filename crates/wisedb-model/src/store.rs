@@ -266,6 +266,21 @@ fn prepare_write(txn: &mut Txn, schema: &TableSchema) {
     }
 }
 
+/// Nayi write ki `expire_at`: apna `ttl`, na ho to table ka default; dono na hon to `0` (kabhi nahi). Waqt
+/// transaction ka "abhi" hai, taaki Raft ke saare nodes wahi number nikalein.
+pub(crate) fn fresh_expiry(txn: &Txn, schema: &TableSchema, ttl: Option<u64>) -> u64 {
+    ttl.or(schema.default_ttl_secs)
+        .map_or(0, |secs| txn.now().saturating_add(secs))
+}
+
+// Partial write (modify) mein key ki expiry: maujooda key apni TTL rakhti hai, nayi key table ka default paati hai.
+fn kept_expiry(txn: &Txn, schema: &TableSchema, key: &[u8]) -> Result<u64> {
+    Ok(match txn.get_with_expiry(key)? {
+        Some((_, expire_at)) => expire_at,
+        None => fresh_expiry(txn, schema, None),
+    })
+}
+
 // Ek row ki saari inverted index keys (JSON column NULL / non-JSON = koi entry nahi).
 fn row_inverted_keys(
     schema: &TableSchema,
@@ -295,13 +310,16 @@ fn doc_inverted_keys(schema: &TableSchema, id: &Datum, doc: &Value) -> Result<BT
     Ok(out)
 }
 
-// Sirf farq likho: jo entries gayi wo delete, jo nayi wo put; jo wahi rahi unhe chhua tak nahi. Row ka write khud doc /
+// Sirf farq likho: jo entries gayi wo delete, jo nayi wo put; jo wahi rahi unhe chhua tak nahi (`rewrite`: TTL badli to
+// wahi wali bhi dobara, nayi `expire_at` ke saath). Row ka write khud doc /
 // row key par hota hai, to ek row ke do writers wahin takraate hain. Locked row ki entries bhi lock karke (Day 42).
 fn write_inverted(
     txn: &mut Txn,
     old: &BTreeSet<Vec<u8>>,
     new: &BTreeSet<Vec<u8>>,
     locked: bool,
+    expire_at: u64,
+    rewrite: bool,
 ) -> Result<()> {
     for key in old.difference(new) {
         if locked {
@@ -309,11 +327,11 @@ fn write_inverted(
         }
         txn.delete(key)?;
     }
-    for key in new.difference(old) {
+    for key in new.iter().filter(|k| rewrite || !old.contains(*k)) {
         if locked {
             txn.lock_key(key)?;
         }
-        txn.put(key, &[])?;
+        txn.put_with_expiry(key, &[], expire_at)?;
     }
     Ok(())
 }
@@ -374,21 +392,44 @@ impl ModelStore {
 
     /// Nayi row. Primary key pehle se ho to `RowExists`. Secondary indexes usi transaction mein likhe jaate hain.
     pub fn insert_row(txn: &mut Txn, schema: &TableSchema, row: Vec<Datum>) -> Result<()> {
-        Self::write_row(txn, schema, row, false)
+        Self::write_row(txn, schema, row, false, None)
     }
 
-    /// Row likho: pehle se ho to badal do (purane index entries hat jaate hain).
+    /// `insert_row`, `ttl` seconds baad expire (`None` = table ka default). Row, secondary / inverted index entries aur
+    /// vector sab ek saath expire hote hain.
+    pub fn insert_row_with_ttl(
+        txn: &mut Txn,
+        schema: &TableSchema,
+        row: Vec<Datum>,
+        ttl: Option<u64>,
+    ) -> Result<()> {
+        Self::write_row(txn, schema, row, false, ttl)
+    }
+
+    /// Row likho: pehle se ho to badal do (purane index entries hat jaate hain). Maujooda row ki TTL bani rehti hai.
     pub fn upsert_row(txn: &mut Txn, schema: &TableSchema, row: Vec<Datum>) -> Result<()> {
-        Self::write_row(txn, schema, row, true)
+        Self::write_row(txn, schema, row, true, None)
     }
 
-    fn write_row(txn: &mut Txn, schema: &TableSchema, row: Vec<Datum>, upsert: bool) -> Result<()> {
+    // `ttl` sirf nayi row ke liye (upsert ke saath hamesha `None`).
+    fn write_row(
+        txn: &mut Txn,
+        schema: &TableSchema,
+        row: Vec<Datum>,
+        upsert: bool,
+        ttl: Option<u64>,
+    ) -> Result<()> {
         require(schema, DataModel::Relational)?;
         schema.check_row(&row)?;
         prepare_write(txn, schema);
         let pk: Vec<Datum> = schema.primary_key.iter().map(|&i| row[i].clone()).collect();
         let key = row_key(schema.id, &pk)?;
-        let old = txn.get(&key)?;
+        let old = txn.get_with_expiry(&key)?;
+        // Badli gayi row apni TTL rakhti hai; nayi row ko `ttl` / default.
+        let expire_at = match &old {
+            Some((_, expire_at)) => *expire_at,
+            None => fresh_expiry(txn, schema, ttl),
+        };
         // Day 42: locked row ke index / vector keys bhi lock karke likho, warna unka conflict check purane snapshot se hota.
         let locked = txn.holds_lock(&key);
         if old.is_some() && !upsert {
@@ -416,7 +457,10 @@ impl ModelStore {
         }
         let mut old_terms = BTreeSet::new();
         let new_terms = row_inverted_keys(schema, &row, &pk)?;
-        if let Some(old) = old {
+        // Row ki TTL badli (purani expire ho chuki thi) to wahi rahi inverted entries bhi dobara likhni hain.
+        let mut ttl_changed = false;
+        if let Some((old, old_expiry)) = old {
+            ttl_changed = old_expiry != expire_at;
             let old_row = decode_row(&old, schema.columns.len())?;
             old_terms = row_inverted_keys(schema, &old_row, &pk)?;
             for ix in &schema.indexes {
@@ -435,14 +479,15 @@ impl ModelStore {
                 txn.delete(&vkey)?;
             }
         }
-        txn.put(&key, &encode_row(&row))?;
-        write_inverted(txn, &old_terms, &new_terms, locked)?;
+        txn.put_with_expiry(&key, &encode_row(&row), expire_at)?;
+        write_inverted(txn, &old_terms, &new_terms, locked, expire_at, ttl_changed)?;
         for (k, v) in entries {
-            txn.put(&k, &v)?;
+            txn.put_with_expiry(&k, &v, expire_at)?;
         }
         for vc in &schema.vector_cols {
             if let Datum::Vector(v) = &row[vc.col] {
-                txn.put(&vector_key(vc.index_id, &pk)?, &encode_vector(v))?;
+                let vkey = vector_key(vc.index_id, &pk)?;
+                txn.put_with_expiry(&vkey, &encode_vector(v), expire_at)?;
             }
         }
         Ok(())
@@ -483,7 +528,7 @@ impl ModelStore {
             txn.delete(&vkey)?;
         }
         let old_terms = row_inverted_keys(schema, &old_row, pk)?;
-        write_inverted(txn, &old_terms, &BTreeSet::new(), locked)?;
+        write_inverted(txn, &old_terms, &BTreeSet::new(), locked, 0, false)?;
         txn.delete(&key)?;
         Ok(true)
     }
@@ -603,11 +648,12 @@ impl ModelStore {
         ix.id = Catalog::next_id(txn)?;
         schema.indexes.push(ix.clone());
         schema.validate()?;
-        // Backfill: har maujooda row ki entry.
+        // Backfill: har maujooda row ki entry, row wali TTL ke saath.
         for row in rows {
             let pk: Vec<Datum> = schema.primary_key.iter().map(|&i| row[i].clone()).collect();
             let (k, v) = index_entry(&ix, &row, &pk)?;
-            txn.put(&k, &v)?;
+            let expire_at = kept_expiry(txn, &schema, &row_key(schema.id, &pk)?)?;
+            txn.put_with_expiry(&k, &v, expire_at)?;
         }
         Catalog::put_schema(txn, &schema)?;
         // Table ki apni column family ho to index bhi usi mein.
@@ -646,23 +692,31 @@ impl ModelStore {
         };
         schema.inverted.push(ix.clone());
         schema.validate()?;
-        // Sirf index keys memory mein (poore rows nahi): scan khatam hone ke baad likho.
-        let mut keys = BTreeSet::new();
+        // Sirf index keys memory mein (poore rows nahi), har row / doc ki apni key ke saath: scan khatam hone ke baad
+        // uski TTL padh kar likho.
+        let mut entries = Vec::new();
         if schema.model == DataModel::Document {
             for item in Self::scan_docs_iter(txn, &schema, None)? {
-                let (_, (id, doc)) = item?;
+                let (key, (id, doc)) = item?;
+                let mut keys = BTreeSet::new();
                 ix.keys_into(&doc, &encode_key(std::slice::from_ref(&id))?, &mut keys);
+                entries.push((key, keys));
             }
         } else {
             for item in Self::scan_rows_iter(txn, &schema, None)? {
-                let (_, row) = item?;
+                let (key, row) = item?;
                 let pk: Vec<Datum> = schema.primary_key.iter().map(|&i| row[i].clone()).collect();
                 if let Some(Datum::Json(v)) = ix.col.and_then(|c| row.get(c)) {
+                    let mut keys = BTreeSet::new();
                     ix.keys_into(v, &encode_key(&pk)?, &mut keys);
+                    entries.push((key, keys));
                 }
             }
         }
-        write_inverted(txn, &BTreeSet::new(), &keys, false)?;
+        for (key, keys) in entries {
+            let expire_at = kept_expiry(txn, &schema, &key)?;
+            write_inverted(txn, &BTreeSet::new(), &keys, false, expire_at, false)?;
+        }
         Catalog::put_schema(txn, &schema)?;
         // Table ki apni column family ho to inverted index bhi usi mein (secondary index jaisa).
         crate::family::add_prefix(txn, table, inverted_prefix(ix.id))?;
@@ -804,6 +858,30 @@ impl ModelStore {
         clustering: &[Datum],
         cells: &[(&str, Datum)],
     ) -> Result<()> {
+        Self::write_cells(txn, schema, partition, clustering, cells, None)
+    }
+
+    /// `put_cells` ka insert roop: diye gaye har cell ki TTL dobara `ttl` (`None` = table ka default) se tay hoti hai.
+    pub fn put_cells_with_ttl(
+        txn: &mut Txn,
+        schema: &TableSchema,
+        partition: &[Datum],
+        clustering: &[Datum],
+        cells: &[(&str, Datum)],
+        ttl: Option<u64>,
+    ) -> Result<()> {
+        Self::write_cells(txn, schema, partition, clustering, cells, Some(ttl))
+    }
+
+    // `fresh = None`: partial write, maujooda cell apni TTL rakhta hai.
+    fn write_cells(
+        txn: &mut Txn,
+        schema: &TableSchema,
+        partition: &[Datum],
+        clustering: &[Datum],
+        cells: &[(&str, Datum)],
+        fresh: Option<Option<u64>>,
+    ) -> Result<()> {
         Self::wide_row_prefix(schema, partition, clustering)?;
         prepare_write(txn, schema);
         let order = clustering_order(schema);
@@ -827,7 +905,11 @@ impl ModelStore {
             let key = wide_cell_key(schema.id, partition, clustering, &order, name)?;
             let mut v = Vec::new();
             encode_datum(&mut v, value);
-            txn.put(&key, &v)?;
+            let expire_at = match fresh {
+                Some(ttl) => fresh_expiry(txn, schema, ttl),
+                None => kept_expiry(txn, schema, &key)?,
+            };
+            txn.put_with_expiry(&key, &v, expire_at)?;
         }
         Ok(())
     }
@@ -958,6 +1040,28 @@ impl ModelStore {
 
     /// Document likho (JSON object). `id` key-able hona chahiye. Pehle se ho to badal jaata hai.
     pub fn put_doc(txn: &mut Txn, schema: &TableSchema, id: &Datum, doc: &Value) -> Result<()> {
+        Self::write_doc(txn, schema, id, doc, None)
+    }
+
+    /// `put_doc` ka insert roop: TTL dobara `ttl` (`None` = table ka default) se tay hoti hai, pehle doc tha ya nahi.
+    pub fn put_doc_with_ttl(
+        txn: &mut Txn,
+        schema: &TableSchema,
+        id: &Datum,
+        doc: &Value,
+        ttl: Option<u64>,
+    ) -> Result<()> {
+        Self::write_doc(txn, schema, id, doc, Some(ttl))
+    }
+
+    // `fresh = None`: badlav, maujooda doc apni TTL rakhta hai.
+    fn write_doc(
+        txn: &mut Txn,
+        schema: &TableSchema,
+        id: &Datum,
+        doc: &Value,
+        fresh: Option<Option<u64>>,
+    ) -> Result<()> {
         prepare_write(txn, schema);
         require(schema, DataModel::Document)?;
         if !doc.is_object() {
@@ -968,6 +1072,10 @@ impl ModelStore {
         let bytes =
             serde_json::to_vec(doc).map_err(|e| ModelError::Decode(format!("doc encode: {e}")))?;
         let key = doc_key(schema.id, id)?;
+        let expire_at = match fresh {
+            Some(ttl) => fresh_expiry(txn, schema, ttl),
+            None => kept_expiry(txn, schema, &key)?,
+        };
         // Index ho tabhi purana doc padho (bina index write pehle jaisa blind put).
         if !schema.inverted.is_empty() {
             let old = match Self::get_doc(txn, schema, id)? {
@@ -975,9 +1083,20 @@ impl ModelStore {
                 None => BTreeSet::new(),
             };
             let new = doc_inverted_keys(schema, id, doc)?;
-            write_inverted(txn, &old, &new, txn.holds_lock(&key))?;
+            // TTL badli to wahi rahi entries bhi nayi `expire_at` ke saath.
+            let ttl_changed = txn
+                .get_with_expiry(&key)?
+                .is_some_and(|(_, old)| old != expire_at);
+            write_inverted(
+                txn,
+                &old,
+                &new,
+                txn.holds_lock(&key),
+                expire_at,
+                ttl_changed,
+            )?;
         }
-        txn.put(&key, &bytes)?;
+        txn.put_with_expiry(&key, &bytes, expire_at)?;
         Ok(())
     }
 
@@ -1003,7 +1122,7 @@ impl ModelStore {
         if !schema.inverted.is_empty() {
             if let Some(old) = Self::get_doc(txn, schema, id)? {
                 let old = doc_inverted_keys(schema, id, &old)?;
-                write_inverted(txn, &old, &BTreeSet::new(), txn.holds_lock(&key))?;
+                write_inverted(txn, &old, &BTreeSet::new(), txn.holds_lock(&key), 0, false)?;
             }
         }
         txn.delete(&key)?;

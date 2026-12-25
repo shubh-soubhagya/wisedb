@@ -35,6 +35,8 @@ mod db_tests;
 mod family_tests;
 #[cfg(test)]
 mod leveled_tests;
+#[cfg(test)]
+mod ttl_tests;
 
 // Public API.
 //
@@ -55,7 +57,7 @@ pub use engine::{Engine, Key, ScanIter, Value};
 pub use error::{Result, StorageError};
 // Day 49-50: column families.
 pub use family::{CompactionStrategy, FamilyStats};
-pub use filter::{CompactionFilter, CompactionSession};
+pub use filter::{CompactionFilter, CompactionSession, EntryClass};
 // Day 44: memory budget ka bahi-khata (upar ki layers register karti hain).
 pub use memory::{Component, MemoryAccountant, MemoryUsage, Reservation, WorkMem, WorkMemOverflow};
 pub use memtable::Entry;
@@ -63,16 +65,17 @@ pub use memtable::Entry;
 pub use memtable::{MemTable, MemTableCursor};
 #[doc(hidden)]
 pub use merge::{EntryResult, MergeIterator};
-pub use metrics::MetricsSnapshot;
+pub use metrics::{MetricsSnapshot, SCAN_SKIP_BOUNDS, SCAN_SKIP_BUCKETS};
 pub use mvcc::{
-    decode_key, encode_key, MergeOperator, MvccDb, MvccEngine, Ts, MAX_SUCCESSIVE_MERGES,
+    decode_key, encode_key, ExpiryClock, MergeOperator, MvccDb, MvccEngine, Ts,
+    MAX_SUCCESSIVE_MERGES,
 };
-pub use sstable::SsTableOptions;
 #[doc(hidden)]
 pub use sstable::{
     write_memtable, write_memtable_with, BlockMeta, SsTableBuilder, SsTableInfo, BLOCK_SIZE,
     CRC_LEN, DEFAULT_BLOOM_BITS_PER_KEY, FOOTER_LEN, MAGIC,
 };
+pub use sstable::{SsTableOptions, TableProperties};
 #[doc(hidden)]
 pub use sstable_reader::{SsTable, SsTableIter};
 #[doc(hidden)]

@@ -86,6 +86,8 @@ pub struct RaftNode {
     // Ek waqt par ek membership badlaav (do admin ek saath chalayein to doosra intezaar kare).
     membership_lock: tokio::sync::Mutex<()>,
     id: u64,
+    // State machine wala hi executor: propose par iski ghadi padhte hain.
+    exec: Arc<Executor>,
     raft: Raft<TypeConfig, StateMachine>,
 }
 
@@ -110,7 +112,7 @@ impl RaftNode {
         .validate()
         .map_err(|e| e.to_string())?;
         let log = LogStore::open(dir.join("raft")).map_err(|e| e.to_string())?;
-        let sm = StateMachine::with_batch(exec, opts.apply_batch);
+        let sm = StateMachine::with_batch(Arc::clone(&exec), opts.apply_batch);
         let apply_stats = sm.stats();
         let raft = Raft::new(id, Arc::new(config), Network::new(transport), log, sm)
             .await
@@ -119,6 +121,7 @@ impl RaftNode {
             apply_stats,
             membership_lock: tokio::sync::Mutex::new(()),
             id,
+            exec,
             raft,
         }))
     }
@@ -178,7 +181,9 @@ impl RaftNode {
     /// `ops` ko ek atomic Command ki tarah replicate karo; majority commit + apply ke baad nateeja.
     /// Leader na ho to `NotLeader` (client leader ke paas dobara bheje).
     pub async fn propose(&self, ops: Vec<Op>) -> Result<CommandResult, ProposeError> {
-        match self.raft.client_write(Command { ops }).await {
+        // Leader ki ghadi entry ke saath jaati hai (follower par propose fail hi hota hai).
+        let now = self.exec.db().manager().engine().now();
+        match self.raft.client_write(Command { ops, now }).await {
             Ok(resp) => Ok(resp.data),
             Err(RaftError::APIError(
                 ClientWriteError::ForwardToLeader(f) | ClientWriteError::LogEntryDiscarded(f),

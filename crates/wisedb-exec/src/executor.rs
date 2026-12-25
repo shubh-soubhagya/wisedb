@@ -383,7 +383,27 @@ impl Executor {
         ops: Vec<Op>,
         meta: &[(Vec<u8>, Vec<u8>)],
     ) -> Result<Vec<QueryResult>> {
-        let mut txn = self.db.begin();
+        self.run_atomic(self.db.begin(), ops, meta)
+    }
+
+    /// `execute_atomic`, par "abhi" (TTL ke liye) caller ka diya hua `now` (wall-clock seconds). Raft apply iske
+    /// bina nahi chalta: har replica ki apni ghadi se expiry alag nateeja deti.
+    pub fn execute_atomic_at(
+        &self,
+        ops: Vec<Op>,
+        meta: &[(Vec<u8>, Vec<u8>)],
+        now: u64,
+    ) -> Result<Vec<QueryResult>> {
+        self.run_atomic(self.db.begin_at_time(now), ops, meta)
+    }
+
+    // Diye gaye transaction mein saare ops + meta, phir commit.
+    fn run_atomic(
+        &self,
+        mut txn: ModelTxn,
+        ops: Vec<Op>,
+        meta: &[(Vec<u8>, Vec<u8>)],
+    ) -> Result<Vec<QueryResult>> {
         let mut out = Vec::with_capacity(ops.len());
         for op in ops {
             if matches!(
@@ -442,9 +462,12 @@ impl Executor {
                 keys,
                 durability,
                 compaction,
+                default_ttl,
             } => {
                 let mut schema = self.build_schema(name, model, cols, &keys)?;
                 schema.durability = durability;
+                // Table ka default TTL (Day 51); insert apna TTL de to wo jeetta hai.
+                schema.default_ttl_secs = default_ttl;
                 txn.create_table_with(schema, compaction)?;
                 Ok(QueryResult::Ok)
             }
@@ -490,9 +513,14 @@ impl Executor {
                 }
                 Ok(QueryResult::Ok)
             }
-            Op::Insert { table, cols, rows } => {
+            Op::Insert {
+                table,
+                cols,
+                rows,
+                ttl,
+            } => {
                 let schema = self.table(txn, &table)?;
-                self.insert(txn, &schema, &cols, rows)
+                self.insert(txn, &schema, &cols, rows, ttl)
             }
             Op::Fetch {
                 table,
@@ -629,6 +657,7 @@ impl Executor {
             // Caller (`CreateTable`) bharta hai.
             durability: None,
             conflict_mode: ConflictMode::default(),
+            default_ttl_secs: None,
         })
     }
 
@@ -639,10 +668,11 @@ impl Executor {
         schema: &TableSchema,
         cols: &[String],
         rows: Vec<Vec<Datum>>,
+        ttl: Option<u64>,
     ) -> Result<QueryResult> {
         let n = rows.len();
         if schema.model == DataModel::Document {
-            return self.insert_docs(txn, schema, cols, rows);
+            return self.insert_docs(txn, schema, cols, rows, ttl);
         }
         let idx = column_indices(schema, cols)?;
         for row in rows {
@@ -659,7 +689,7 @@ impl Executor {
                 full[i] = coerce(&schema.columns[i], v)?;
             }
             match schema.model {
-                DataModel::Relational => txn.insert_row(schema, full)?,
+                DataModel::Relational => txn.insert_row_with_ttl(schema, full, ttl)?,
                 _ => {
                     let part = pick(&full, &schema.partition_key);
                     let clust = pick(&full, &schema.clustering_key);
@@ -681,7 +711,7 @@ impl Executor {
                             )));
                         }
                     }
-                    txn.put_cells(schema, &part, &clust, &cells)?;
+                    txn.put_cells_with_ttl(schema, &part, &clust, &cells, ttl)?;
                 }
             }
         }
@@ -695,6 +725,7 @@ impl Executor {
         schema: &TableSchema,
         cols: &[String],
         rows: Vec<Vec<Datum>>,
+        ttl: Option<u64>,
     ) -> Result<QueryResult> {
         let pos = |name: &str| cols.iter().position(|c| c == name);
         let (Some(ip), Some(dp), 2) = (pos("id"), pos("doc"), cols.len()) else {
@@ -718,7 +749,7 @@ impl Executor {
                     )))
                 }
             };
-            txn.put_doc(schema, &row[ip], &doc)?;
+            txn.put_doc_with_ttl(schema, &row[ip], &doc, ttl)?;
         }
         Ok(QueryResult::Affected(n))
     }
