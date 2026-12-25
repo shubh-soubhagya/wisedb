@@ -31502,3 +31502,7 @@ cargo test --workspace 1 run: passed=646 failed=0 ignored=8. fmt, clippy aur doc
 ## Day 59: HNSW low-level speed
 
 cargo test --workspace 1 run: passed=658 failed=0 ignored=8. fmt, clippy aur doc -D warnings saaf.
+
+## Day 61: HNSW persistence + cleanup
+
+cargo test --workspace 3 runs: har run passed=686 failed=0 ignored=8. fmt, clippy aur doc -D warnings saaf.
