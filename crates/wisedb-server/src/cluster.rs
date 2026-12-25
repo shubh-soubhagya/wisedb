@@ -700,6 +700,9 @@ impl ClusterBackend {
                 s.consistency = Some(c);
                 Ok(vec![QueryResult::Ok])
             }
+            // Day 42: cluster transaction mein read hi nahi hota aur writes Raft apply par bante hain, to leader ka lock
+            // kisi ko nahi rokta. Chupchap "lock ho gaya" kehne se behtar saaf mana.
+            Op::LockRows { .. } => Err(err("row lock cluster mode mein abhi supported nahi")),
             // Cluster mein har ack Raft log fsync ke baad hi hota hai (Strict se kam nahi): maan lo, kuch badalta nahi.
             Op::SetDurability(_) => Ok(vec![QueryResult::Ok]),
             Op::AdminAddNode { .. } | Op::AdminRemoveNode { .. } | Op::AdminStatus => {

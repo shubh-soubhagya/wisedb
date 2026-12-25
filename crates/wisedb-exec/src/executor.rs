@@ -4,6 +4,7 @@
 //! Planner `plan.rs` mein hai: pk / index prefix + range, aur ORDER BY index se ya sort se. Poora `Expr` hamesha
 //! candidates par dobara lagta hai, to planner sirf "kitni rows padhni" tay karta hai, "kaun si sahi hain" nahi.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -300,14 +301,16 @@ impl Executor {
                     check_rows(&out, limits.max_rows)?;
                     return Ok(out);
                 }
-                let mut work = self.work_mem(limits.work_mem);
                 if let Some(txn) = session.txn.as_mut() {
+                    let mut work = self.work_mem(limits.work_mem);
                     txn.set_deadline(limits.deadline);
                     txn.set_max_write_bytes(limits.max_txn_bytes);
                     let out = self.run(txn, op, &mut work);
                     let bytes = txn.write_bytes();
-                    // Write set seema paar: adhoora statement commit na ho sake, poori txn rollback.
-                    if matches!(out, Err(ExecError::TxnTooLarge { .. })) {
+                    // Write set seema paar: adhoora statement commit na ho sake, poori txn rollback. Deadlock victim /
+                    // lock timeout bhi: locks chhootne chahiye.
+                    if matches!(&out, Err(e) if e.is_lock_abort() || matches!(e, ExecError::TxnTooLarge { .. }))
+                    {
                         session.abort_transaction();
                         return out;
                     }
@@ -321,18 +324,46 @@ impl Executor {
                     check_rows(&out, limits.max_rows)?;
                     return Ok(out);
                 }
-                // Auto-commit: error par txn drop = rollback.
-                let mut txn = self.begin(pipeline.as_deref_mut());
-                txn.set_deadline(limits.deadline);
-                txn.set_max_write_bytes(limits.max_txn_bytes);
-                let out = self.run(&mut txn, op, &mut work)?;
-                txn.set_durability(session.requested_durability());
-                // Commit se PEHLE: bade nateeje wala statement kuch likhta bhi nahi.
-                check_rows(&out, limits.max_rows)?;
-                let mut held = Reservation::new(Arc::clone(&self.memory), Component::TxnBuffers);
-                held.grow(txn.write_bytes());
-                self.commit(txn, pipeline)?;
-                Ok(out)
+                // Lock sirf transaction tak jeeta hai: auto-commit mein wo turant chhoot jaata.
+                if matches!(op, Op::LockRows { .. }) {
+                    return Err(ExecError::NoTransaction);
+                }
+                // Day 42: kahin row lock ho to op ki copy rakho: locked row par ruk kar conflict hua to statement dobara.
+                let locks = self.db.manager().has_row_locks();
+                let mut op = Some(op);
+                // Pichhli koshishon mein jin locked keys par atke the: ab pehle hi lock karo (padhai abhi ki hogi).
+                let mut prelock: BTreeSet<Vec<u8>> = BTreeSet::new();
+                loop {
+                    // Auto-commit: error par txn drop = rollback.
+                    let mut txn = self.begin(pipeline.as_deref_mut());
+                    txn.set_deadline(limits.deadline);
+                    txn.set_max_write_bytes(limits.max_txn_bytes);
+                    for key in &prelock {
+                        txn.lock_key(key)?;
+                    }
+                    let next = if locks { op.clone() } else { op.take() };
+                    let Some(next) = next else {
+                        return Err(ExecError::Unsupported(
+                            "statement dobara nahi chal sakta".into(),
+                        ));
+                    };
+                    let mut work = self.work_mem(limits.work_mem);
+                    let out = self.run(&mut txn, next, &mut work)?;
+                    txn.set_durability(session.requested_durability());
+                    // Commit se PEHLE: bade nateeje wala statement kuch likhta bhi nahi.
+                    check_rows(&out, limits.max_rows)?;
+                    let mut held =
+                        Reservation::new(Arc::clone(&self.memory), Component::TxnBuffers);
+                    held.grow(txn.write_bytes());
+                    match self.commit(txn, pipeline.as_deref_mut()) {
+                        Ok(()) => return Ok(out),
+                        Err(e) => match e.locked_key() {
+                            // Har dohrav mein nayi key: loop khatam hota hi hai.
+                            Some(key) if op.is_some() && prelock.insert(key.to_vec()) => {}
+                            _ => return Err(e),
+                        },
+                    }
+                }
             }
         }
     }
@@ -363,6 +394,8 @@ impl Executor {
                     | Op::AdminAddNode { .. }
                     | Op::AdminRemoveNode { .. }
                     | Op::AdminStatus
+                    // Row lock ka matlab khuli interactive transaction; replicated batch mein nahi.
+                    | Op::LockRows { .. }
             ) {
                 return Err(ExecError::Unsupported(
                     "atomic batch mein control op nahi chalta".into(),
@@ -497,6 +530,18 @@ impl Executor {
             // Atomic batch ke andar bhi chal sakta hai (sirf padhta hai).
             Op::ShowMemory => Ok(self.memory_rows()),
             Op::ShowConflicts => self.conflict_rows(),
+            Op::LockRows {
+                table,
+                cols,
+                filter,
+                limit,
+            } => {
+                let schema = self.table(txn, &table)?;
+                let rows = self.lock_rows(txn, &schema, filter.as_ref(), limit, work)?;
+                let names = out_columns(&schema);
+                let (cols, rows) = project(&schema, &names, rows, &cols)?;
+                Ok(QueryResult::Rows { cols, rows })
+            }
             Op::Merge { table, set, filter } => {
                 let schema = self.table(txn, &table)?;
                 self.merge(txn, &schema, &set, &filter, work)
@@ -812,6 +857,57 @@ impl Executor {
             Ok(row)
         })
         .collect()
+    }
+
+    // Day 42: pehle snapshot se candidates, phir key order mein lock (ek statement ke andar ulta order nahi), phir lock ke
+    // waqt ki row par filter dobara. Jo row ab nahi rahi / match nahi karti wo nateeje mein nahi (lock phir bhi rehta hai).
+    // Jo row snapshot ke baad match karne lagi wo nahi milti.
+    fn lock_rows(
+        &self,
+        txn: &mut ModelTxn,
+        schema: &TableSchema,
+        filter: Option<&Expr>,
+        limit: Option<usize>,
+        work: &mut WorkMem,
+    ) -> Result<Vec<Vec<Datum>>> {
+        let key_cols: &[usize] = match schema.model {
+            DataModel::Relational => &schema.primary_key,
+            // Document row = (id, doc).
+            DataModel::Document => &[0],
+            DataModel::WideColumn => {
+                return Err(ExecError::Unsupported(
+                    "row lock wide-column table par abhi nahi".into(),
+                ))
+            }
+        };
+        let mut targets = Vec::new();
+        for row in self.select(txn, schema, filter, &[], limit, work)? {
+            let pk = pick(&row, key_cols);
+            targets.push((wisedb_model::row_lock_key(schema, &pk)?, pk));
+        }
+        targets.sort_by(|a, b| a.0.cmp(&b.0));
+        let strict = schema.model != DataModel::Document;
+        let mut out = Vec::with_capacity(targets.len());
+        for (_, pk) in targets {
+            let row = match schema.model {
+                DataModel::Relational => txn.lock_row(schema, &pk)?,
+                _ => txn
+                    .lock_doc(schema, &pk[0])?
+                    .map(|d| vec![pk[0].clone(), Datum::Json(d)]),
+            };
+            let Some(row) = row else { continue };
+            let keep = match filter {
+                Some(f) => {
+                    let get = |c: &str| row_get(schema, &row, c);
+                    eval(f, &get, strict)?
+                }
+                None => true,
+            };
+            if keep {
+                out.push(row);
+            }
+        }
+        Ok(out)
     }
 
     fn delete(&self, txn: &mut ModelTxn, schema: &TableSchema, row: &[Datum]) -> Result<()> {

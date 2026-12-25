@@ -112,7 +112,11 @@ impl ExecError {
         use wisedb_txn::TxnError;
         fn txn(e: &TxnError) -> ErrKind {
             match e {
-                TxnError::Conflict => ErrKind::Conflict,
+                // Day 42: deadlock victim / lock wait timeout / locked row badal gayi: sab "dobara try karo".
+                TxnError::Conflict
+                | TxnError::Deadlock
+                | TxnError::LockTimeout
+                | TxnError::LockedConflict { .. } => ErrKind::Conflict,
                 TxnError::ReservedKey => ErrKind::Invalid,
                 TxnError::DeadlineExceeded => ErrKind::Timeout,
                 TxnError::Storage(_) => ErrKind::Internal,
@@ -150,6 +154,28 @@ impl ExecError {
 }
 
 impl ExecError {
+    /// Row lock nahi mila (deadlock victim ya wait timeout)? Aisi transaction rollback honi chahiye.
+    pub(crate) fn is_lock_abort(&self) -> bool {
+        use wisedb_model::ModelError;
+        use wisedb_txn::TxnError;
+        matches!(
+            self,
+            Self::Txn(TxnError::Deadlock | TxnError::LockTimeout)
+                | Self::Model(ModelError::Txn(TxnError::Deadlock | TxnError::LockTimeout))
+        )
+    }
+
+    /// Commit locked row par ruk kar fail hua? To wo key, jise pehle lock karke dobara chalana hai.
+    pub(crate) fn locked_key(&self) -> Option<&[u8]> {
+        use wisedb_model::ModelError;
+        use wisedb_txn::TxnError;
+        match self {
+            Self::Txn(TxnError::LockedConflict { key })
+            | Self::Model(ModelError::Txn(TxnError::LockedConflict { key })) => Some(key),
+            _ => None,
+        }
+    }
+
     /// Kya ye error **is node ke apne mahaul** ka hai (disk/IO/corruption, ya node-local conflict) na ki command ka
     /// deterministic galat hona? Replicated apply mein ye fark jaan-leva hai: command ki galti (row exists, type
     /// mismatch) har node par wahi hogi, isliye entry "apply" maani ja sakti hai; par disk error sirf ek node par

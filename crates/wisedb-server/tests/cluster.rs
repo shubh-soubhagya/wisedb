@@ -414,6 +414,16 @@ async fn writes_go_through_raft_and_reads_follow_the_rules() {
     assert_eq!(redirected, 2, "do followers ko mana karna chahiye");
 }
 
+// Day 42: cluster mode mein row lock saaf mana (chupchap "ho gaya" nahi), transaction ke andar bhi.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn row_locks_are_refused_in_cluster_mode() {
+    let c = start(1).await;
+    exec(&c, 0, "", "kw_make kw_tbl t ( id t_int ) kw_key ( id );").await;
+    let r = exec(&c, 0, "", "kw_begin; kw_hold id kw_from t;").await;
+    assert!(r.error.contains("row lock cluster mode"), "{}", r.error);
+    assert_eq!(r.code, ErrorCode::Invalid as i32);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn transaction_is_one_atomic_replicated_command() {
     let c = start(3).await;

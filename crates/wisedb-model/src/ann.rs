@@ -309,6 +309,13 @@ impl ModelDb {
             .scan(&[0x00], &[DATA_END])?
             .map(|i| i.map(|(k, _)| k.to_vec()))
             .collect::<std::result::Result<_, _>>()?;
+        // Poora data badal raha hai, to ye bhi DDL hai: purani aur nayi har table ka schema exclusive (decision 0042).
+        let catalog = catalog_prefix();
+        for k in old.iter().chain(entries.iter().map(|(k, _)| k)) {
+            if k.starts_with(&catalog) {
+                txn.guard_exclusive(k);
+            }
+        }
         for k in old {
             txn.delete(&k)?;
         }

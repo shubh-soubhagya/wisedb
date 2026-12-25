@@ -54,6 +54,7 @@ cargo run --release -p wisedb-server -- --data d1 --lang lang/test.lang.toml --i
 # memory: --memory-budget (RAM ka 50%) --work-mem 64M --max-txn-bytes 64M; stats statement {{KW_MEMORY_STATS}}
 # storage: --max-wal-age-secs 300 --max-wal-bytes 67108864 --compaction-threads 1 --l0-compaction-trigger 4 --l0-slowdown-trigger 12 --l0-stop-trigger 20 --compaction-rate-mb 0 --max-manifest-mb 4
 # durability: --durability strict|periodic --async-sync-ms 10 (table/session/request level: Strict ya Async)
+# row locks: transaction ke andar {{KW_LOCK_ROWS}}; --lock-wait-ms 5000. Cluster mode mein nahi.
 # vector indexer: --ann-max-delta 1000 (isse zyada badlav graph mein lagne baaki hon to vector commits dheere)
 ```
 

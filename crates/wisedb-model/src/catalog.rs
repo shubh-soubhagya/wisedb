@@ -62,7 +62,10 @@ impl Catalog {
 
     /// Schema (naya ya badla hua) likho.
     pub(crate) fn put_schema(txn: &mut Txn, schema: &TableSchema) -> Result<()> {
-        txn.put(&catalog_key(&schema.name), &encode_schema(schema)?)?;
+        let key = catalog_key(&schema.name);
+        // Schema badla: purane snapshot se is table mein likhne wale commit par Conflict paayen (decision 0042).
+        txn.guard_update(&key);
+        txn.put(&key, &encode_schema(schema)?)?;
         Ok(())
     }
 
