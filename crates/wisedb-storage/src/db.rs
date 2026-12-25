@@ -2516,6 +2516,11 @@ impl Db {
         }
     }
 
+    /// Database ka folder (upar ki layers apni cache files iske andar alag folder mein rakhti hain).
+    pub fn dir(&self) -> &Path {
+        &self.inner.dir
+    }
+
     /// WAL ko abhi disk par pakka karta hai (`SyncMode::OsDecides` / `EveryN` mein haath se durability ke liye).
     pub fn sync(&self) -> Result<()> {
         let mut ws = self.inner.lock_write()?;
