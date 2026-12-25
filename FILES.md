@@ -235,6 +235,7 @@ Docs intent ke hisaab se folders mein baante gaye hain. Index: [docs/README.md](
 | [crates/wisedb-bench/src/bin/bench_inverted.rs](crates/wisedb-bench/src/bin/bench_inverted.rs) | JSON filter latency, index ke saath aur bina. | Bench. |
 | [docs/daily-log/day-55-inverted-index.md](docs/daily-log/day-55-inverted-index.md) | Day 55 record. | Roz ka record. |
 | [docs/decisions/0045-inverted-index.md](docs/decisions/0045-inverted-index.md) | Inverted index faisle. | Docs. |
+| [crates/wisedb-model/tests/locked_index.rs](crates/wisedb-model/tests/locked_index.rs) | Row lock ke saath secondary index ka sahi jawab. | Test. |
 | [crates/wisedb-storage/src/family.rs](crates/wisedb-storage/src/family.rs) | `CompactionStrategy`, `FamilyStats`, key prefix -> family routing. | Code. |
 | [crates/wisedb-storage/src/family_tests.rs](crates/wisedb-storage/src/family_tests.rs) | Column family, size-tiered / TWCS aur model tests. | Test. |
 | [crates/wisedb-model/src/family.rs](crates/wisedb-model/src/family.rs) | Table -> column family entry. | Code. |

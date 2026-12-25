@@ -21,6 +21,7 @@
 
 - Lock statement candidates apne snapshot se chunta hai; snapshot ke baad match karne lagi row nahi milti (range / gap lock nahi). Lock hui row par filter dobara lagta hai; jo match nahi karti wo nateeje mein nahi par locked rehti hai.
 - Shared (read) lock, `nowait` / `skip locked` nahi.
+- Secondary index se query: locked rows ki snapshot entries chhodi jaati hain aur unki abhi ki value wali entries index order mein milayi jaati hain (kharch O(locked rows) per query; lock na ho to kuch extra nahi).
 - Pipelined script mein holder ka lock fsync se pehle chhootta hai; visibility ka niyam 0033 wala hi hai.
 
 ## Format
