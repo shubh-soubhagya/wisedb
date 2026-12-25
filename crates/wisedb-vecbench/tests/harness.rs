@@ -106,3 +106,19 @@ fn unknown_variant_is_none() {
     assert_eq!(idx.search(&[0.0; 4], 5, 20, &mut st).len(), 5);
     assert!(st.distance_computations > 0 && st.nodes_visited > 0 && st.heap_ops > 0);
 }
+
+// Ablation spec: galat flag chupchaap ignore na ho.
+#[test]
+fn option_spec_parsing() {
+    use wisedb_model::HnswOptions;
+    use wisedb_vecbench::index::parse_options;
+    assert_eq!(parse_options("all"), Some(HnswOptions::default()));
+    assert_eq!(parse_options("legacy"), Some(HnswOptions::legacy()));
+    let got = parse_options("legacy+simd+vec").expect("spec");
+    assert!(got.simd && got.flat_vectors && !got.flat_links && !got.prefetch);
+    let got = parse_options("all-prefetch").expect("spec");
+    assert!(!got.prefetch && got.simd);
+    for bad in ["", "al", "all+warp", "all+", "legacy-"] {
+        assert_eq!(parse_options(bad), None, "{bad}");
+    }
+}

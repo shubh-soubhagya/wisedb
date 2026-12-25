@@ -1,6 +1,6 @@
 //! `VectorIndex` trait aur variants ki registry. Aage ke din (Day 62-65) bas naya variant yahan register karenge.
 
-use wisedb_model::{FlatIndex, Hnsw, HnswParams, Metric, SearchStats};
+use wisedb_model::{FlatIndex, Hnsw, HnswOptions, HnswParams, Metric, SearchStats};
 
 use crate::data::Matrix;
 
@@ -81,7 +81,38 @@ impl VectorIndex for Flat {
 // Current HNSW-Flat.
 struct HnswFlat {
     params: BuildParams,
+    options: HnswOptions,
     graph: Option<Hnsw>,
+}
+
+/// `hnsw_flat@<spec>` ka spec: `all` (default flags) ya `legacy` (sab band), uske baad `+flag` / `-flag`.
+/// Flags: `vec`, `links`, `pool`, `simd`, `norm`, `prefetch`, `sorted`, `f16`. Jaise `legacy+simd`, `all-prefetch`.
+pub fn parse_options(spec: &str) -> Option<HnswOptions> {
+    let end = spec.find(['+', '-']).unwrap_or(spec.len());
+    let mut o = match &spec[..end] {
+        "all" => HnswOptions::default(),
+        "legacy" => HnswOptions::legacy(),
+        _ => return None,
+    };
+    let mut rest = &spec[end..];
+    while !rest.is_empty() {
+        let on = rest.starts_with('+');
+        let end = rest[1..].find(['+', '-']).map_or(rest.len(), |i| i + 1);
+        let flag = match &rest[1..end] {
+            "vec" => &mut o.flat_vectors,
+            "links" => &mut o.flat_links,
+            "pool" => &mut o.visited_pool,
+            "simd" => &mut o.simd,
+            "norm" => &mut o.normalize_cosine,
+            "prefetch" => &mut o.prefetch,
+            "sorted" => &mut o.sorted_queue,
+            "f16" => &mut o.f16,
+            _ => return None,
+        };
+        *flag = on;
+        rest = &rest[end..];
+    }
+    Some(o)
 }
 
 impl VectorIndex for HnswFlat {
@@ -91,7 +122,8 @@ impl VectorIndex for HnswFlat {
             ef_construction: self.params.ef_construction,
             ..HnswParams::default()
         };
-        let mut g = Hnsw::new(base.dim, self.params.metric, params).map_err(|e| e.to_string())?;
+        let mut g = Hnsw::with_options(base.dim, self.params.metric, params, self.options)
+            .map_err(|e| e.to_string())?;
         for i in 0..base.len() {
             g.insert(i as u64, base.row(i).to_vec())
                 .map_err(|e| e.to_string())?;
@@ -114,12 +146,34 @@ impl VectorIndex for HnswFlat {
     }
 }
 
-/// Variant banao. `None` = abhi implement nahi hua (report mein "n/a").
+/// Pehle se bana graph (A/B: ek build, kai layouts).
+pub struct Prebuilt(pub Hnsw);
+
+impl VectorIndex for Prebuilt {
+    fn build(&mut self, _base: &Matrix) -> Result<(), String> {
+        Err("graph pehle se bana hai".into())
+    }
+    fn search(&self, q: &[f32], k: usize, ef: usize, st: &mut SearchStats) -> Vec<u32> {
+        self.0
+            .search_with_stats(q, k, ef, None, st)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(id, _)| id as u32)
+            .collect()
+    }
+    fn memory_bytes(&self) -> usize {
+        self.0.memory_bytes()
+    }
+}
+
+/// Variant banao. `None` = abhi implement nahi hua (report mein "n/a"). `hnsw_flat@<spec>` = [`parse_options`].
 pub fn make(variant: &str, params: &BuildParams, dim: usize) -> Option<Box<dyn VectorIndex>> {
-    match variant {
+    let (name, spec) = variant.split_once('@').unwrap_or((variant, "all"));
+    match name {
         "flat" => Some(Box::new(Flat(FlatIndex::new(dim, params.metric), 0))),
         "hnsw_flat" => Some(Box::new(HnswFlat {
             params: params.clone(),
+            options: parse_options(spec)?,
             graph: None,
         })),
         _ => None,

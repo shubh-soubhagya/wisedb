@@ -1,5 +1,6 @@
 //! Day 58: vector index research harness. CLI `src/main.rs` mein hai.
 
+pub mod ab;
 pub mod chart;
 pub mod data;
 pub mod index;

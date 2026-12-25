@@ -10,6 +10,10 @@ wisedb-model.workspace = true
 rayon = "1"
 plotters = { version = "0.3", default-features = false, features = ["svg_backend", "line_series", "point_series"] }
 
+[features]
+# Day 59: f16 vector storage wala variant (`hnsw_flat@all+f16`).
+vec-f16 = ["wisedb-model/vec-f16"]
+
 [dev-dependencies]
 tempfile.workspace = true
 [[bin]]

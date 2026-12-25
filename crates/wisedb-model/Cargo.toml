@@ -11,6 +11,11 @@ serde_json.workspace = true
 thiserror.workspace = true
 wisedb-storage.workspace = true
 wisedb-txn.workspace = true
+half = { version = "2", optional = true }
+
+[features]
+# Day 59: HNSW vectors half precision (f16) mein rakhne ka option (memory aadhi).
+vec-f16 = ["dep:half"]
 
 [dev-dependencies]
 proptest.workspace = true

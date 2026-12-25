@@ -211,3 +211,12 @@ Index build 4.6 s. Bahut common value par `limit` ke saath scan tez hai; Day 56 
 | group by, 100 groups | HashAgg(SeqScan) | 2.4 s | 33 KiB |
 | order by + limit 10 | TopN(SeqScan) | 2.3 s | 2 KiB |
 | order by (poora sort) | Sort(SeqScan) | 4.8 s | 132 MiB |
+
+## Day 59: HNSW speed flags (same graph, recall 0.95, 1 thread)
+
+| dataset | pehle (legacy) QPS | baad (default) QPS |
+|---|---|---|
+| SIFT 200k, 128d L2 | 2924 | 6289 |
+| DBpedia 50k, 1536d cosine | 1013 | 1686 |
+
+Ryzen 5 5500U; poora setup aur ablation docs/vector-research.md.
