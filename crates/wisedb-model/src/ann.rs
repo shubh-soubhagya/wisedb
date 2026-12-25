@@ -37,6 +37,7 @@ use crate::indexer::{
 };
 use crate::inverted::Probe;
 use crate::json_path::JsonPath;
+use crate::keys::stats_key;
 use crate::keys::{
     ann_log_prefix, catalog_prefix, compaction_prefix, kind, kv_key, meta_key, prefix_end,
     vector_prefix, DATA_END,
@@ -44,6 +45,7 @@ use crate::keys::{
 use crate::merge::{MergeKind, RowMerge};
 use crate::range::KeyRange;
 use crate::schema::{ConflictMode, DataModel, HnswSettings, TableSchema, VectorColDef};
+use crate::stats::CatalogCache;
 use crate::store::{Keyed, ModelStore, VectorHit, WideRow};
 use crate::vector::{decode_vector, distance};
 use crate::Durability;
@@ -143,6 +145,8 @@ pub(crate) struct PendingOp {
 pub struct ModelDb {
     indexer: Arc<Indexer>,
     thread: Option<JoinHandle<()>>,
+    // Day 56: schema / stats cache aur auto-analyze.
+    pub(crate) catalog: CatalogCache,
 }
 
 impl Drop for ModelDb {
@@ -168,7 +172,11 @@ impl ModelDb {
         manager.engine().set_merge_operator(Arc::new(RowMerge));
         manager.set_conflict_grouper(table_of_key);
         let (indexer, thread) = Indexer::start(manager, params);
-        Arc::new(Self { indexer, thread })
+        Arc::new(Self {
+            indexer,
+            thread,
+            catalog: CatalogCache::default(),
+        })
     }
 
     /// Neeche ka transaction manager.
@@ -640,7 +648,8 @@ impl ModelTxn {
     }
     /// Table ka schema.
     pub fn get_table(&self, name: &str) -> Result<Option<TableSchema>> {
-        Catalog::get_table(&self.txn, name)
+        // cache sirf JSON decode bachata hai; bytes isi transaction ke snapshot se
+        self.db.catalog.schema(&self.txn, name)
     }
     /// Secondary index (dekho `ModelStore::create_index`).
     pub fn create_index(&mut self, table: &str, index: &str, column: &str) -> Result<TableSchema> {
@@ -681,6 +690,10 @@ impl ModelTxn {
         // Schema badlav kimti aur kam hote hain: hamesha Strict.
         self.txn.note_table_durability(Some(Durability::Strict));
         ModelStore::drop_table(&mut self.txn, &schema)?;
+        let stats = stats_key(schema.id);
+        if self.txn.get(&stats)?.is_some() {
+            self.txn.delete(&stats)?;
+        }
         // Is transaction ke pending vector badlav us table ke the: graph mein na lagao.
         let dead: Vec<u32> = schema.vector_cols.iter().map(|v| v.index_id).collect();
         self.pending.retain(|op| !dead.contains(&op.index_id));

@@ -37,6 +37,7 @@ enum Value {
     Compaction(CompactionStrategy),
     Order(Vec<OrderKey>),
     Mode(ConflictMode),
+    Statement(Box<Op>),
 }
 
 // Match fail: kahan (token index) aur kya chahiye tha.
@@ -538,6 +539,7 @@ impl Language {
             SlotKind::Int => Value::Int(self.int(cur)?),
             SlotKind::OrderList => Value::Order(self.list(cur, Self::order_key)?),
             SlotKind::Path => Value::Path(self.path(cur)?),
+            SlotKind::Statement => Value::Statement(Box::new(self.statement(cur)?)),
             SlotKind::Projection => match &self.star {
                 Some(star) if self.eat_seq(cur, star) => Value::Projection(Projection::All),
                 _ => Value::Projection(self.projection(cur)?),
@@ -597,6 +599,45 @@ impl Language {
                 return cur.fail(format!("compaction strategy ({})", all.join(" ya ")));
             }
         })
+    }
+
+    // Explain ke andar ka statement: baaki bache saare tokens. Sirf read commands (fetch / nearest), to explain kabhi
+    // kuch badalta nahi aur khud ke andar bhi nahi aata.
+    fn statement(&self, cur: &mut Cur<'_>) -> M<Op> {
+        // prefix mein sirf keywords hain (param nahi), to params ki ginti slice par bhi sahi rehti hai
+        let rest = cur.toks.get(cur.pos..).unwrap_or_default();
+        let mut found = None;
+        let mut furthest: Option<Fail> = None;
+        for cmd in &self.commands {
+            if !matches!(cmd.kind, OpKind::Fetch | OpKind::Nearest) {
+                continue;
+            }
+            match self.match_command(cmd, rest, cur.binding) {
+                Ok(caps) if found.is_none() => found = Some((cmd, caps)),
+                Ok(_) => return cur.fail("ek hi matlab wala statement"),
+                Err(f) => {
+                    if furthest.as_ref().is_none_or(|b| f.pos > b.pos) {
+                        furthest = Some(f);
+                    }
+                }
+            }
+        }
+        let Some((cmd, caps)) = found else {
+            let inner = furthest.unwrap_or(Fail {
+                pos: 0,
+                expected: "read statement".into(),
+            });
+            return Err(Fail {
+                pos: cur.pos + inner.pos,
+                expected: inner.expected,
+            });
+        };
+        let op = self.build_op(cmd, caps).map_err(|expected| Fail {
+            pos: cur.pos,
+            expected,
+        })?;
+        cur.pos = cur.toks.len();
+        Ok(op)
     }
 
     fn match_nodes(
@@ -847,6 +888,13 @@ impl Language {
                     },
                 }
             }
+            OpKind::Analyze => Op::Analyze {
+                table: ident(c, "table")?,
+            },
+            OpKind::Explain => match c.remove("stmt") {
+                Some(Value::Statement(op)) => Op::Explain(op),
+                _ => return Err("slot `stmt` nahi mila".into()),
+            },
             OpKind::DropTable => Op::DropTable {
                 name: ident(c, "name")?,
             },
