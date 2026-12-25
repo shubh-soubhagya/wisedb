@@ -209,6 +209,10 @@ Docs intent ke hisaab se folders mein baante gaye hain. Index: [docs/README.md](
 | [docs/decisions/0037-durability.md](docs/decisions/0037-durability.md) | Durability levels faisle. | Docs. |
 | [docs/daily-log/day-41-merge-operators.md](docs/daily-log/day-41-merge-operators.md) | Day 41 record. | Roz ka record. |
 | [docs/decisions/0038-merge-operators.md](docs/decisions/0038-merge-operators.md) | Merge operators faisle. | Docs. |
+| [crates/wisedb-model/tests/ddl_conflict.rs](crates/wisedb-model/tests/ddl_conflict.rs) | DDL vs concurrent writer interleavings. | Test. |
+| [crates/wisedb-txn/tests/guard.rs](crates/wisedb-txn/tests/guard.rs) | Commit guard semantics. | Test. |
+| [crates/wisedb-bench/src/bin/bench_guard.rs](crates/wisedb-bench/src/bin/bench_guard.rs) | Schema guard ka commit cost. | Bench. |
+| [docs/decisions/0042-ddl-writer-conflict.md](docs/decisions/0042-ddl-writer-conflict.md) | DDL/writer conflict faisle. | Docs. |
 | [docs/daily-log/day-43-streaming-cursors.md](docs/daily-log/day-43-streaming-cursors.md) | Day 43 record. | Roz ka record. |
 | [docs/decisions/0029-streaming-cursors.md](docs/decisions/0029-streaming-cursors.md) | Streaming/cursor faisle. | Docs. |
 | [crates/wisedb-exec/src/stream.rs](crates/wisedb-exec/src/stream.rs) | `execute_stream` aur `Cursor`. | Bade nateeje chunks mein. |

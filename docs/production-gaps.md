@@ -53,7 +53,8 @@ Note: list ke claims code padh kar the; P0 ke teeno maine pehle verify/reproduce
 - [x] **Durability levels** (Day 40): Strict (default) / Async per session, request ya table. Decision 0037. Baaki: cluster mein Async ka asar nahi, table level ka ALTER nahi.
 - [ ] Async durability: 16 threads par max lag 401 ms napa jabki `--async-sync-ms` 10 hai; loss window ka wada tab tak pakka nahi.
 - [x] **Merge operators + conflict mode** (Day 41): hot counters par conflict nahi. Decision 0038. Baaki: indexed columns par merge nahi, non-commutative hot rows ke liye row locks (Day 42), conflict stats restart par reset.
-- [ ] Index banate waqt chal rahe writes ki rows index se chhoot sakti hain (unique index duplicate miss kar sakta hai); DDL ko writers ke saath conflict detection chahiye.
+- [x] DDL aur concurrent writers ab conflict karte hain, index rows nahi chhodta (decision 0042).
+- [ ] Online index build nahi: lagataar writes wali table par `CREATE INDEX` / `DROP TABLE` baar-baar `Conflict` de sakta hai.
 - [ ] Index range aur full scan ke beech cost-based chunaav nahi (Day 56).
 - [x] **Prepared statements + params** (Day 37): `Prepare`, `statement_id` + binary `params`, injection ka rasta band. Decision 0031. Tests: `wisedb-lang/tests/prepared.rs`, `wisedb-server/tests/prepared.rs`. Baaki: text parser khud dheema.
 - [x] **Async HNSW indexing** (Day 36): commit graph ko nahi chhoota; index log + background indexer + delta search; `--ann-max-delta`. Ingest ke dauran search p99 58.7 -> 17.6 ms. Decision 0030. Test: `wisedb-model/tests/ann_async.rs`. Baaki: kabhi-kabhi ~200 ms lock wait (wajah pata nahi).
