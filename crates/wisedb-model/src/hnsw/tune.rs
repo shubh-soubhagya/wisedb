@@ -40,6 +40,20 @@ const TUNED_K: usize = 10;
 // Bade `k` par beam kam se kam itni (bina target wali query ka default bhi yahi hai).
 const LARGE_K_FLOOR: usize = 64;
 
+// Ground truth mein ek udhaar par itne nodes: isse lambi der graph ka lock nahi pakda jaata.
+const TRUTH_CHUNK: u32 = 2048;
+
+// Tune ko graph thodi-thodi der ke liye udhaar dene wala: seedha `Hnsw`, ya lock ke peeche wala.
+pub(crate) trait Lend: Sync {
+    fn lend<R>(&self, f: impl FnOnce(&Hnsw) -> R) -> R;
+}
+
+impl Lend for Hnsw {
+    fn lend<R>(&self, f: impl FnOnce(&Hnsw) -> R) -> R {
+        f(self)
+    }
+}
+
 impl Hnsw {
     /// Recall@10 par chune `tuned` `ef` ko `k` nateejon wali query ke liye badhao. `k <= 10` par `tuned` hi; upar
     /// `tuned * k / 10` (upar ko gol), kam se kam 64, zyada se zyada 4096. Search vaise bhi `max(ef, k)` leti hai.
@@ -156,11 +170,17 @@ impl Hnsw {
         sum as f64 / count.max(1) as f64
     }
 
-    // Sample node `skip` ko chhod kar uske vector `q` ke exact top-`k` live ids (brute force).
-    fn exact_ids(&self, q: &[f32], skip: u32, k: usize) -> HashSet<u64> {
-        let mut heap: BinaryHeap<Cand> = BinaryHeap::with_capacity(k + 1);
+    // Nodes `from..to` (bina `skip`) ko `q` ke top-`k` heap mein milao (brute force ka ek tukda).
+    fn scan_top(
+        &self,
+        q: &[f32],
+        skip: u32,
+        k: usize,
+        (from, to): (u32, u32),
+        heap: &mut BinaryHeap<Cand>,
+    ) {
         let mut decode = Vec::new();
-        for n in 0..self.ids.len() as u32 {
+        for n in from..to {
             if n == skip || self.deleted[n as usize] {
                 continue;
             }
@@ -175,7 +195,6 @@ impl Hnsw {
                 heap.push(c);
             }
         }
-        heap.into_iter().map(|c| self.ids[c.n as usize]).collect()
     }
 
     /// Sabse chhota `ef` jiske saath recall@`k` `target` (0..=1) tak pahunche, `samples` sample queries par binary
@@ -185,74 +204,18 @@ impl Hnsw {
     /// na traversal mein. Sirf jawab se hatana kaafi nahi: us node ki apni neighbour list hi lagbhag jawab hai. (0.80
     /// target par asli recall 0.60 nikalta tha.) Phir bhi andaaza hai: asli queries data se door hon to recall kam hoga.
     pub fn tune_ef(&self, target: f64, k: usize, samples: usize) -> usize {
-        let live: Vec<u32> = (0..self.ids.len() as u32)
-            .filter(|&n| !self.deleted[n as usize])
-            .collect();
-        if live.len() <= k + 1 || k == 0 || samples == 0 {
-            return k.max(1); // itne kam vectors par har beam sab dekh leti hai
-        }
-        let step = (live.len() / samples).max(1);
-        let queries: Vec<(u32, Vec<f32>)> = live
-            .iter()
-            .step_by(step)
-            .take(samples)
-            .map(|&n| {
-                let mut buf = Vec::new();
-                (n, self.vectors.get(n, &mut buf).to_vec())
-            })
-            .collect();
-        // Ground truth saare cores par (sabse mehnga hissa).
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-        let per = queries.len().div_ceil(threads).max(1);
-        let truth: Vec<HashSet<u64>> = std::thread::scope(|s| {
-            let parts: Vec<_> = queries
-                .chunks(per)
-                .map(|part| {
-                    s.spawn(move || {
-                        part.iter()
-                            .map(|(n, q)| self.exact_ids(q, *n, k))
-                            .collect::<Vec<_>>()
-                    })
-                })
-                .collect();
-            parts
-                .into_iter()
-                .flat_map(|p| p.join().unwrap_or_default())
-                .collect()
-        });
-        let good_enough = |ef: usize| {
-            let found: usize = queries
-                .iter()
-                .zip(&truth)
-                .map(|((n, q), want)| {
-                    let got = self.search_without(q, *n, k, ef);
-                    got.iter().filter(|id| want.contains(id)).count()
-                })
-                .sum();
-            found as f64 >= target * (truth.len() * k) as f64
-        };
-        // Pehle upar ki seema dhoondo (dugna karte hue), phir beech mein binary search.
-        let (mut low, mut high) = (k, k);
-        while !good_enough(high) {
-            if high >= MAX_EF {
-                return MAX_EF;
-            }
-            low = high + 1;
-            high = (high * 2).min(MAX_EF);
-        }
-        while low < high {
-            let mid = (low + high) / 2;
-            if good_enough(mid) {
-                high = mid;
-            } else {
-                low = mid + 1;
-            }
-        }
-        high
+        tune_on(self, target, k, samples, threads)
     }
 
     // `search` jaisa, par node `skip` ko graph mein maante hi nahi. Top-`k` ids.
-    fn search_without(&self, query: &[f32], skip: u32, k: usize, ef: usize) -> Vec<u64> {
+    fn search_without(
+        &self,
+        query: &[f32],
+        (skip, end): (u32, u32),
+        k: usize,
+        ef: usize,
+    ) -> Vec<u64> {
         let Some((entry, top)) = self.entry else {
             return Vec::new();
         };
@@ -283,7 +246,7 @@ impl Hnsw {
             for layer in (1..=top).rev() {
                 cur = self.greedy(&graph, &q, cur, layer, &mut st, &mut sc.decode);
             }
-            let accept = |n: u32| n != skip && !self.deleted[n as usize];
+            let accept = |n: u32| n != skip && n < end && !self.deleted[n as usize];
             let patience = self.options.patience;
             self.search_layer(
                 &graph,
@@ -303,4 +266,93 @@ impl Hnsw {
                 .collect()
         })
     }
+}
+
+// `Hnsw::tune_ef` ka kaam. Har `lend` chhota hai (ek chunk ya ek search), taaki beech mein writer lock le sake.
+// Tune shuru hone ke baad jude nodes (`>= end`) na truth mein, na jawab mein.
+pub(crate) fn tune_on<L: Lend>(
+    src: &L,
+    target: f64,
+    k: usize,
+    samples: usize,
+    threads: usize,
+) -> usize {
+    let picked = src.lend(|h| {
+        let live: Vec<u32> = (0..h.ids.len() as u32)
+            .filter(|&n| !h.deleted[n as usize])
+            .collect();
+        if live.len() <= k + 1 || k == 0 || samples == 0 {
+            return None;
+        }
+        let step = (live.len() / samples).max(1);
+        let queries: Vec<(u32, Vec<f32>)> = live
+            .iter()
+            .step_by(step)
+            .take(samples)
+            .map(|&n| {
+                let mut buf = Vec::new();
+                (n, h.vectors.get(n, &mut buf).to_vec())
+            })
+            .collect();
+        Some((queries, h.ids.len() as u32))
+    });
+    let Some((queries, end)) = picked else {
+        return k.max(1); // itne kam vectors par har beam sab dekh leti hai
+    };
+    let exact_ids = |skip: u32, q: &[f32]| -> HashSet<u64> {
+        let mut heap = BinaryHeap::with_capacity(k + 1);
+        for from in (0..end).step_by(TRUTH_CHUNK as usize) {
+            let to = end.min(from.saturating_add(TRUTH_CHUNK));
+            src.lend(|h| h.scan_top(q, skip, k, (from, to), &mut heap));
+        }
+        src.lend(|h| heap.iter().map(|c| h.ids[c.n as usize]).collect())
+    };
+    // Ground truth `threads` cores par (sabse mehnga hissa).
+    let per = queries.len().div_ceil(threads.max(1)).max(1);
+    let truth: Vec<HashSet<u64>> = std::thread::scope(|s| {
+        let parts: Vec<_> = queries
+            .chunks(per)
+            .map(|part| {
+                let exact_ids = &exact_ids;
+                s.spawn(move || {
+                    part.iter()
+                        .map(|(n, q)| exact_ids(*n, q))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        parts
+            .into_iter()
+            .flat_map(|p| p.join().unwrap_or_default())
+            .collect()
+    });
+    let good_enough = |ef: usize| {
+        let found: usize = queries
+            .iter()
+            .zip(&truth)
+            .map(|((n, q), want)| {
+                let got = src.lend(|h| h.search_without(q, (*n, end), k, ef));
+                got.iter().filter(|id| want.contains(id)).count()
+            })
+            .sum();
+        found as f64 >= target * (truth.len() * k) as f64
+    };
+    // Pehle upar ki seema dhoondo (dugna karte hue), phir beech mein binary search.
+    let (mut low, mut high) = (k, k);
+    while !good_enough(high) {
+        if high >= MAX_EF {
+            return MAX_EF;
+        }
+        low = high + 1;
+        high = (high * 2).min(MAX_EF);
+    }
+    while low < high {
+        let mid = (low + high) / 2;
+        if good_enough(mid) {
+            high = mid;
+        } else {
+            low = mid + 1;
+        }
+    }
+    high
 }

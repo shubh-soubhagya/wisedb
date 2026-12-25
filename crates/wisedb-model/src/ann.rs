@@ -82,8 +82,8 @@ pub struct AnnIndex {
 }
 
 // Auto-tune: recall@10 par, itni sample queries se.
-const TUNE_K: usize = 10;
-const TUNE_SAMPLES: usize = 200;
+pub(crate) const TUNE_K: usize = 10;
+pub(crate) const TUNE_SAMPLES: usize = 200;
 // Itne se bade bulk build par saare cores; chhote par ek thread (graph har baar same).
 const PARALLEL_FROM: usize = 10_000;
 
@@ -128,19 +128,28 @@ impl AnnIndex {
         Ok(())
     }
 
-    /// Recall target ho aur data pichhli tuning se do guna ho gaya ho (ya tune hua hi na ho) to `ef` dobara chuno.
-    pub(crate) fn retune_if_needed(&self) {
-        let Some(target) = self.target else {
-            return;
-        };
+    // Tune ka waqt aa gaya (target hai, aur data pichhli tuning se do guna ya tune hua hi nahi) to target lautao aur
+    // abhi ki ginti darj kar lo, taaki wahi tune dobara shuru na ho.
+    pub(crate) fn claim_retune(&self) -> Option<f64> {
+        let target = self.target?;
         let rows = self.hnsw.len();
         let last = self.tuned_rows.load(Ordering::Relaxed);
         if rows == 0 || (last != 0 && rows < last.saturating_mul(2)) {
-            return;
+            return None;
         }
-        let ef = self.hnsw.tune_ef(target, TUNE_K, TUNE_SAMPLES);
-        self.tuned_ef.store(ef, Ordering::Relaxed);
         self.tuned_rows.store(rows, Ordering::Relaxed);
+        Some(target)
+    }
+
+    pub(crate) fn set_tuned_ef(&self, ef: usize) {
+        self.tuned_ef.store(ef, Ordering::Relaxed);
+    }
+
+    // Isi thread par tune (pehla build: graph abhi kisi ko dikha hi nahi). Baad ke tune indexer alag thread par karta hai.
+    pub(crate) fn retune_if_needed(&self) {
+        if let Some(target) = self.claim_retune() {
+            self.set_tuned_ef(self.hnsw.tune_ef(target, TUNE_K, TUNE_SAMPLES));
+        }
     }
 
     /// Auto-tune se chuna `ef` (target na ho ya khaali index ho to `None`).
@@ -320,6 +329,12 @@ impl ModelDb {
     /// Kisi index ke itne se zyada badlav graph mein lagne baaki hon to naye vector commits dheere hote hain.
     pub fn set_ann_max_delta(&self, max: usize) {
         self.indexer.max_delta.store(max, Ordering::Relaxed);
+    }
+
+    /// **Sirf tests:** is index ka background `ef` tune chal raha ho to uska intezaar. Stable API nahi.
+    #[doc(hidden)]
+    pub fn wait_ann_tuned(&self, vector_index_id: u32) {
+        self.indexer.join_tuner(vector_index_id);
     }
 
     /// **Sirf tests:** indexer thread roko / chalao. Stable API nahi.
