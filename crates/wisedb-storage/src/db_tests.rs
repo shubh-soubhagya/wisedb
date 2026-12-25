@@ -1552,7 +1552,7 @@ fn db_opens_from_toml_options() {
     assert!(db.metrics().flushes >= 1);
 }
 
-// ---- Async fsync late (decision 0055): atki disk par loss window seemit ----
+// ---- Async fsync late (decision 0056): atki disk par loss window seemit ----
 
 // Pehla fsync `release` tak atka hua db. Lautata hai: db, "fsync shuru hua" ka signal, aur chhodne wala sender.
 fn db_with_stuck_fsync(
