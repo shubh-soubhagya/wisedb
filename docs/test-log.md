@@ -31468,3 +31468,9 @@ running 0 tests
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 
 ```
+
+## Day 55: inverted index (+ column families merge)
+
+cargo test --workspace, 2 runs: har run passed=586 failed=0 ignored=8. clippy aur doc -D warnings saaf.
+
+Aage se: har merge par 1 run (locking / txn / storage / Raft code badle to 3), yahan sirf summary.
