@@ -35,8 +35,25 @@ impl Adjacency for Without<'_> {
 
 // `ef` ki upari seema: isse aage target na mile to yahi.
 const MAX_EF: usize = 4096;
+// Auto-tune is `k` ke recall par hota hai.
+const TUNED_K: usize = 10;
+// Bade `k` par beam kam se kam itni (bina target wali query ka default bhi yahi hai).
+const LARGE_K_FLOOR: usize = 64;
 
 impl Hnsw {
+    /// Recall@10 par chune `tuned` `ef` ko `k` nateejon wali query ke liye badhao. `k <= 10` par `tuned` hi; upar
+    /// `tuned * k / 10` (upar ko gol), kam se kam 64, zyada se zyada 4096. Search vaise bhi `max(ef, k)` leti hai.
+    /// `k > 10` par target **naapa nahi** jaata, ye jaan-boojhkar udaar andaaza hai.
+    pub fn ef_for_k(tuned: usize, k: usize) -> usize {
+        if k <= TUNED_K {
+            return tuned;
+        }
+        tuned
+            .saturating_mul(k)
+            .div_ceil(TUNED_K)
+            .clamp(LARGE_K_FLOOR, MAX_EF)
+    }
+
     /// Andar ke node ids ko `kind` ke kram mein badlo. Bahar ke ids aur jawab wahi rehte hain (sirf bilkul barabar
     /// distance wale alag kram mein traverse ho sakte hain). Kuch der ke liye vectors ki do copy RAM mein hoti hain.
     pub fn reorder(&mut self, kind: Reorder) {

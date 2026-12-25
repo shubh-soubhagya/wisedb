@@ -1001,8 +1001,9 @@ impl ModelTxn {
         Ok(scored.into_iter().map(|(_, pk)| pk).collect())
     }
 
-    /// Is column ke graph ka auto-tuned `ef` (recall target ho tabhi). Graph na bana ho to banata hai.
-    pub fn tuned_ef(&self, schema: &TableSchema, column: &str) -> Result<Option<usize>> {
+    /// Is column ke graph ka auto-tuned `ef`, `k` nateejon ke liye (recall target ho tabhi; dekho `Hnsw::ef_for_k`).
+    /// Graph na bana ho to banata hai.
+    pub fn tuned_ef(&self, schema: &TableSchema, column: &str, k: usize) -> Result<Option<usize>> {
         let col = schema
             .columns
             .iter()
@@ -1014,7 +1015,8 @@ impl ModelTxn {
             .find(|v| v.col == col)
             .ok_or_else(|| ModelError::NotFound(format!("vector column `{column}`")))?;
         let slot = self.db.index(vc)?;
-        self.db.with_graph(&slot, |g| Ok(g.tuned_ef()))
+        self.db
+            .with_graph(&slot, |g| Ok(g.tuned_ef().map(|ef| Hnsw::ef_for_k(ef, k))))
     }
 
     /// Exact brute-force search (storage se, dekho `ModelStore::vector_search`).

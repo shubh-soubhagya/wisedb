@@ -165,6 +165,42 @@ fn auto_tuned_ef_reaches_the_target_on_other_queries() {
     assert_eq!(tiny.tune_ef(0.99, 10, 200), 10);
 }
 
+// `ef` recall@10 par chuna jaata hai; bade `k` wali query ko `ef_for_k` se bhi target milna chahiye.
+#[test]
+fn tuned_ef_scaled_for_large_k_still_reaches_the_target() {
+    assert_eq!(Hnsw::ef_for_k(37, 1), 37);
+    assert_eq!(Hnsw::ef_for_k(37, 10), 37);
+    assert_eq!(Hnsw::ef_for_k(10, 11), 64); // floor
+    assert_eq!(Hnsw::ef_for_k(37, 25), 93); // 92.5 upar ko
+    assert_eq!(Hnsw::ef_for_k(100, 50), 500);
+    assert_eq!(Hnsw::ef_for_k(4_000, 100), 4_096); // cap
+    let params = HnswParams {
+        m: 6,
+        ef_construction: 60,
+        ..HnswParams::default()
+    };
+    let mut g = Hnsw::new(DIM, Metric::L2, params).expect("new");
+    g.insert_bulk(items(5_000), 1).expect("bulk");
+    let ef = Hnsw::ef_for_k(g.tune_ef(0.90, 10, 200), 50);
+    let mut flat = FlatIndex::new(DIM, Metric::L2);
+    for (i, v) in items(5_000) {
+        flat.insert(i, v).expect("insert");
+    }
+    let mut found = 0;
+    for q in 0..100u64 {
+        let query = vector(5_000_000 + q);
+        let truth: Vec<u64> = flat
+            .search(&query, 50, None)
+            .expect("flat")
+            .iter()
+            .map(|h| h.0)
+            .collect();
+        let got = g.search(&query, 50, ef, None).expect("search");
+        found += got.iter().filter(|h| truth.contains(&h.0)).count();
+    }
+    assert!(found as f64 / 5_000.0 >= 0.90, "ef {ef}: {found}/5000");
+}
+
 #[test]
 fn early_termination_does_less_work() {
     let build = |patience| {
