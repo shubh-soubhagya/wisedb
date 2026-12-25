@@ -376,7 +376,8 @@ impl Indexer {
             let g = rd(graph);
             (g.hnsw.nodes(), g.hnsw.dead())
         };
-        if slot.dirty.load(Ordering::Relaxed) >= self.every_for(nodes) || needs_cleaning(nodes, dead)
+        if slot.dirty.load(Ordering::Relaxed) >= self.every_for(nodes)
+            || needs_cleaning(nodes, dead)
         {
             self.wake_upkeep();
         }

@@ -138,8 +138,10 @@ impl Hnsw {
         for n in 0..count {
             r.take(&mut row)?;
             let mut words = row
-                .chunks_exact(4)
-                .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| u32::from_le_bytes(*b));
             let len = words.next().unwrap_or(0) as usize;
             if len > max0 {
                 return Err(bad("layer 0 ki list bahut lambi"));
@@ -176,8 +178,10 @@ impl Hnsw {
             vector.clear();
             vector.extend(
                 bytes
-                    .chunks_exact(4)
-                    .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])),
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| f32::from_le_bytes(*b)),
             );
             g.vectors.push(&vector); // file mein pehle se andar wala (normalize) roop
         }

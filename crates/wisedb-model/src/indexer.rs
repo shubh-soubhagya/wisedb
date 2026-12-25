@@ -277,11 +277,11 @@ pub(crate) struct Indexer {
     // Trim aur slot hatana ek saath nahi: hataye hue graph ka trim naye graph ki entries na mita de.
     trim_gate: Mutex<()>,
     signal: Mutex<Signal>,
-    wake: Condvar,     // indexer thread ke liye
-    progress: Condvar, // ruke hue commits / `wait_idle` ke liye
-    tend: Condvar,     // dekhbhaal (checkpoint, cleanup) wale thread ke liye
+    wake: Condvar,        // indexer thread ke liye
+    progress: Condvar,    // ruke hue commits / `wait_idle` ke liye
+    tend: Condvar,        // dekhbhaal (checkpoint, cleanup) wale thread ke liye
     stopping: AtomicBool, // band ho rahe hain: lamba checkpoint / cleanup beech mein chhod do
-    dir: PathBuf,      // checkpoint files ka folder
+    dir: PathBuf,         // checkpoint files ka folder
     policy: upkeep::Policy,
     pub(crate) max_delta: AtomicUsize,
     pub(crate) trim_every: AtomicUsize,
@@ -733,7 +733,11 @@ impl Indexer {
         txn.put(&trim_mark_key(id), &last.to_be_bytes())?;
         txn.commit()?;
         // Batch bhari thi to `last` ts ki aur entries bachi ho sakti hain, isliye tab `+1` nahi.
-        maint.trimmed_to = if keys.len() == TRIM_BATCH { last } else { below };
+        maint.trimmed_to = if keys.len() == TRIM_BATCH {
+            last
+        } else {
+            below
+        };
         Ok(true)
     }
 }

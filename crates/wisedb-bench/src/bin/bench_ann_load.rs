@@ -29,8 +29,10 @@ fn read_fvecs(path: &str, limit: usize) -> Vec<Vec<f32>> {
         let mut row = vec![0u8; u32::from_le_bytes(head) as usize * 4];
         file.read_exact(&mut row).expect("adhoori row");
         out.push(
-            row.chunks_exact(4)
-                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            row.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_le_bytes(*b))
                 .collect(),
         );
     }
