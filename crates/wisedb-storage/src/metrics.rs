@@ -36,6 +36,7 @@ pub(crate) struct Metrics {
     pub manifest_rewrites: AtomicU64,
     pub strict_writes: AtomicU64,
     pub async_writes: AtomicU64,
+    pub async_backpressure: AtomicU64,
     pub expired_dropped: AtomicU64,
     pub expired_files_dropped: AtomicU64,
     pub tombstone_compactions: AtomicU64,
@@ -95,6 +96,7 @@ impl Metrics {
             manifest_rewrites: Self::load(&self.manifest_rewrites),
             strict_writes: Self::load(&self.strict_writes),
             async_writes: Self::load(&self.async_writes),
+            async_backpressure: Self::load(&self.async_backpressure),
             async_lag_ms: 0,
             async_lag_max_ms: 0,
             expired_dropped: Self::load(&self.expired_dropped),
@@ -165,6 +167,8 @@ pub struct MetricsSnapshot {
     pub strict_writes: u64,
     /// `Durability::Async` level par WAL mein likhe records.
     pub async_writes: u64,
+    /// Kitni Async writes ko fsync bahut late hone ki wajah se khud durable hone tak rukna pada.
+    pub async_backpressure: u64,
     /// Abhi sabse purani bina-fsync Async write kitni purani hai (ms); 0 = koi pending nahi.
     pub async_lag_ms: u64,
     /// Ab tak ka sabse bada "Async append se fsync tak" ka waqt (ms).
@@ -190,7 +194,7 @@ impl std::fmt::Display for MetricsSnapshot {
              bloom_checks={} bloom_skips={} cache_hits={} cache_misses={} cache_evictions={} \
              cache_insert_retries={} group_syncs={} write_slowdowns={} write_stops={} stall_micros={} \
              checkpoint_rotations={} compaction_bytes={} compaction_throttle_micros={} manifest_rewrites={} \
-             strict_writes={} async_writes={} async_lag_ms={} async_lag_max_ms={} flush_bytes_written={} \
+             strict_writes={} async_writes={} async_backpressure={} async_lag_ms={} async_lag_max_ms={} flush_bytes_written={} \
              compaction_bytes_written={} trivial_moves={} expired_dropped={} expired_files_dropped={} \
              tombstone_compactions={} tombstones_skipped={} tombstones_skipped_per_scan={:?}",
             self.puts,
@@ -218,6 +222,7 @@ impl std::fmt::Display for MetricsSnapshot {
             self.manifest_rewrites,
             self.strict_writes,
             self.async_writes,
+            self.async_backpressure,
             self.async_lag_ms,
             self.async_lag_max_ms,
             self.flush_bytes_written,

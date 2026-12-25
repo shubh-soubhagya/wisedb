@@ -7,7 +7,7 @@
 | Level | Ack kab | Crash (process ya power) mein kya ja sakta hai |
 |---|---|---|
 | `Strict` (default) | WAL fsync ke baad (group commit) | kuch nahi |
-| `Async` | record WAL ke memory buffer mein pahunchte hi | aakhri `--async-sync-ms` (default 10) + ek fsync ke waqt ke writes |
+| `Async` | record WAL ke memory buffer mein pahunchte hi | aakhri `--async-sync-ms` (default 10) + do fsync ke waqt ke writes (atki disk par seema ke liye dekho 0056) |
 | periodic (`--durability periodic`) | jis commit ne level nahi bataya wo `Async` | wahi, poore DB par |
 
 `Async` record abhi **user-space buffer** mein hai, OS ke paas nahi. Isliye sirf power cut nahi, **process crash** mein bhi wo window ja sakti hai. Saaf band (`Db` drop) buffer ko disk par likh kar jaata hai.

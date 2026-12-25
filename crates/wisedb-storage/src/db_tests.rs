@@ -13,7 +13,7 @@ use tempfile::{tempdir, TempDir};
 
 use crate::compaction::{CompactionJob, CompactionPicker, LeveledPicker, PickInput};
 use crate::{
-    CompactionFilter, CompactionSession, Db, DbOptions, Engine, Entry, SsTableOptions,
+    CompactionFilter, CompactionSession, Db, DbOptions, Durability, Engine, Entry, SsTableOptions,
     StorageError, SyncMode, Wal, WalRecord, WriteBatch,
 };
 
@@ -1550,4 +1550,104 @@ fn db_opens_from_toml_options() {
     db.flush().unwrap();
     assert_eq!(live_scan(&db).len(), 400);
     assert!(db.metrics().flushes >= 1);
+}
+
+// ---- Async fsync late (decision 0055): atki disk par loss window seemit ----
+
+// Pehla fsync `release` tak atka hua db. Lautata hai: db, "fsync shuru hua" ka signal, aur chhodne wala sender.
+fn db_with_stuck_fsync(
+    dir: &tempfile::TempDir,
+    max_late_ms: u64,
+) -> (
+    Arc<Db>,
+    std::sync::mpsc::Receiver<()>,
+    std::sync::mpsc::Sender<()>,
+) {
+    let options = DbOptions {
+        sync_mode: SyncMode::EveryWrite,
+        async_sync_ms: 1,
+        async_max_late_ms: max_late_ms,
+        ..opts(usize::MAX)
+    };
+    let db = Arc::new(open(dir, options));
+    let (started_tx, started) = std::sync::mpsc::channel();
+    let (release, release_rx) = std::sync::mpsc::channel::<()>();
+    let gate = std::sync::Mutex::new(Some(release_rx));
+    db.set_before_sync_hook(Arc::new(move || {
+        // Sirf pehla fsync atke: `take` ke baad wale seedhe nikal jaate hain.
+        let first = gate.lock().unwrap().take();
+        if let Some(rx) = first {
+            let _ = started_tx.send(());
+            let _ = rx.recv();
+        }
+    }));
+    (db, started, release)
+}
+
+// Ek Async write alag thread par; `Receiver` mein tab aata hai jab write lautti hai.
+fn async_put_in_thread(db: &Arc<Db>, key: &str) -> std::sync::mpsc::Receiver<()> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let db = Arc::clone(db);
+    let mut batch = WriteBatch::new();
+    batch.put(b(key), b("v"));
+    std::thread::spawn(move || {
+        db.write_batch_with(batch, Durability::Async).unwrap();
+        let _ = tx.send(());
+    });
+    rx
+}
+
+#[test]
+fn async_writers_wait_once_the_fsync_is_too_late() {
+    let dir = tempdir().unwrap();
+    let (db, started, release) = db_with_stuck_fsync(&dir, 20);
+    let patience = std::time::Duration::from_secs(10);
+    // Pehli write turant ack hoti hai; syncer uska fsync shuru karke atak jaata hai.
+    async_put_in_thread(&db, "a")
+        .recv_timeout(patience)
+        .unwrap();
+    started.recv_timeout(patience).unwrap();
+    // Seema (1 + 20 ms) paar hone tak metric dekhte raho: chal rahe fsync wali write bhi ginti mein honi chahiye.
+    let deadline = std::time::Instant::now() + patience;
+    while db.metrics().async_lag_ms < 21 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "lag metric badhi hi nahi"
+        );
+        std::thread::yield_now();
+    }
+    let second = async_put_in_thread(&db, "b");
+    assert!(
+        second
+            .recv_timeout(std::time::Duration::from_millis(300))
+            .is_err(),
+        "fsync atka hai aur late: naya Async ack nahi hona chahiye"
+    );
+    release.send(()).unwrap();
+    second.recv_timeout(patience).unwrap();
+    assert_eq!(db.metrics().async_backpressure, 1);
+}
+
+#[test]
+fn async_writers_never_wait_when_the_late_limit_is_off() {
+    let dir = tempdir().unwrap();
+    let (db, started, release) = db_with_stuck_fsync(&dir, 0);
+    let patience = std::time::Duration::from_secs(10);
+    async_put_in_thread(&db, "a")
+        .recv_timeout(patience)
+        .unwrap();
+    started.recv_timeout(patience).unwrap();
+    let deadline = std::time::Instant::now() + patience;
+    while db.metrics().async_lag_ms < 21 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "lag metric badhi hi nahi"
+        );
+        std::thread::yield_now();
+    }
+    async_put_in_thread(&db, "b")
+        .recv_timeout(patience)
+        .unwrap();
+    assert_eq!(db.metrics().async_backpressure, 0);
+    release.send(()).unwrap();
 }

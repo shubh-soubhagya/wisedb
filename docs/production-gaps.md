@@ -56,7 +56,7 @@ Note: list ke claims code padh kar the; P0 ke teeno maine pehle verify/reproduce
 - [x] **TTL + tombstone-heavy compaction** (Day 51). Decision 0046. Baaki: expired vectors HNSW mein rebuild tak; idle cluster physical drop agle write par; rolling upgrade ke dauran TTL use na karein; raw KV par TTL nahi.
 - [x] **Row lock + secondary index:** lock pakadne wali txn ki index query locked rows ko purani snapshot entries se dekhti thi (badli row chhoot jaati, hati row par `Decode` error). Ab locked rows ki entries unki abhi ki value se banti hain. Test: `wisedb-model/tests/locked_index.rs`.
 - [x] **Durability levels** (Day 40): Strict (default) / Async per session, request ya table. Decision 0037. Baaki: cluster mein Async ka asar nahi, table level ka ALTER nahi.
-- [ ] Async durability: 16 threads par max lag 401 ms napa jabki `--async-sync-ms` 10 hai; loss window ka wada tab tak pakka nahi.
+- [x] **Async durability ka 401 ms lag:** wajah disk ka dheema fsync (bahari load par akela `sync_all` 373 ms, lag 1.4 s tak) + ek waqt par ek fsync. Ab `--async-max-late-ms` (100) backpressure loss window seemit karta hai. Decision 0056. Tests: `db_tests.rs::async_writers_*`. Baaki: fsync latency khud nahi ghatti (lag metric bada dikh sakta hai); do fsync overlap nahi.
 - [x] **Merge operators + conflict mode** (Day 41): hot counters par conflict nahi. Decision 0038. Baaki: indexed columns par merge nahi, non-commutative hot rows ke liye row locks (Day 42), conflict stats restart par reset.
 - [x] DDL aur concurrent writers ab conflict karte hain, index rows nahi chhodta (decision 0042).
 - [x] **Row locks** (Day 42): hot rows par retry storm nahi. Decision 0040. Baaki: wide-column, range/shared locks, nowait; lock waiters admission permit ghere rehte hain.
