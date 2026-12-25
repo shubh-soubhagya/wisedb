@@ -18,6 +18,9 @@
 //! compaction_rate_bytes = 0        # bytes/sec, 0 = koi limit nahi
 //! max_manifest_bytes = 4194304     # 0 = rewrite band
 //! async_sync_ms = 10               # Async writes kitni der mein fsync hon
+//! max_levels = 7                   # L0..L6
+//! l1_bytes = 67108864              # L1 ka lakshya size
+//! level_multiplier = 10            # har agla level itne guna
 //! sync_mode = "every_write"        # ya "os_decides", ya { every_n = 1000 }
 //!
 //! [sstable]
@@ -76,6 +79,17 @@ impl DbOptions {
                 "l0_stop_trigger l0_slowdown_trigger se chhota nahi ho sakta",
             ));
         }
+        // L0 ke neeche kam se kam L1 chahiye.
+        if !(2..=16).contains(&self.max_levels) {
+            return Err(invalid("max_levels 2 se 16 ke beech hona chahiye"));
+        }
+        if self.l1_bytes == 0 {
+            return Err(invalid("l1_bytes 0 nahi ho sakta"));
+        }
+        // 1 par levels badhti hi nahi.
+        if !(2..=1000).contains(&self.level_multiplier) {
+            return Err(invalid("level_multiplier 2 se 1000 ke beech hona chahiye"));
+        }
         // 0 = syncer bina ruke ghoomta; ek ghante se bada = "Async" ka matlab hi nahi bachta.
         if !(1..=3_600_000).contains(&self.async_sync_ms) {
             return Err(invalid("async_sync_ms 1 se 3600000 ke beech hona chahiye"));
@@ -125,6 +139,9 @@ mod tests {
             compaction_rate_bytes = 9000
             max_manifest_bytes = 4000
             sync_mode = { every_n = 500 }
+            max_levels = 5
+            l1_bytes = 7000000
+            level_multiplier = 8
 
             [sstable]
             block_size = 8192
@@ -155,6 +172,14 @@ mod tests {
             (9000, 4000)
         );
         assert_eq!(options.sync_mode, SyncMode::EveryN(500));
+        assert_eq!(
+            (
+                options.max_levels,
+                options.l1_bytes,
+                options.level_multiplier
+            ),
+            (5, 7_000_000, 8)
+        );
         assert_eq!(options.sstable.block_size, 8192);
         assert_eq!(options.sstable.bloom_bits_per_key, 12);
     }
@@ -217,6 +242,10 @@ mod tests {
             "compaction_threads = 65",
             "l0_slowdown_trigger = 0",
             "l0_stop_trigger = 5",
+            "max_levels = 1",
+            "max_levels = 17",
+            "l1_bytes = 0",
+            "level_multiplier = 1",
             "[sstable]\nblock_size = 8",
             "[sstable]\nblock_size = 1073741824",
             "[sstable]\nbloom_bits_per_key = 65",

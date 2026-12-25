@@ -11,7 +11,7 @@ use bytes::Bytes;
 use proptest::prelude::*;
 use tempfile::{tempdir, TempDir};
 
-use crate::compaction::{CompactionJob, CompactionPicker, L0Picker, PickInput};
+use crate::compaction::{CompactionJob, CompactionPicker, LeveledPicker, PickInput};
 use crate::{
     CompactionFilter, CompactionSession, Db, DbOptions, Engine, Entry, SsTableOptions,
     StorageError, SyncMode, Wal, WalRecord, WriteBatch,
@@ -938,7 +938,7 @@ fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
 // Test picker: `paused` ho to background compaction "ruki" rehti hai, warna asli niyam.
 struct PausablePicker {
     paused: AtomicBool,
-    inner: L0Picker,
+    inner: LeveledPicker,
 }
 
 impl CompactionPicker for PausablePicker {
@@ -953,7 +953,12 @@ impl CompactionPicker for PausablePicker {
 fn pause_compaction(db: &Db, trigger: usize) -> Arc<PausablePicker> {
     let picker = Arc::new(PausablePicker {
         paused: AtomicBool::new(true),
-        inner: L0Picker { trigger },
+        inner: LeveledPicker {
+            l0_trigger: trigger,
+            l1_bytes: u64::MAX,
+            multiplier: 10,
+            max_levels: 7,
+        },
     });
     db.set_picker(picker.clone());
     picker

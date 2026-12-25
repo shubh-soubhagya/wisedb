@@ -24,6 +24,9 @@ pub(crate) struct Metrics {
     pub stall_micros: AtomicU64,
     pub checkpoint_rotations: AtomicU64,
     pub compaction_bytes: AtomicU64,
+    pub flush_bytes_written: AtomicU64,
+    pub compaction_bytes_written: AtomicU64,
+    pub trivial_moves: AtomicU64,
     pub compaction_throttle_micros: AtomicU64,
     pub manifest_rewrites: AtomicU64,
     pub strict_writes: AtomicU64,
@@ -68,6 +71,9 @@ impl Metrics {
             stall_micros: Self::load(&self.stall_micros),
             checkpoint_rotations: Self::load(&self.checkpoint_rotations),
             compaction_bytes: Self::load(&self.compaction_bytes),
+            flush_bytes_written: Self::load(&self.flush_bytes_written),
+            compaction_bytes_written: Self::load(&self.compaction_bytes_written),
+            trivial_moves: Self::load(&self.trivial_moves),
             compaction_throttle_micros: Self::load(&self.compaction_throttle_micros),
             manifest_rewrites: Self::load(&self.manifest_rewrites),
             strict_writes: Self::load(&self.strict_writes),
@@ -123,6 +129,12 @@ pub struct MetricsSnapshot {
     pub checkpoint_rotations: u64,
     /// Compaction ne kitne key+value bytes padhe aur likhe.
     pub compaction_bytes: u64,
+    /// Flush ne L0 SSTables mein disk par kitne bytes likhe (file size).
+    pub flush_bytes_written: u64,
+    /// Compaction ki output SSTables ke disk bytes. (flush + ye) / user bytes = write amplification (WAL alag).
+    pub compaction_bytes_written: u64,
+    /// Kitni baar table bina dobara likhe agli level mein khiskaayi gayi.
+    pub trivial_moves: u64,
     /// Rate limiter ki wajah se compaction kitni der ruki, microseconds.
     pub compaction_throttle_micros: u64,
     /// Manifest kitni baar naya (chhota) likha gaya.
@@ -146,7 +158,8 @@ impl std::fmt::Display for MetricsSnapshot {
              bloom_checks={} bloom_skips={} cache_hits={} cache_misses={} cache_evictions={} \
              cache_insert_retries={} group_syncs={} write_slowdowns={} write_stops={} stall_micros={} \
              checkpoint_rotations={} compaction_bytes={} compaction_throttle_micros={} manifest_rewrites={} \
-             strict_writes={} async_writes={} async_lag_ms={} async_lag_max_ms={}",
+             strict_writes={} async_writes={} async_lag_ms={} async_lag_max_ms={} flush_bytes_written={} \
+             compaction_bytes_written={} trivial_moves={}",
             self.puts,
             self.deletes,
             self.batches,
@@ -174,6 +187,9 @@ impl std::fmt::Display for MetricsSnapshot {
             self.async_writes,
             self.async_lag_ms,
             self.async_lag_max_ms,
+            self.flush_bytes_written,
+            self.compaction_bytes_written,
+            self.trivial_moves,
         )
     }
 }

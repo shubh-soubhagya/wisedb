@@ -29,6 +29,35 @@ pub trait CompactionSession {
         Ok(())
     }
 
+    /// `process`, leveled compaction ke liye (Day 47): `bottommost = false` ka matlab neeche ki kisi level mein is
+    /// logical key (`expand_range(key, key)`) ka purana data ho sakta hai. Tab jo entry hatti hai uski jagah tombstone
+    /// jaana chahiye, warna neeche ki purani value "zinda" ho jaayegi. Compaction isi method ko bulata hai.
+    ///
+    /// Default: `process` chalao; neeche data ho aur kuch na nikle to tombstone. Apna `process` entries **rokne** wala
+    /// filter isko bhi khud likhe.
+    fn process_leveled(
+        &mut self,
+        key: &[u8],
+        entry: Entry,
+        bottommost: bool,
+        out: &mut Vec<(Bytes, Entry)>,
+    ) -> Result<()> {
+        // Pehle se tombstone: filter se poochhne ki zaroorat nahi.
+        if matches!(entry, Entry::Delete) {
+            if !bottommost {
+                out.push((Bytes::copy_from_slice(key), Entry::Delete));
+            }
+            return Ok(());
+        }
+        let before = out.len();
+        self.process(key, entry, out)?;
+        // Filter ne entry hataayi, par neeche purani value ho sakti hai.
+        if !bottommost && out.len() == before {
+            out.push((Bytes::copy_from_slice(key), Entry::Delete));
+        }
+        Ok(())
+    }
+
     /// Stream khatam: koi roki hui entry ho to `out` mein daalo.
     fn finish(&mut self, _out: &mut Vec<(Bytes, Entry)>) -> Result<()> {
         // Default: kuch roka hi nahi.
