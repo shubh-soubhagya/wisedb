@@ -8,6 +8,7 @@ pub mod catalog;
 pub mod datum;
 pub mod encoding;
 pub mod error;
+mod family;
 pub mod hnsw;
 pub mod hybrid;
 mod indexer;
@@ -28,6 +29,7 @@ pub use encoding::{
     decode_datum, decode_key, encode_datum, encode_key, encode_key_datum, SortOrder,
 };
 pub use error::{ModelError, Result};
+pub use family::TableFamilySpec;
 pub use hnsw::{FlatIndex, Hnsw, HnswParams};
 pub use hybrid::{Filter, HybridHit, HybridOptions, HybridResult, HybridStrategy};
 pub use indexer::{AnnStats, DEFAULT_MAX_DELTA};
@@ -43,3 +45,5 @@ pub use schema::{
 pub use store::{Keyed, ModelStore, VectorHit, WideRow};
 /// Commit / table ka durability level (Day 40).
 pub use wisedb_storage::Durability;
+/// Table ki compaction strategy aur column family ke numbers (Day 49-50).
+pub use wisedb_storage::{CompactionStrategy, FamilyStats};

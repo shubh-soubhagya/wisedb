@@ -19,8 +19,9 @@ use crate::error::{ModelError, Result};
 use crate::inverted::{normalize, InvertedIndex};
 use crate::json_path::JsonPath;
 use crate::keys::{
-    catalog_key, doc_key, doc_prefix, index_prefix, inverted_prefix, prefix_end, row_key,
-    row_prefix, vector_key, vector_prefix, wide_cell_key, wide_partition_prefix, wide_prefix,
+    catalog_key, compaction_key, doc_key, doc_prefix, index_prefix, inverted_prefix, prefix_end,
+    row_key, row_prefix, vector_key, vector_prefix, wide_cell_key, wide_partition_prefix,
+    wide_prefix,
 };
 use crate::merge::{check_merge, encode_operand, MergeKind};
 use crate::range::{index_entry, KeyRange};
@@ -361,6 +362,11 @@ impl ModelStore {
         // baad mein commit kare wo gayab table mein likhta: dono taraf Conflict.
         txn.guard_exclusive(&key);
         txn.delete(&key)?;
+        // Column family entry bhi (family khud khaali reh jaati hai; ids dobara use nahi hote).
+        let family = compaction_key(&schema.name);
+        if txn.get(&family)?.is_some() {
+            txn.delete(&family)?;
+        }
         Ok(())
     }
 
@@ -604,6 +610,8 @@ impl ModelStore {
             txn.put(&k, &v)?;
         }
         Catalog::put_schema(txn, &schema)?;
+        // Table ki apni column family ho to index bhi usi mein.
+        crate::family::add_prefix(txn, table, index_prefix(ix.id))?;
         Ok(schema)
     }
 
@@ -656,6 +664,8 @@ impl ModelStore {
         }
         write_inverted(txn, &BTreeSet::new(), &keys, false)?;
         Catalog::put_schema(txn, &schema)?;
+        // Table ki apni column family ho to inverted index bhi usi mein (secondary index jaisa).
+        crate::family::add_prefix(txn, table, inverted_prefix(ix.id))?;
         Ok(schema)
     }
 

@@ -50,12 +50,15 @@ Note: list ke claims code padh kar the; P0 ke teeno maine pehle verify/reproduce
 - [x] **Compaction alag thread, L0 stall, rate limiter, checkpoint, manifest rewrite** (Day 46). Decision 0035. Baaki: parallel compaction, metrics endpoint.
 - [x] **Range + composite + unique index, ORDER BY via index** (Day 52). Decision 0039.
 - [x] **Nested JSON paths, array contains, partial update** (Day 54). Decision 0044. Baaki: path index (Day 55), paths par ORDER BY, document fields par blind merge.
+- [x] **JSON field / array element inverted index** (Day 55). Decision 0045. Baaki: range aur `exists` index se, drop index, online build; `or`/common value par planner ke paas stats nahi (Day 56).
+- [ ] **Row lock + secondary index:** lock pakadne wali txn secondary index se query kare to locked row (jiski value snapshot ke baad badli) chhoot sakti hai. Code padh kar mila, test se abhi verify nahi; inverted index mein theek hai.
 - [x] **Durability levels** (Day 40): Strict (default) / Async per session, request ya table. Decision 0037. Baaki: cluster mein Async ka asar nahi, table level ka ALTER nahi.
 - [ ] Async durability: 16 threads par max lag 401 ms napa jabki `--async-sync-ms` 10 hai; loss window ka wada tab tak pakka nahi.
 - [x] **Merge operators + conflict mode** (Day 41): hot counters par conflict nahi. Decision 0038. Baaki: indexed columns par merge nahi, non-commutative hot rows ke liye row locks (Day 42), conflict stats restart par reset.
 - [x] DDL aur concurrent writers ab conflict karte hain, index rows nahi chhodta (decision 0042).
 - [x] **Row locks** (Day 42): hot rows par retry storm nahi. Decision 0040. Baaki: wide-column, range/shared locks, nowait; lock waiters admission permit ghere rehte hain.
 - [x] **Leveled compaction L0..L6** (Day 47-48). Decision 0041. Baaki: ek waqt par ek compaction, dynamic level sizing / priority nahi, 2 GB+ amplification naapa nahi.
+- [x] **Column families + per-table compaction strategy** (Day 49-50). Decision 0043. Baaki: purani table ki strategy badalna, TWCS mein poora window expire karna (Day 51), family metrics server par nahi.
 - [ ] Benchmark mein kabhi-kabhi ek `put` 1.2-8 s tak atka; wajah jaanchi nahi.
 - [ ] Cluster mode mein row locks nahi (`INVALID`): pehle cluster transaction ke andar read + conflict check chahiye. Tab tak hot counters ke liye merge operators.
 - [ ] Online index build nahi: lagataar writes wali table par `CREATE INDEX` / `DROP TABLE` baar-baar `Conflict` de sakta hai.

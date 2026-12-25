@@ -1,7 +1,9 @@
 //! `Op`: database **kya** kar sakta hai (logical operations). Isme koi keyword nahi hai: `Fetch`, `Remove`, `Nearest`
 //! sirf Rust ke andar ke naam hain. User kaise likhta hai, wo language file tay karti hai.
 
-use wisedb_model::{ColumnDef, ConflictMode, DataModel, Datum, Durability, JsonPath, MergeKind};
+use wisedb_model::{
+    ColumnDef, CompactionStrategy, ConflictMode, DataModel, Datum, Durability, JsonPath, MergeKind,
+};
 
 /// Table ki keys. Relational mein `primary`; wide-column mein `partition` + `clustering`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -166,6 +168,9 @@ pub enum Op {
         /// Table ka durability level (Day 40); `None` = nahi bataya. `default`: purane Raft log entries bina field ke.
         #[serde(default)]
         durability: Option<Durability>,
+        /// Apni column family aur compaction strategy (Day 50); `None` = default family.
+        #[serde(default)]
+        compaction: Option<CompactionStrategy>,
     },
     /// Table hatao.
     DropTable {

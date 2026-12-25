@@ -441,10 +441,11 @@ impl Executor {
                 cols,
                 keys,
                 durability,
+                compaction,
             } => {
                 let mut schema = self.build_schema(name, model, cols, &keys)?;
                 schema.durability = durability;
-                txn.create_table(schema)?;
+                txn.create_table_with(schema, compaction)?;
                 Ok(QueryResult::Ok)
             }
             Op::DropTable { name } => {

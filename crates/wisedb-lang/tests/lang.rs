@@ -4,7 +4,7 @@ use proptest::prelude::*;
 use wisedb_lang::{
     CmpOp, Consistency, Expr, IndexKind, KeySpec, LangError, Language, Op, Projection,
 };
-use wisedb_model::{ColType, ColumnDef, DataModel, Datum};
+use wisedb_model::{ColType, ColumnDef, CompactionStrategy, DataModel, Datum};
 
 fn test_lang() -> Language {
     Language::from_toml(include_str!("../../../lang/test.lang.toml")).unwrap()
@@ -28,6 +28,7 @@ fn every_op_type_parses() {
         )
         .unwrap(),
         Op::CreateTable {
+            compaction: None,
             durability: None,
             name: "users".into(),
             model: DataModel::Relational,
@@ -906,4 +907,39 @@ fn language_without_the_new_words_still_loads() {
         .parse("kw_get kw_all kw_from t kw_sort a kw_desc")
         .is_err());
     assert!(l.parse("kw_get kw_all kw_from t kw_when a <= 1").is_err());
+}
+
+// Day 50: create ke baad compaction strategy (aur time-window ka window); galat jod saaf error.
+#[test]
+fn create_table_takes_a_compaction_strategy() {
+    let lang = test_lang();
+    let strategy = |text: &str| match lang.parse(text).unwrap() {
+        Op::CreateTable { compaction, .. } => compaction,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(strategy("kw_make kw_doc d"), None);
+    assert_eq!(
+        strategy("kw_make kw_doc d kw_compact kw_leveled"),
+        Some(CompactionStrategy::Leveled)
+    );
+    assert_eq!(
+        strategy("kw_make kw_tbl t ( id t_int ) kw_key ( id ) kw_compact kw_tiered"),
+        Some(CompactionStrategy::SizeTiered)
+    );
+    assert_eq!(
+        strategy("kw_make kw_doc d kw_compact kw_timewin"),
+        Some(CompactionStrategy::TimeWindow { window_secs: 0 })
+    );
+    assert_eq!(
+        strategy("kw_make kw_doc d kw_compact kw_timewin kw_window 60"),
+        Some(CompactionStrategy::TimeWindow { window_secs: 60 })
+    );
+    for bad in [
+        "kw_make kw_doc d kw_compact",
+        "kw_make kw_doc d kw_window 60",
+        "kw_make kw_doc d kw_compact kw_tiered kw_window 60",
+        "kw_make kw_doc d kw_compact kw_timewin kw_window 0",
+    ] {
+        assert!(lang.parse(bad).is_err(), "{bad}");
+    }
 }
