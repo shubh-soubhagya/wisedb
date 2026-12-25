@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use wisedb_model::{
-    ColType, ColumnDef, DataModel, Datum, Filter, HybridOptions, HybridStrategy, Metric, ModelDb,
-    TableSchema, VectorColDef, VectorHit,
+    ColType, ColumnDef, DataModel, Datum, Filter, HnswSettings, HybridOptions, HybridStrategy,
+    Metric, ModelDb, TableSchema, VectorColDef, VectorHit,
 };
 use wisedb_storage::MvccDb;
 use wisedb_txn::TxnManager;
@@ -408,4 +408,25 @@ fn own_delete_of_a_delta_row_does_not_shrink_the_result() {
         ids(&t.vector_search_ann(&s, "emb", &far(), 1, 64).unwrap()),
         vec![2000]
     );
+}
+
+// Recall target wala `ef` query ke `k` ke saath badhta hai.
+#[test]
+fn tuned_ef_grows_with_k() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let s = create(&db);
+    insert(&db, &s, 0..100);
+    let mut t = db.begin();
+    let settings = HnswSettings {
+        m: None,
+        ef: None,
+        recall: Some(1),
+    };
+    let s = t.enable_ann("items", "emb", settings).unwrap();
+    t.commit().unwrap();
+    let t = db.begin();
+    assert_eq!(t.tuned_ef(&s, "emb", 10).unwrap(), Some(10));
+    assert_eq!(t.tuned_ef(&s, "emb", 40).unwrap(), Some(64));
+    assert_eq!(t.tuned_ef(&s, "emb", 100).unwrap(), Some(100));
 }

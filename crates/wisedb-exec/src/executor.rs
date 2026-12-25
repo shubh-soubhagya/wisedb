@@ -1316,7 +1316,7 @@ impl Executor {
             .ok_or_else(|| ExecError::BadValue(format!("`{col}` vector column nahi")))?;
         // Recall target ho to graph ka auto-tuned `ef`, warna DDL wala / default.
         let ef = match vc.hnsw {
-            Some(h) if h.recall.is_some() => txn.tuned_ef(schema, col)?,
+            Some(h) if h.recall.is_some() => txn.tuned_ef(schema, col, k)?,
             Some(h) => h.ef,
             None => None,
         }
