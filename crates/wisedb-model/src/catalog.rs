@@ -21,6 +21,8 @@ const SCHEMA_FORMAT_V1: u8 = 1;
 const SCHEMA_FORMAT_V2: u8 = 2;
 /// Version 3 (Day 55): inverted index wala schema. Purana binary entries maintain nahi karta, to use saaf error mile.
 const SCHEMA_FORMAT_V3: u8 = 3;
+/// Version 4 (Day 60): vector index ka recall target. Purana binary ise ignore karke galat `ef` na chalaye.
+const SCHEMA_FORMAT_V4: u8 = 4;
 
 /// Catalog operations (state nahi: sab kuch transaction ke zariye storage mein).
 #[derive(Debug, Clone, Copy, Default)]
@@ -88,7 +90,13 @@ pub fn encode_schema(schema: &TableSchema) -> Result<Vec<u8>> {
             .indexes
             .iter()
             .any(|ix| ix.unique || !ix.more.is_empty() || !ix.desc.is_empty());
-    let mut out = vec![if !schema.inverted.is_empty() {
+    let v4 = schema
+        .vector_cols
+        .iter()
+        .any(|v| v.hnsw.is_some_and(|h| h.recall.is_some()));
+    let mut out = vec![if v4 {
+        SCHEMA_FORMAT_V4
+    } else if !schema.inverted.is_empty() {
         SCHEMA_FORMAT_V3
     } else if v2 {
         SCHEMA_FORMAT_V2
@@ -104,7 +112,7 @@ pub fn encode_schema(schema: &TableSchema) -> Result<Vec<u8>> {
 pub fn decode_schema(bytes: &Bytes) -> Result<TableSchema> {
     match bytes.first() {
         // saare versions ka JSON ek hi struct mein: v1 mein naye fields default ho jaate hain
-        Some(&(SCHEMA_FORMAT_V1 | SCHEMA_FORMAT_V2 | SCHEMA_FORMAT_V3)) => {
+        Some(&(SCHEMA_FORMAT_V1 | SCHEMA_FORMAT_V2 | SCHEMA_FORMAT_V3 | SCHEMA_FORMAT_V4)) => {
             serde_json::from_slice(&bytes[1..])
                 .map_err(|e| ModelError::Decode(format!("schema decode: {e}")))
         }

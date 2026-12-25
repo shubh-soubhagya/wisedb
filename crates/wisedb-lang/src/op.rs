@@ -46,6 +46,9 @@ pub enum IndexKind {
         m: Option<usize>,
         /// Search beam (`None` = default).
         ef: Option<usize>,
+        /// Day 60: recall target percent (`None` = auto-tune band). Purane Raft entries mein field nahi = `None`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recall: Option<usize>,
     },
     // Day 55 (aakhir mein: purane Raft log entries ka encoding na badle).
     /// JSON ke andar ki values par inverted index. `Op::CreateIndex.col` khaali rehta hai.

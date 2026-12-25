@@ -229,3 +229,23 @@ Load ke saath lag fsync latency hi hai (dono taraf); backpressure sirf ye pakka 
 | row lock, interactive | 283-290 | 255-322 | 1.00 |
 | row lock, ek script | 297-303 | 7,107-8,040 | 0.04 |
 | row lock, Async | 720-795 | 3,544-3,677 | 0.02 |
+
+## Day 59: HNSW speed flags (same graph, recall 0.95, 1 thread)
+
+| dataset | pehle (legacy) QPS | baad (default) QPS |
+|---|---|---|
+| SIFT 200k, 128d L2 | 2924 | 6289 |
+| DBpedia 50k, 1536d cosine | 1013 | 1686 |
+
+Ryzen 5 5500U; poora setup aur ablation docs/vector-research.md.
+
+## Day 60: HNSW poore dataset par (1 thread) aur parallel build
+
+| dataset | recall | pehle (legacy) QPS | baad (default) QPS |
+|---|---|---|---|
+| SIFT1M, 128d L2 | 0.95 | 1607 | 4794 |
+| DBpedia 100k, 1536d cosine | 0.95 | 980 | 1939 |
+| GloVe-100 1.18M, 100d | 0.90 | 279 | 733 |
+
+Build (SIFT 200k subset): 1 thread 118.9 s, 4 threads 37.7 s, 12 threads 17.8 s. Ryzen 5 5500U; setup, reorder, `ef`
+auto-tune aur grid docs/vector-research.md "Day 60".

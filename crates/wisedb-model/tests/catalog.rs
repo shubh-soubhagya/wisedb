@@ -205,3 +205,32 @@ fn an_inverted_index_bumps_the_schema_format_and_old_bytes_still_decode() {
     schema.conflict_mode = ConflictMode::LastWriterWins;
     assert!(schema.validate().is_err());
 }
+
+#[test]
+fn a_recall_target_bumps_the_schema_format_and_old_settings_still_decode() {
+    use wisedb_model::catalog::{decode_schema, encode_schema};
+    use wisedb_model::HnswSettings;
+    // Day 59 tak ke bytes: `hnsw` mein `recall` field hi nahi.
+    let old = br#"{"id":3,"name":"d","model":"Relational","columns":[],"primary_key":[],"partition_key":[],"clustering_key":[],"vector_cols":[{"col":0,"dim":2,"metric":"L2","index_id":1,"hnsw":{"m":8,"ef":50}}]}"#;
+    let mut bytes = vec![1u8];
+    bytes.extend_from_slice(old);
+    let mut schema = decode_schema(&bytes.into()).unwrap();
+    let want = HnswSettings {
+        m: Some(8),
+        ef: Some(50),
+        recall: None,
+    };
+    assert_eq!(schema.vector_cols[0].hnsw, Some(want));
+    // Target na ho to purana version hi (purane binary padh sakein), aur JSON mein field nahi.
+    let same = encode_schema(&schema).unwrap();
+    assert_eq!(same[0], 1);
+    assert!(!String::from_utf8_lossy(&same).contains("recall"));
+    schema.vector_cols[0].hnsw = Some(HnswSettings {
+        recall: Some(95),
+        ef: None,
+        ..want
+    });
+    let new = encode_schema(&schema).unwrap();
+    assert_eq!(new[0], 4);
+    assert_eq!(decode_schema(&new.into()).unwrap(), schema);
+}

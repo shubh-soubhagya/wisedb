@@ -229,6 +229,7 @@ impl OpKind {
                 ("path", Path, false),
                 ("m", Int, false),
                 ("ef", Int, false),
+                ("recall", Int, false),
             ],
             Self::Insert => &[
                 ("table", Ident, true),
@@ -716,9 +717,13 @@ impl Language {
                     "command `{name}`: `index` sirf CreateIndex par"
                 )));
             }
-            if !hnsw && present.iter().any(|(n, _, _)| n == "m" || n == "ef") {
+            if !hnsw
+                && present
+                    .iter()
+                    .any(|(n, _, _)| n == "m" || n == "ef" || n == "recall")
+            {
                 return Err(invalid(format!(
-                    "command `{name}`: `m`/`ef` sirf index = \"hnsw\" par"
+                    "command `{name}`: `m`/`ef`/`recall` sirf index = \"hnsw\" par"
                 )));
             }
             if !inverted && present.iter().any(|(n, _, _)| n == "path") {

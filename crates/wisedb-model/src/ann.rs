@@ -17,6 +17,7 @@
 //! wo nahi milegi (recall thoda kam; exact `vector_search` hamesha poora hai).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -75,7 +76,16 @@ pub struct AnnIndex {
     next_node: u64,
     /// Is ts tak ke saare commits graph mein hain; isse aage wale search index log se uthati hai.
     pub(crate) indexed_ts: u64,
+    target: Option<f64>,     // recall target (0..=1); `None` = auto-tune band
+    tuned_ef: AtomicUsize, // chuna hua `ef` (0 = abhi nahi). Atomic: tune read lock mein chalta hai.
+    tuned_rows: AtomicUsize, // tune ke waqt kitne live vectors the
 }
+
+// Auto-tune: recall@10 par, itni sample queries se.
+pub(crate) const TUNE_K: usize = 10;
+pub(crate) const TUNE_SAMPLES: usize = 200;
+// Itne se bade bulk build par saare cores; chhote par ek thread (graph har baar same).
+const PARALLEL_FROM: usize = 10_000;
 
 impl AnnIndex {
     pub(crate) fn new(vc: &VectorColDef, params: HnswParams) -> Result<Self> {
@@ -85,7 +95,66 @@ impl AnnIndex {
             rev: HashMap::new(),
             next_node: 0,
             indexed_ts: 0,
+            target: vc.hnsw.and_then(|h| h.recall).map(|p| f64::from(p) / 100.0),
+            tuned_ef: AtomicUsize::new(0),
+            tuned_rows: AtomicUsize::new(0),
         })
+    }
+
+    /// Khaali index mein storage ke saare vectors ek saath (`(pk, vector)`), bade sets par parallel.
+    pub(crate) fn load(&mut self, rows: Vec<(Vec<u8>, Vec<f32>)>, ts: u64) -> Result<()> {
+        let threads = if rows.len() >= PARALLEL_FROM {
+            std::thread::available_parallelism().map_or(1, |n| n.get())
+        } else {
+            1
+        };
+        let mut items = Vec::with_capacity(rows.len());
+        for (pk, vector) in rows {
+            let node = self.next_node;
+            self.next_node += 1;
+            self.rev.insert(node, pk.clone());
+            self.pks.insert(
+                pk,
+                Entry {
+                    node: Some(node),
+                    ts,
+                },
+            );
+            items.push((node, vector));
+        }
+        self.hnsw.insert_bulk(items, threads)?;
+        self.indexed_ts = ts;
+        self.retune_if_needed();
+        Ok(())
+    }
+
+    // Tune ka waqt aa gaya (target hai, aur data pichhli tuning se do guna ya tune hua hi nahi) to target lautao aur
+    // abhi ki ginti darj kar lo, taaki wahi tune dobara shuru na ho.
+    pub(crate) fn claim_retune(&self) -> Option<f64> {
+        let target = self.target?;
+        let rows = self.hnsw.len();
+        let last = self.tuned_rows.load(Ordering::Relaxed);
+        if rows == 0 || (last != 0 && rows < last.saturating_mul(2)) {
+            return None;
+        }
+        self.tuned_rows.store(rows, Ordering::Relaxed);
+        Some(target)
+    }
+
+    pub(crate) fn set_tuned_ef(&self, ef: usize) {
+        self.tuned_ef.store(ef, Ordering::Relaxed);
+    }
+
+    // Isi thread par tune (pehla build: graph abhi kisi ko dikha hi nahi). Baad ke tune indexer alag thread par karta hai.
+    pub(crate) fn retune_if_needed(&self) {
+        if let Some(target) = self.claim_retune() {
+            self.set_tuned_ef(self.hnsw.tune_ef(target, TUNE_K, TUNE_SAMPLES));
+        }
+    }
+
+    /// Auto-tune se chuna `ef` (target na ho ya khaali index ho to `None`).
+    pub fn tuned_ef(&self) -> Option<usize> {
+        Some(self.tuned_ef.load(Ordering::Relaxed)).filter(|&ef| ef > 0)
     }
 
     /// `pk` (encoded) ka vector `vector` karo (`None` = delete), commit `ts` par. Purane ts ka op ignore.
@@ -260,6 +329,12 @@ impl ModelDb {
     /// Kisi index ke itne se zyada badlav graph mein lagne baaki hon to naye vector commits dheere hote hain.
     pub fn set_ann_max_delta(&self, max: usize) {
         self.indexer.max_delta.store(max, Ordering::Relaxed);
+    }
+
+    /// **Sirf tests:** is index ka background `ef` tune chal raha ho to uska intezaar. Stable API nahi.
+    #[doc(hidden)]
+    pub fn wait_ann_tuned(&self, vector_index_id: u32) {
+        self.indexer.join_tuner(vector_index_id);
     }
 
     /// **Sirf tests:** indexer thread roko / chalao. Stable API nahi.
@@ -941,6 +1016,24 @@ impl ModelTxn {
         Ok(scored.into_iter().map(|(_, pk)| pk).collect())
     }
 
+    /// Is column ke graph ka auto-tuned `ef`, `k` nateejon ke liye (recall target ho tabhi; dekho `Hnsw::ef_for_k`).
+    /// Graph na bana ho to banata hai.
+    pub fn tuned_ef(&self, schema: &TableSchema, column: &str, k: usize) -> Result<Option<usize>> {
+        let col = schema
+            .columns
+            .iter()
+            .position(|c| c.name == column)
+            .ok_or_else(|| ModelError::NotFound(format!("column `{column}`")))?;
+        let vc = schema
+            .vector_cols
+            .iter()
+            .find(|v| v.col == col)
+            .ok_or_else(|| ModelError::NotFound(format!("vector column `{column}`")))?;
+        let slot = self.db.index(vc)?;
+        self.db
+            .with_graph(&slot, |g| Ok(g.tuned_ef().map(|ef| Hnsw::ef_for_k(ef, k))))
+    }
+
     /// Exact brute-force search (storage se, dekho `ModelStore::vector_search`).
     pub fn vector_search(
         &self,
@@ -1137,7 +1230,7 @@ impl ModelTxn {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schema::Metric;
+    use crate::schema::{HnswSettings, Metric};
 
     fn vc() -> VectorColDef {
         VectorColDef {
@@ -1169,5 +1262,47 @@ mod tests {
         // Delete ke baad purana insert wapas nahi aata.
         ix.apply(b"k", Some(&[1.0, 1.0]), 5).unwrap();
         assert!(ix.is_empty());
+    }
+
+    // Bade bulk load par parallel build, phir auto-tune; data do guna hone par hi dobara.
+    #[test]
+    fn bulk_load_tunes_ef_and_retunes_only_after_doubling() {
+        let col = VectorColDef {
+            hnsw: Some(HnswSettings {
+                m: None,
+                ef: None,
+                recall: Some(90),
+            }),
+            ..vc()
+        };
+        let row = |i: u32| {
+            let x = (i * 7919 % 10_007) as f32;
+            let y = (i * 104_729 % 10_009) as f32;
+            (i.to_be_bytes().to_vec(), vec![x, y])
+        };
+        let mut ix = AnnIndex::new(&col, HnswParams::default()).unwrap();
+        assert_eq!(ix.tuned_ef(), None);
+        ix.load((0..PARALLEL_FROM as u32).map(row).collect(), 1)
+            .unwrap();
+        ix.hnsw.check_invariants().unwrap();
+        assert_eq!(ix.len(), PARALLEL_FROM);
+        assert_eq!(ix.indexed_ts, 1);
+        assert!(ix.tuned_ef().unwrap() >= TUNE_K);
+        assert_eq!(ix.tuned_rows.load(Ordering::Relaxed), PARALLEL_FROM);
+        // Do guna se kam: tune dobara nahi.
+        for i in PARALLEL_FROM as u32..2 * PARALLEL_FROM as u32 - 1 {
+            let (pk, v) = row(i);
+            ix.apply(&pk, Some(&v), 2).unwrap();
+        }
+        ix.retune_if_needed();
+        assert_eq!(ix.tuned_rows.load(Ordering::Relaxed), PARALLEL_FROM);
+        let (pk, v) = row(2 * PARALLEL_FROM as u32 - 1);
+        ix.apply(&pk, Some(&v), 3).unwrap();
+        ix.retune_if_needed();
+        assert_eq!(ix.tuned_rows.load(Ordering::Relaxed), 2 * PARALLEL_FROM);
+        // Target na ho to kabhi tune nahi.
+        let mut plain = AnnIndex::new(&vc(), HnswParams::default()).unwrap();
+        plain.load((0..100).map(row).collect(), 1).unwrap();
+        assert_eq!(plain.tuned_ef(), None);
     }
 }

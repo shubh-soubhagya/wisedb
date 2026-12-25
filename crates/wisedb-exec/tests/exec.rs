@@ -461,3 +461,61 @@ fn error_kinds() {
     assert_eq!(e.run("kw_commit").unwrap_err().kind(), Invalid);
     assert_eq!(e.run("kw_get nope kw_from t").unwrap_err().kind(), Invalid);
 }
+
+// Day 60: `kw_recall` wala index DDL wale fixed `ef` ki jagah graph ka tuned `ef` use karta hai.
+#[test]
+fn vector_index_recall_target_picks_ef_itself() {
+    let mut e = env();
+    e.ok("kw_make kw_tbl pts ( id t_int, emb t_vec(8) ) kw_key ( id )");
+    // Deterministic, bikhre hue points: chhote `ef` par kuch padosi chhoot-te hain.
+    let point = |seed: u64| {
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1);
+        let coords: Vec<String> = (0..8)
+            .map(|_| {
+                x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                format!("{}", (x >> 54) as i64 - 512)
+            })
+            .collect();
+        format!("[{}]", coords.join(","))
+    };
+    for chunk in 0..6u64 {
+        let rows: Vec<String> = (chunk * 500..(chunk + 1) * 500)
+            .map(|i| format!("({i}, {})", point(i)))
+            .collect();
+        e.ok(&format!(
+            "kw_put pts ( id, emb ) kw_rows {}",
+            rows.join(",")
+        ));
+    }
+    let mut answers = |ddl: &str| -> Vec<Vec<Datum>> {
+        e.ok(ddl);
+        (0..40u64)
+            .flat_map(|q| {
+                let text = format!("kw_near 10 kw_in pts.emb kw_to {}", point(1_000_000 + q));
+                match e.ok(&text) {
+                    QueryResult::Scored { rows, .. } => {
+                        rows.into_iter().map(|r| r.0).collect::<Vec<_>>()
+                    }
+                    other => panic!("Scored chahiye, mila {other:?}"),
+                }
+            })
+            .collect()
+    };
+    let narrow = answers("kw_make kw_ann pts.emb kw_m 4 kw_ef 10");
+    let default = answers("kw_make kw_ann pts.emb kw_m 4");
+    // Target 1%: tune sabse chhota beam (k = 10) chunta hai, to jawab `kw_ef 10` jaise.
+    let tuned = answers("kw_make kw_ann pts.emb kw_m 4 kw_recall 1");
+    assert_ne!(
+        narrow, default,
+        "data itna aasaan hai ki test kuch nahi bata raha"
+    );
+    assert_eq!(tuned, narrow);
+    // Galat target, aur dono ek saath mana.
+    for bad in [
+        "kw_make kw_ann pts.emb kw_recall 0",
+        "kw_make kw_ann pts.emb kw_recall 101",
+        "kw_make kw_ann pts.emb kw_ef 20 kw_recall 90",
+    ] {
+        assert!(matches!(e.run(bad), Err(ExecError::BadValue(_))), "{bad}");
+    }
+}
