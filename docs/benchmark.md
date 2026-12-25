@@ -145,3 +145,69 @@ Throughput lagbhag same, sabse bura stall kam. Par naya compaction aakhir mein L
 |---|---|---|
 | user == + order by at desc + limit 10 | 266 ms (100k rows padhi) | 0.47 ms (10) |
 | user == + at range | 232 ms (100k) | 4.1 ms (100) |
+
+## Days 42-57: merged code (68ba8c1) par
+Release build, ek-ek karke, us waqt koi aur build/test nahi. Har ek 1 run (families 2 run). Laptop hai: 10-20% farak shor maano.
+
+### Day 42: ek hot row, 64 threads, 6400 increments (`bench_locks`)
+| tareeka | txn/s | conflicts |
+|---|---|---|
+| optimistic (turant retry) | 45 | 3,291,162 |
+| row lock | 253 | 0 |
+
+Lock ~5.6x tez aur koi retry nahi. 253 txn/s phir bhi kam hai: andaaza ye ki har locker pichhle commit ke fsync ka intezaar karta hai (decision 0040), to ek hot row par group commit ka fayda nahi milta. Profile se verify nahi kiya. Aisi row ke liye merge operator (Day 41) behtar hai.
+
+### Day 47-48: leveled compaction, 1M random overwrites (`bench_compaction`)
+| | writes/s | put p99 | put max | write amp | space amp |
+|---|---|---|---|---|---|
+| leveled L0..L6 (default) | 82,666 | 29 us | 30 ms | 3.36 | 1.19 |
+| purana do-level | 87,561 | 28 us | 33 ms | 3.28 | 1.19 |
+| brake off | 85,332 | 28 us | 337 ms | 3.36 | 1.19 |
+| rate limit 32 MiB/s | 62,067 | 51 us | 127 ms | 3.46 | 1.11 |
+
+Itne data (~100 MB) par leveled aur do-level mein asli farak nahi; 2 GB+ (`-- 20000000`) abhi nahi chalaya.
+
+### Decision 0042: schema guard ka kharcha (`bench_guard`, commits/s)
+| threads | guard ke bina | guard ke saath |
+|---|---|---|
+| 1 | 117,546 | 92,324 |
+| 8 | 45,417 | 46,045 |
+| 64 | 23,953 | 24,599 |
+
+Sirf single thread par ~21% kharcha; 8+ threads par shor ke andar.
+
+### Day 49-50: compaction strategy, 1M writes, 300k keys (`bench_families`, 2 runs)
+| strategy | writes/s | write amp | space amp | get |
+|---|---|---|---|---|
+| leveled | 60k-74k | 4.3 | 1.4-1.5 | 9.6 us |
+| size-tiered | 75k-77k | 2.9 | 2.3 | 8.9 us |
+| time-window | 68k-70k | 3.1 | 2.0 | 8.6-10.2 us |
+
+Space amp = SSTable bytes / zinda data bytes.
+
+### Day 54: nested JSON paths, 20k documents, bina index (`bench_json`)
+| operation | ms/op |
+|---|---|
+| top-level filter | 110 |
+| nested filter | 96 |
+| contains filter | 92 |
+| nested projection | 152 |
+| partial update (by id) | 2.7 |
+
+### Day 55: inverted index, 100k documents (`bench_inverted`)
+| query | scan | index |
+|---|---|---|
+| rare tag (100 rows) | 346 ms | 4.7 ms |
+| user == (200 rows) | 328 ms | 6.5 ms |
+| rare AND common | 317 ms | 5.2 ms |
+| rare OR user | 332 ms | 10.7 ms |
+| common value, limit 10 | 0.36 ms | 0.87 ms |
+
+Index build 4.6 s. Bahut common value par `limit` ke saath scan tez hai; Day 56 ka planner stats hone par scan chunta hai.
+
+### Day 57: aggregation, 1M rows (`bench_aggregate`, median)
+| query | plan | time | kam se kam work_mem |
+|---|---|---|---|
+| group by, 100 groups | HashAgg(SeqScan) | 2.4 s | 33 KiB |
+| order by + limit 10 | TopN(SeqScan) | 2.3 s | 2 KiB |
+| order by (poora sort) | Sort(SeqScan) | 4.8 s | 132 MiB |

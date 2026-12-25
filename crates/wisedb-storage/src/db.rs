@@ -58,7 +58,9 @@ use crate::compaction::{
 };
 use crate::engine::{Engine, Key, ScanIter, Value};
 use crate::error::{Result, StorageError};
-use crate::family::{prefix_end, CompactionStrategy, FamilyStats, Routes, DEFAULT_FAMILY};
+use crate::family::{
+    leveled_base_bytes, prefix_end, CompactionStrategy, FamilyStats, Routes, DEFAULT_FAMILY,
+};
 use crate::filter::{CompactionFilter, CompactionSession, EntryClass};
 use crate::fsutil::sync_dir;
 use crate::manifest::{FamilyDef, FamilyEdit, Manifest, TableFamily, VersionEdit};
@@ -2701,7 +2703,7 @@ impl Db {
             .map(|(&id, f)| {
                 let bytes = level_bytes(f);
                 let base_bytes = if f.strategy.is_leveled() {
-                    bytes.iter().rev().copied().find(|&b| b > 0).unwrap_or(0)
+                    leveled_base_bytes(&bytes)
                 } else {
                     runs_of(&table_metas(&f.levels[0]))
                         .last()
