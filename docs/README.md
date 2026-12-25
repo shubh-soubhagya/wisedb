@@ -126,6 +126,7 @@ Repo ki har file ka kaam [../FILES.md](../FILES.md) mein hai. Har din ke test co
 - [0037-durability.md](decisions/0037-durability.md): Strict / Async / periodic durability levels.
 - [0038-merge-operators.md](decisions/0038-merge-operators.md): merge operators aur conflict mode.
 - [0039-range-index.md](decisions/0039-range-index.md): range + composite + unique index, ORDER BY via index.
+- [0042-ddl-writer-conflict.md](decisions/0042-ddl-writer-conflict.md): DDL aur concurrent writers conflict karte hain.
 
 ## Likhne ke niyam
 - Har naye kaam ke saath uska doc update karo (setup, daily-log, ya decision).

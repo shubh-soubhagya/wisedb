@@ -269,3 +269,29 @@ fn locked_counter_has_no_conflicts_and_an_exact_sum() {
         assert!(!mgr.has_row_locks());
     }
 }
+
+// Day 42 + 0042 ka jod: row lock ke intezaar mein commit schema guard pakde na rahe, warna lock holder (jise wahi guard
+// chahiye) kabhi commit nahi kar pata aur dono lock timeout tak atke rehte.
+#[test]
+fn waiting_for_a_row_lock_does_not_hold_the_schema_guard() {
+    let dir = TempDir::new().unwrap();
+    let mgr = open(&dir);
+    mgr.set_lock_wait(Duration::from_secs(5));
+    set(&mgr, "k", "0");
+    let mut holder = mgr.begin();
+    holder.lock_key(b"k").unwrap();
+    holder.put(b"k", b"1").unwrap();
+    holder.guard_update(b"tbl");
+    let mut writer = mgr.begin();
+    writer.put(b"k", b"2").unwrap();
+    writer.guard_shared(b"tbl");
+    std::thread::scope(|s| {
+        let other = s.spawn(move || writer.commit());
+        until_waiting(&mgr, 1);
+        holder.commit().unwrap();
+        // Writer ko lock timeout nahi, conflict milna chahiye (schema aur key dono badal chuke).
+        let err = other.join().unwrap().unwrap_err();
+        assert!(!matches!(err, TxnError::LockTimeout), "{err:?}");
+    });
+    assert_eq!(read(&mgr, "k").as_deref(), Some(&b"1"[..]));
+}
