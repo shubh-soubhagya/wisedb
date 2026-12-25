@@ -191,6 +191,8 @@ fn bad_updates_are_refused_and_write_nothing() {
         "kw_chg u kw_set id == 9 kw_when id == 1",
         "kw_chg u kw_set doc == 'x' kw_when id == 1",
         "kw_chg u kw_set a == 1, a.b == 2 kw_when id == 1",
+        // ulta order bina jaanch ke "safal" ho jaata (`a` baad mein `a.b` ko mita deta)
+        "kw_chg u kw_set a.b == 2, a == 1 kw_when id == 1",
         "kw_chg u kw_set a.v == [1, 2] kw_when id == 1",
     ] {
         let err = e.fails(text);
