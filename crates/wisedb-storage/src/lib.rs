@@ -57,6 +57,8 @@ pub use engine::{Engine, Key, ScanIter, Value};
 pub use error::{Result, StorageError};
 // Day 49-50: column families.
 pub use family::{CompactionStrategy, FamilyStats};
+#[doc(hidden)]
+pub use fsutil::sync_dir;
 pub use filter::{CompactionFilter, CompactionSession, EntryClass};
 // Day 44: memory budget ka bahi-khata (upar ki layers register karti hain).
 pub use memory::{Component, MemoryAccountant, MemoryUsage, Reservation, WorkMem, WorkMemOverflow};
