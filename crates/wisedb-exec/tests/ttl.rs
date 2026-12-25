@@ -29,6 +29,11 @@ fn ttl_from_text_for_tables_collections_and_inserts() {
         QueryResult::Rows { rows, .. } => rows.len(),
         other => panic!("{other:?}"),
     };
+    // Day 57: bare count(*) sirf keys ginta hai (rows decode nahi), wo bhi expired ko na gine.
+    let counted = |table: &str| match run(&format!("kw_get f_count(kw_all) kw_from {table}")) {
+        QueryResult::Rows { rows, .. } => format!("{:?}", rows[0][0]),
+        other => panic!("{other:?}"),
+    };
     run("kw_make kw_tbl t ( id t_int ) kw_key ( id ) kw_ttl 100");
     run("kw_put t ( id ) kw_rows ( 1 )");
     run("kw_put t ( id ) kw_rows ( 2 ) kw_ttl 10");
@@ -36,8 +41,20 @@ fn ttl_from_text_for_tables_collections_and_inserts() {
     run(r#"kw_put d ( id, doc ) kw_rows ( 1, "{}" ) kw_ttl 10"#);
     run(r#"kw_put d ( id, doc ) kw_rows ( 2, "{}" )"#);
     assert_eq!((count("t"), count("d")), (2, 2));
+    assert_eq!(
+        (counted("t"), counted("d")),
+        ("Int(2)".into(), "Int(2)".into())
+    );
     clock.store(1010, Ordering::SeqCst);
     assert_eq!((count("t"), count("d")), (1, 1));
+    assert_eq!(
+        (counted("t"), counted("d")),
+        ("Int(1)".into(), "Int(1)".into())
+    );
     clock.store(1100, Ordering::SeqCst);
     assert_eq!((count("t"), count("d")), (0, 1));
+    assert_eq!(
+        (counted("t"), counted("d")),
+        ("Int(0)".into(), "Int(1)".into())
+    );
 }

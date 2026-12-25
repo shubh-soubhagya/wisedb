@@ -58,6 +58,7 @@ cargo run --release -p wisedb-server -- --data d1 --lang lang/test.lang.toml --i
 # inverted index: JSON paths aur array elements par == aur contains bina full scan; placeholder {{KW_CREATE_INVERTED_INDEX}}
 # planner: table stats + cost-based access path, EXPLAIN; placeholders {{KW_ANALYZE}} {{KW_EXPLAIN}}
 # TTL: table default ya per-insert; expired data har read path se gayab, compaction baad mein hataati hai; --tombstone-ratio --tombstone-min-age-secs; placeholder {{KW_TTL}}
+# aggregation: group by, having, count / sum / avg / min / max, order by (top-n), limit, offset; placeholders {{KW_GROUP_BY}} {{KW_HAVING}} {{KW_OFFSET}} {{KW_AS}} {{FN_COUNT}} {{FN_SUM}} {{FN_AVG}} {{FN_MIN}} {{FN_MAX}}
 # Column families: har table apni compaction strategy chun sakti hai (leveled / size-tiered / time-window); server flag --twcs-window. placeholders {{KW_COMPACTION}} {{KW_WINDOW}} {{KW_LEVELED}} {{KW_SIZE_TIERED}} {{KW_TIME_WINDOW}}
 # durability: --durability strict|periodic --async-sync-ms 10 (table/session/request level: Strict ya Async)
 # row locks: transaction ke andar {{KW_LOCK_ROWS}}; --lock-wait-ms 5000. Cluster mode mein nahi.

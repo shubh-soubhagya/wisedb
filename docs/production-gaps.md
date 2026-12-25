@@ -41,7 +41,8 @@ Note: list ke claims code padh kar the; P0 ke teeno maine pehle verify/reproduce
 
 ## P2: Query aur vector
 - [x] **Lazy pipeline, streaming, cursors** (Day 43): `limit` scan rokta hai (200k rows: 607 ms -> 0.14 ms), `ExecuteStream` bounded channel ke saath, `OpenCursor/FetchMore/CloseCursor` TTL ke saath. Decision 0029. Tests: `wisedb-exec/tests/stream.rs`, `wisedb-server/tests/streaming.rs`, `cluster.rs::streaming_and_cursors_follow_the_cluster_read_rules`. Baaki: `Remove`/`Modify`/hybrid filter abhi bhi sab RAM mein; in-process test mein scan window se bahut aage nikalne ki wajah samajh nahi aayi.
-- [ ] OFFSET, aggregates, `!=` nahi.
+- [ ] `!=` nahi.
+- [x] **OFFSET aur aggregates** (Day 57, decision 0048). Baaki: count(distinct), disk spill, aggregate par cursor, group order ke liye index chunna.
 - [ ] Schema change nahi; online index build.
 - [x] **Admission control v2** (Day 38): bounded queue, BUSY + retry-after, read/write lanes, cores x 4 default. Decision 0032. Test: `wisedb-server/tests/admission.rs`. Baaki: metrics endpoint; overload par throughput ~20% kam (naapa).
 - [x] **Commit pipeline** (Day 39): 64-shard conflict check, pipelined txns ek fsync baant-te hain. Decision 0033. Baaki: active-map lock, WAL append serial, cluster/stream pipelining nahi.

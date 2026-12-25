@@ -247,6 +247,11 @@ Docs intent ke hisaab se folders mein baante gaye hain. Index: [docs/README.md](
 | [crates/wisedb-raft/tests/ttl.rs](crates/wisedb-raft/tests/ttl.rs) | Leader clock aur monotonic cluster time. | Test. |
 | [docs/decisions/0046-ttl-tombstone-compaction.md](docs/decisions/0046-ttl-tombstone-compaction.md) | TTL + tombstone compaction faisle. | Docs. |
 | [docs/daily-log/day-51-ttl.md](docs/daily-log/day-51-ttl.md) | Day 51 record. | Roz ka record. |
+| [crates/wisedb-exec/src/agg.rs](crates/wisedb-exec/src/agg.rs) | Aggregation pipeline: group, having, sort / top-n. | Day 57. |
+| [crates/wisedb-exec/tests/aggregate.rs](crates/wisedb-exec/tests/aggregate.rs) | Aggregation tests (Vec reference, top-n, work_mem). | Test. |
+| [crates/wisedb-bench/src/bin/bench_aggregate.rs](crates/wisedb-bench/src/bin/bench_aggregate.rs) | Group by / top-n benchmark. | Bench. |
+| [docs/decisions/0048-aggregation-pipeline.md](docs/decisions/0048-aggregation-pipeline.md) | Aggregation faisle. | Docs. |
+| [docs/daily-log/day-57-aggregation.md](docs/daily-log/day-57-aggregation.md) | Day 57 record. | Roz ka record. |
 | [crates/wisedb-storage/src/family.rs](crates/wisedb-storage/src/family.rs) | `CompactionStrategy`, `FamilyStats`, key prefix -> family routing. | Code. |
 | [crates/wisedb-storage/src/family_tests.rs](crates/wisedb-storage/src/family_tests.rs) | Column family, size-tiered / TWCS aur model tests. | Test. |
 | [crates/wisedb-model/src/family.rs](crates/wisedb-model/src/family.rs) | Table -> column family entry. | Code. |
