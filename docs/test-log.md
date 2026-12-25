@@ -31478,3 +31478,7 @@ Aage se: har merge par 1 run (locking / txn / storage / Raft code badle to 3), y
 ## Fix: row lock + secondary index
 
 cargo test --workspace, 3 runs: har run passed=587 failed=0 ignored=8. clippy aur doc -D warnings saaf.
+
+## Day 56: stats, cost-based planner, EXPLAIN
+
+Merged tree par cargo test --workspace 1 run: passed=603 failed=0. fmt, clippy aur doc -D warnings saaf.
