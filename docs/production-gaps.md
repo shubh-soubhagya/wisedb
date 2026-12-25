@@ -68,6 +68,7 @@ Note: list ke claims code padh kar the; P0 ke teeno maine pehle verify/reproduce
 - [x] Index range aur full scan ke beech cost-based chunaav (Day 56, decision 0047).
 - [x] **Prepared statements + params** (Day 37): `Prepare`, `statement_id` + binary `params`, injection ka rasta band. Decision 0031. Tests: `wisedb-lang/tests/prepared.rs`, `wisedb-server/tests/prepared.rs`. Baaki: text parser khud dheema.
 - [x] **Async HNSW indexing** (Day 36): commit graph ko nahi chhoota; index log + background indexer + delta search; `--ann-max-delta`. Ingest ke dauran search p99 58.7 -> 17.6 ms. Decision 0030. Test: `wisedb-model/tests/ann_async.rs`. Baaki: kabhi-kabhi ~200 ms lock wait (wajah pata nahi).
+- [x] **Vector benchmark harness** (Day 58): `wisedb-vecbench`, teen datasets par baseline. Decision 0049, `docs/vector-research.md`.
 - [ ] HNSW persist nahi; deleted nodes kabhi nahi hatte; ek index par ek RwLock.
 - [ ] Vector sirf f32, sab RAM mein (quantization).
 

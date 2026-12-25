@@ -1,0 +1,8 @@
+variant,m,ef_construction,ef,recall10,qps_1t,build_s_all_cores
+faiss_hnsw,16,200,10,0.4760,5593,293.0
+faiss_hnsw,16,200,20,0.6013,5177,293.0
+faiss_hnsw,16,200,40,0.7063,3536,293.0
+faiss_hnsw,16,200,80,0.7883,2199,293.0
+faiss_hnsw,16,200,160,0.8495,1168,293.0
+faiss_hnsw,16,200,320,0.8960,585,293.0
+faiss_hnsw,16,200,640,0.9317,272,293.0
