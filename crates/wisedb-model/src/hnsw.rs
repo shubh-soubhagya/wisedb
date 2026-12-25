@@ -42,6 +42,17 @@ impl Default for HnswParams {
     }
 }
 
+/// Ek search ka hisaab (benchmark ke counters).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SearchStats {
+    /// Kitni baar do vectors ke beech distance nikala.
+    pub distance_computations: u64,
+    /// Kitne graph nodes pehli baar dekhe gaye.
+    pub nodes_visited: u64,
+    /// Priority queues par push + pop.
+    pub heap_ops: u64,
+}
+
 // (distance, node) jodi: distance se order (total_cmp, NaN se bhi safe), barabari par node se (deterministic).
 #[derive(Clone, Copy, Debug)]
 struct Cand {
@@ -173,10 +184,11 @@ impl Hnsw {
     }
 
     // Layer `layer` par greedy: jab tak koi closer neighbour mile, wahan jao.
-    fn greedy(&self, q: &[f32], mut cur: Cand, layer: usize) -> Cand {
+    fn greedy(&self, q: &[f32], mut cur: Cand, layer: usize, st: &mut SearchStats) -> Cand {
         loop {
             let mut best = cur;
             for &nb in &self.neighbours[cur.n as usize][layer] {
+                st.distance_computations += 1; // har padosi ka ek distance
                 let c = Cand {
                     d: self.dist_to(q, nb),
                     n: nb,
@@ -200,6 +212,7 @@ impl Hnsw {
         ef: usize,
         layer: usize,
         accept: &dyn Fn(u32) -> bool,
+        st: &mut SearchStats,
     ) -> Vec<Cand> {
         let mut visited = vec![0u64; self.ids.len().div_ceil(64)];
         let mut seen = |n: u32| -> bool {
@@ -212,6 +225,8 @@ impl Hnsw {
         let mut results: BinaryHeap<Cand> = BinaryHeap::new(); // sabse door upar
         for &ep in eps {
             if !seen(ep.n) {
+                st.nodes_visited += 1;
+                st.heap_ops += 1; // candidate push
                 cands.push(Reverse(ep));
                 if accept(ep.n) {
                     results.push(ep);
@@ -222,6 +237,7 @@ impl Hnsw {
             }
         }
         while let Some(Reverse(c)) = cands.pop() {
+            st.heap_ops += 1; // candidate pop
             if results.len() >= ef && results.peek().is_some_and(|worst| c > *worst) {
                 break; // baaki sab candidates results ke sabse door se bhi door hain
             }
@@ -229,14 +245,18 @@ impl Hnsw {
                 if seen(nb) {
                     continue;
                 }
+                st.nodes_visited += 1;
+                st.distance_computations += 1;
                 let cand = Cand {
                     d: self.dist_to(q, nb),
                     n: nb,
                 };
                 let full = results.len() >= ef;
                 if !full || results.peek().is_some_and(|worst| cand < *worst) {
+                    st.heap_ops += 1;
                     cands.push(Reverse(cand));
                     if accept(nb) {
+                        st.heap_ops += 1;
                         results.push(cand);
                         if results.len() > ef {
                             results.pop();
@@ -319,15 +339,22 @@ impl Hnsw {
             d: self.dist_to(&q, entry),
             n: entry,
         };
+        let mut st = SearchStats::default(); // insert ke counters koi nahi padhta
         for layer in ((level + 1)..=top).rev() {
-            cur = self.greedy(&q, cur, layer);
+            cur = self.greedy(&q, cur, layer, &mut st);
         }
         // Jahan naya node hai: beam search + link.
         let mut eps = vec![cur];
         for layer in (0..=level.min(top)).rev() {
             // Naye node ko apne aap se na milao.
-            let found =
-                self.search_layer(&q, &eps, self.params.ef_construction, layer, &|n| n != idx);
+            let found = self.search_layer(
+                &q,
+                &eps,
+                self.params.ef_construction,
+                layer,
+                &|n| n != idx,
+                &mut st,
+            );
             let chosen = self.select(&found, self.params.m);
             self.neighbours[idx as usize][layer] = chosen.iter().map(|c| c.n).collect();
             for c in &chosen {
@@ -384,6 +411,19 @@ impl Hnsw {
         ef: usize,
         filter: Option<&dyn Fn(u64) -> bool>,
     ) -> Result<Vec<(u64, f32)>> {
+        let mut st = SearchStats::default(); // counters yahan kaam ke nahi
+        self.search_with_stats(query, k, ef, filter, &mut st)
+    }
+
+    /// [`Self::search`], saath mein `st` mein counters jodta hai.
+    pub fn search_with_stats(
+        &self,
+        query: &[f32],
+        k: usize,
+        ef: usize,
+        filter: Option<&dyn Fn(u64) -> bool>,
+        st: &mut SearchStats,
+    ) -> Result<Vec<(u64, f32)>> {
         self.check_vec(query)?;
         let Some((entry, top)) = self.entry else {
             return Ok(Vec::new());
@@ -395,12 +435,13 @@ impl Hnsw {
             d: self.dist_to(query, entry),
             n: entry,
         };
+        st.distance_computations += 1; // entry point ka distance
         for layer in (1..=top).rev() {
-            cur = self.greedy(query, cur, layer);
+            cur = self.greedy(query, cur, layer, st);
         }
         let accept =
             |n: u32| !self.deleted[n as usize] && filter.is_none_or(|f| f(self.ids[n as usize]));
-        let found = self.search_layer(query, &[cur], ef.max(k), 0, &accept);
+        let found = self.search_layer(query, &[cur], ef.max(k), 0, &accept, st);
         let mut out: Vec<(u64, f32)> = found
             .into_iter()
             .map(|c| (self.ids[c.n as usize], c.d))

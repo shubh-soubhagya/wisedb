@@ -1,0 +1,108 @@
+//! Harness end-to-end (10k synthetic) aur recall ka unit test.
+
+use wisedb_model::{FlatIndex, Metric, SearchStats};
+use wisedb_vecbench::data::{read_fvecs, recall, synthetic, write_fvecs};
+use wisedb_vecbench::index::{make, BuildParams};
+use wisedb_vecbench::run::{sweep, Config};
+
+#[test]
+fn recall_counts_only_the_first_k() {
+    assert_eq!(recall(&[1, 2, 3, 4], &[1, 2, 3, 4], 4), 1.0);
+    assert_eq!(recall(&[1, 2, 3, 4], &[1, 9, 3, 8], 4), 0.5);
+    // k=1: sirf pehla maayne rakhta hai (jawab mein sahi id doosre number par = 0).
+    assert_eq!(recall(&[1, 2], &[2, 1], 1), 0.0);
+    // Dohraaya id do baar nahi ginta.
+    assert_eq!(recall(&[1, 2], &[1, 1], 2), 0.5);
+    // Kam nateeje: baaki miss.
+    assert_eq!(recall(&[1, 2], &[], 2), 0.0);
+    // Truth k se chhota (chhota dataset): truth ki lambai se bhaag.
+    assert_eq!(recall(&[1, 2], &[2, 1], 10), 1.0);
+}
+
+#[test]
+fn fvecs_round_trip_and_bad_header_rejected() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("a.fvecs");
+    let m = synthetic(20, 7, 3, 1);
+    write_fvecs(&path, &m).expect("likho");
+    assert_eq!(read_fvecs(&path, usize::MAX).expect("padho"), m);
+    assert_eq!(read_fvecs(&path, 5).expect("padho").len(), 5);
+    // Bahut bada dim = galat file, allocation nahi.
+    std::fs::write(&path, u32::MAX.to_le_bytes()).expect("likho");
+    assert!(read_fvecs(&path, 1).is_err());
+}
+
+#[test]
+fn synthetic_sweep_end_to_end() {
+    let base = synthetic(10_000, 16, 50, 7);
+    let queries = synthetic(50, 16, 50, 7); // wahi centres
+    let mut flat = FlatIndex::new(16, Metric::L2);
+    for i in 0..base.len() {
+        flat.insert(i as u64, base.row(i).to_vec()).expect("insert");
+    }
+    let gt: Vec<Vec<u32>> = (0..queries.len())
+        .map(|q| {
+            let hits = flat.search(queries.row(q), 100, None).expect("search");
+            hits.into_iter().map(|h| h.0 as u32).collect()
+        })
+        .collect();
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cfg = Config {
+        dataset: "syn".into(),
+        metric: Metric::L2,
+        variants: vec!["flat".into(), "hnsw_flat".into(), "ivf_pq".into()],
+        ms: vec![8],
+        efcs: vec![60],
+        efs: vec![10, 80],
+        threads: 2,
+        runs: 1,
+        flat_queries: 20,
+        recall100: true,
+        out: dir.path().to_path_buf(),
+    };
+    sweep(&cfg, &base, &queries, &gt).expect("sweep");
+    let read = |p: &str| std::fs::read_to_string(dir.path().join("syn").join(p)).expect(p);
+    // Exact index ki recall 1.0.
+    let exact = read("flat/exact.csv");
+    let row: Vec<&str> = exact.lines().nth(1).expect("row").split(',').collect();
+    assert_eq!(row[8], "1.0000", "flat recall@10: {exact}");
+    // HNSW: do ef points, bade ef par achhi recall aur zyada distance computations.
+    let hnsw = read("hnsw_flat/M8_efc60.csv");
+    let rows: Vec<Vec<&str>> = hnsw
+        .lines()
+        .skip(1)
+        .map(|l| l.split(',').collect())
+        .collect();
+    assert_eq!(rows.len(), 2);
+    let num = |r: usize, c: usize| rows[r][c].parse::<f64>().expect("number");
+    assert!(num(1, 8) >= num(0, 8) && num(1, 8) > 0.9, "recall: {hnsw}");
+    assert!(num(1, 15) > num(0, 15), "distance counter: {hnsw}");
+    assert!(num(1, 15) < 10_000.0, "graph brute force se sasta: {hnsw}");
+    // Jo variant bana nahi wo n/a, crash nahi.
+    assert!(read("ivf_pq/na.csv").contains("n/a"));
+    // Chart banta hai.
+    let svg = dir.path().join("c.svg");
+    let s = wisedb_vecbench::chart::read_series(
+        &dir.path().join("syn/hnsw_flat/M8_efc60.csv"),
+        "hnsw",
+        "qps_1t",
+    )
+    .expect("series");
+    wisedb_vecbench::chart::draw(&svg, "test", &[s]).expect("chart");
+    assert!(std::fs::read_to_string(svg).expect("svg").contains("<svg"));
+}
+
+#[test]
+fn unknown_variant_is_none() {
+    let p = BuildParams {
+        metric: Metric::L2,
+        m: 8,
+        ef_construction: 40,
+    };
+    assert!(make("diskann", &p, 4).is_none());
+    let mut idx = make("hnsw_flat", &p, 4).expect("hnsw");
+    idx.build(&synthetic(100, 4, 4, 3)).expect("build");
+    let mut st = SearchStats::default();
+    assert_eq!(idx.search(&[0.0; 4], 5, 20, &mut st).len(), 5);
+    assert!(st.distance_computations > 0 && st.nodes_visited > 0 && st.heap_ops > 0);
+}

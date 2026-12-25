@@ -1,0 +1,17 @@
+[package]
+name = "wisedb-vecbench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Day 58: vector index research harness (ann-benchmarks jaisa): recall, QPS, latency, memory."
+
+[dependencies]
+wisedb-model.workspace = true
+rayon = "1"
+plotters = { version = "0.3", default-features = false, features = ["svg_backend", "line_series", "point_series"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+[[bin]]
+name = "vecbench"
+path = "src/main.rs"

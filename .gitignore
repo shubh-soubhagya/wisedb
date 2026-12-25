@@ -5,3 +5,9 @@
 *.sst
 .vscode/
 .idea/
+# Day 58: benchmark ke kacche nateeje aur datasets (curated CSV docs/vector-results/ mein)
+/results/
+*.fvecs
+*.ivecs
+*.hdf5
+*.parquet
