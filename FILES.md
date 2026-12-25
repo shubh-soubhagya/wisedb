@@ -213,6 +213,14 @@ Docs intent ke hisaab se folders mein baante gaye hain. Index: [docs/README.md](
 | [crates/wisedb-txn/tests/guard.rs](crates/wisedb-txn/tests/guard.rs) | Commit guard semantics. | Test. |
 | [crates/wisedb-bench/src/bin/bench_guard.rs](crates/wisedb-bench/src/bin/bench_guard.rs) | Schema guard ka commit cost. | Bench. |
 | [docs/decisions/0042-ddl-writer-conflict.md](docs/decisions/0042-ddl-writer-conflict.md) | DDL/writer conflict faisle. | Docs. |
+| [crates/wisedb-txn/src/locks.rs](crates/wisedb-txn/src/locks.rs) | Lock table, wait-for graph, timeout. | Code. |
+| [crates/wisedb-model/src/rowlock.rs](crates/wisedb-model/src/rowlock.rs) | Row/document lock API. | Code. |
+| [crates/wisedb-txn/tests/locks.rs](crates/wisedb-txn/tests/locks.rs) | Lock, deadlock, timeout. | Test. |
+| [crates/wisedb-exec/tests/locks.rs](crates/wisedb-exec/tests/locks.rs) | End-to-end row locks. | Test. |
+| [crates/wisedb-server/tests/locks.rs](crates/wisedb-server/tests/locks.rs) | Lock holder starve na ho. | Test. |
+| [crates/wisedb-bench/src/bin/bench_locks.rs](crates/wisedb-bench/src/bin/bench_locks.rs) | Hot row benchmark. | Bench. |
+| [docs/daily-log/day-42-row-locks.md](docs/daily-log/day-42-row-locks.md) | Day 42 record. | Roz ka record. |
+| [docs/decisions/0040-row-locks.md](docs/decisions/0040-row-locks.md) | Row lock faisle. | Docs. |
 | [docs/daily-log/day-43-streaming-cursors.md](docs/daily-log/day-43-streaming-cursors.md) | Day 43 record. | Roz ka record. |
 | [docs/decisions/0029-streaming-cursors.md](docs/decisions/0029-streaming-cursors.md) | Streaming/cursor faisle. | Docs. |
 | [crates/wisedb-exec/src/stream.rs](crates/wisedb-exec/src/stream.rs) | `execute_stream` aur `Cursor`. | Bade nateeje chunks mein. |
