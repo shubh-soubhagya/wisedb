@@ -14,6 +14,7 @@ mod indexer;
 pub mod keys;
 pub mod merge;
 pub mod range;
+mod rowlock;
 pub mod schema;
 pub mod store;
 pub mod vector;
@@ -30,6 +31,7 @@ pub use hybrid::{Filter, HybridHit, HybridOptions, HybridResult, HybridStrategy}
 pub use indexer::{AnnStats, DEFAULT_MAX_DELTA};
 pub use merge::{MergeKind, RowMerge};
 pub use range::{Bound, KeyRange};
+pub use rowlock::row_lock_key;
 pub use schema::{
     ColType, ColumnDef, ConflictMode, DataModel, HnswSettings, IndexDef, Metric, TableSchema,
     VectorColDef,

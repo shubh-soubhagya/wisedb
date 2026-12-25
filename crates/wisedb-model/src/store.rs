@@ -14,8 +14,8 @@ use crate::encoding::{
 };
 use crate::error::{ModelError, Result};
 use crate::keys::{
-    doc_key, doc_prefix, index_prefix, prefix_end, row_key, row_prefix, vector_key, vector_prefix,
-    wide_cell_key, wide_partition_prefix, wide_prefix,
+    catalog_key, doc_key, doc_prefix, index_prefix, prefix_end, row_key, row_prefix, vector_key,
+    vector_prefix, wide_cell_key, wide_partition_prefix, wide_prefix,
 };
 use crate::merge::{check_merge, encode_operand, MergeKind};
 use crate::range::{index_entry, KeyRange};
@@ -240,8 +240,11 @@ fn clustering_order(schema: &TableSchema) -> Vec<SortOrder> {
         .collect()
 }
 
-// Last-writer-wins table: is transaction ki is table wali writes par conflict check nahi.
-fn apply_conflict_mode(txn: &mut Txn, schema: &TableSchema) {
+// Har write raaste ka pehla kaam: (1) ye commit is table ke schema par nirbhar hai, (2) last-writer-wins table ho to
+// is transaction ki is table wali writes par write-write conflict check nahi.
+fn prepare_write(txn: &mut Txn, schema: &TableSchema) {
+    // Schema mere snapshot ke baad badla (naya index, drop...) to commit Conflict dega. Writers aapas mein nahi takraate.
+    txn.guard_shared(&catalog_key(&schema.name));
     if schema.conflict_mode != ConflictMode::LastWriterWins {
         return;
     }
@@ -273,7 +276,7 @@ impl ModelStore {
         for (col, kind, value) in changes {
             check_merge(schema, *col, *kind, value)?;
         }
-        apply_conflict_mode(txn, schema);
+        prepare_write(txn, schema);
         txn.merge(&row_key(schema.id, pk)?, &encode_operand(changes)?)?;
         Ok(())
     }
@@ -295,7 +298,11 @@ impl ModelStore {
                 txn.delete(&key)?;
             }
         }
-        txn.delete(&crate::keys::catalog_key(&schema.name))?;
+        let key = catalog_key(&schema.name);
+        // Drop: jo writer mere snapshot ke baad commit ho gaya uski rows maine nahi dekhi (anaath reh jaati), aur jo
+        // baad mein commit kare wo gayab table mein likhta: dono taraf Conflict.
+        txn.guard_exclusive(&key);
+        txn.delete(&key)?;
         Ok(())
     }
 
@@ -314,10 +321,12 @@ impl ModelStore {
     fn write_row(txn: &mut Txn, schema: &TableSchema, row: Vec<Datum>, upsert: bool) -> Result<()> {
         require(schema, DataModel::Relational)?;
         schema.check_row(&row)?;
-        apply_conflict_mode(txn, schema);
+        prepare_write(txn, schema);
         let pk: Vec<Datum> = schema.primary_key.iter().map(|&i| row[i].clone()).collect();
         let key = row_key(schema.id, &pk)?;
         let old = txn.get(&key)?;
+        // Day 42: locked row ke index / vector keys bhi lock karke likho, warna unka conflict check purane snapshot se hota.
+        let locked = txn.holds_lock(&key);
         if old.is_some() && !upsert {
             return Err(ModelError::RowExists);
         }
@@ -326,6 +335,10 @@ impl ModelStore {
         let mut entries = Vec::with_capacity(schema.indexes.len());
         for ix in &schema.indexes {
             let entry = index_entry(ix, &row, &pk)?;
+            // Unique jaanch se PEHLE lock: jaanch abhi ke maalik ko dekhe.
+            if locked {
+                txn.lock_key(&entry.0)?;
+            }
             // unique key mein pk nahi hota: kisi aur pk ki value mili = duplicate. Do concurrent txns yahi key
             // likhte hain, to MVCC write-write conflict doosre ko rok deta hai.
             if ix.unique && !entry.1.is_empty() {
@@ -340,11 +353,19 @@ impl ModelStore {
         if let Some(old) = old {
             let old_row = decode_row(&old, schema.columns.len())?;
             for ix in &schema.indexes {
-                txn.delete(&index_entry(ix, &old_row, &pk)?.0)?;
+                let entry = index_entry(ix, &old_row, &pk)?.0;
+                if locked {
+                    txn.lock_key(&entry)?;
+                }
+                txn.delete(&entry)?;
             }
             // Purana vector bhi hatao (naya Null ho sakta hai).
             for vc in &schema.vector_cols {
-                txn.delete(&vector_key(vc.index_id, &pk)?)?;
+                let vkey = vector_key(vc.index_id, &pk)?;
+                if locked {
+                    txn.lock_key(&vkey)?;
+                }
+                txn.delete(&vkey)?;
             }
         }
         txn.put(&key, &encode_row(&row))?;
@@ -372,17 +393,26 @@ impl ModelStore {
     pub fn delete_row(txn: &mut Txn, schema: &TableSchema, pk: &[Datum]) -> Result<bool> {
         require(schema, DataModel::Relational)?;
         check_key_values(schema, &schema.primary_key, pk, "primary key")?;
-        apply_conflict_mode(txn, schema);
+        prepare_write(txn, schema);
         let key = row_key(schema.id, pk)?;
         let Some(old) = txn.get(&key)? else {
             return Ok(false);
         };
         let old_row = decode_row(&old, schema.columns.len())?;
+        let locked = txn.holds_lock(&key);
         for ix in &schema.indexes {
-            txn.delete(&index_entry(ix, &old_row, pk)?.0)?;
+            let entry = index_entry(ix, &old_row, pk)?.0;
+            if locked {
+                txn.lock_key(&entry)?;
+            }
+            txn.delete(&entry)?;
         }
         for vc in &schema.vector_cols {
-            txn.delete(&vector_key(vc.index_id, pk)?)?;
+            let vkey = vector_key(vc.index_id, pk)?;
+            if locked {
+                txn.lock_key(&vkey)?;
+            }
+            txn.delete(&vkey)?;
         }
         txn.delete(&key)?;
         Ok(true)
@@ -454,6 +484,9 @@ impl ModelStore {
         let mut schema = Catalog::get_table(txn, table)?
             .ok_or_else(|| ModelError::NotFound(format!("table `{table}`")))?;
         require(&schema, DataModel::Relational)?;
+        // Backfill sirf mere snapshot ki rows dekhta hai: beech mein koi writer commit ho gaya to mera commit Conflict
+        // (decision 0042). Ulti disha (writer baad mein) `put_schema` sambhalta hai.
+        txn.guard_exclusive(&catalog_key(table));
         if schema.indexes.iter().any(|ix| ix.name == index_name) {
             return Err(ModelError::InvalidSchema(format!(
                 "index `{index_name}` pehle se hai"
@@ -646,7 +679,7 @@ impl ModelStore {
         cells: &[(&str, Datum)],
     ) -> Result<()> {
         Self::wide_row_prefix(schema, partition, clustering)?;
-        apply_conflict_mode(txn, schema);
+        prepare_write(txn, schema);
         let order = clustering_order(schema);
         for (name, value) in cells {
             let idx = schema
@@ -783,7 +816,7 @@ impl ModelStore {
         partition: &[Datum],
         clustering: &[Datum],
     ) -> Result<usize> {
-        apply_conflict_mode(txn, schema);
+        prepare_write(txn, schema);
         let prefix = Self::wide_row_prefix(schema, partition, clustering)?;
         let keys: Vec<Bytes> = scan_prefix(txn, &prefix, None)?
             .into_iter()
@@ -799,7 +832,7 @@ impl ModelStore {
 
     /// Document likho (JSON object). `id` key-able hona chahiye. Pehle se ho to badal jaata hai.
     pub fn put_doc(txn: &mut Txn, schema: &TableSchema, id: &Datum, doc: &Value) -> Result<()> {
-        apply_conflict_mode(txn, schema);
+        prepare_write(txn, schema);
         require(schema, DataModel::Document)?;
         if !doc.is_object() {
             return Err(ModelError::TypeMismatch(
@@ -825,7 +858,7 @@ impl ModelStore {
 
     /// Document hatao; tha to `true`.
     pub fn delete_doc(txn: &mut Txn, schema: &TableSchema, id: &Datum) -> Result<bool> {
-        apply_conflict_mode(txn, schema);
+        prepare_write(txn, schema);
         require(schema, DataModel::Document)?;
         let key = doc_key(schema.id, id)?;
         if txn.get(&key)?.is_none() {
