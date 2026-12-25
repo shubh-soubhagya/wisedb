@@ -193,3 +193,164 @@ locality), to flat layout ka fayda yahan kam dikh sakta hai.
 
 **Nahi naapa:** AVX-512 (is CPU par nahi; kernel compile hota hai, chala kabhi nahi) aur NEON (aarch64 target nahi: na
 compile, na chalaya). Int8 kernels Day 62 ke saath.
+
+## Day 60: graph quality, tuning aur parallel build
+
+**Hypothesis:** parallel build se build time cores ke hisaab se ghatega; reorder aur early termination se same recall par
+QPS badhega; `ef` recall target se khud chuna ja sakta hai.
+
+**Setup:** Ryzen 5 5500U, release. Beech mein PC ek baar band ho gaya (wajah pata nahi, bahut garam tha). Uske pehle:
+build-time runs aur zyada tar grid (12 threads). Uske baad: DBpedia grid ke `M32/efc400` aur `M48`, `grid_fixed` aur
+saare full-dataset runs (6 threads, below-normal priority, datasets ke beech 2 minute). "all" threads wale QPS columns
+in do haalaton ke beech tulna layak **nahi**; 1-thread columns mote taur par hain. Har full-dataset number ek graph par
+3 runs (baari-baari) ka median hai.
+
+### Parallel build (SIFT ka 200k **subset**, M=16, efC=200)
+
+| threads | build s | speedup |
+|---|---|---|
+| 1 | 118.9 | 1x |
+| 4 | 37.7 | 3.2x |
+| 12 | 17.8 | 6.7x |
+
+Recall@10 teeno mein ek jaisa. Full SIFT1M 6 threads par 189.5 s (Day 58, purana code 1 thread: 2493 s; dono farq saath
+hain: kernels bhi tez hain). Ye build-time runs linking fix (neeche) se pehle ke hain.
+
+**Linking fix:** review mein mila ki upar se neeche jodne par aadha juda node doosre threads ko dikhta tha. Ab neeche se
+upar. `grid_fixed/` mein do config naye build se: recall@10 har `ef` par purane se 0.0005 ke andar, to baaki grid rakha.
+
+### Poore dataset par before/after (Day 59 ke flags), reorder, early termination
+
+Ek parallel-built graph (M=16, efC=200); `legacy` = Day 59 ke saare flags band.
+
+#### SIFT1M (128d, L2, 10000 queries)
+
+| config | QPS@0.95 1t | QPS@0.99 1t | QPS@0.95 all | QPS@0.99 all | p99 us (recall>=0.95) | bytes/vec | build s |
+|---|---|---|---|---|---|---|---|
+| legacy | 1607 | 738 | 7585 | 3699 | 1351.2 | 757 | 189.5 |
+| all | 4794 | 2163 | 18054 | 8226 | 518.3 | 689 | 189.5 |
+| all+bfs | 5133 | 2449 | 20581 | 9475 | 471.9 | 689 | 189.5 |
+| all+rcm | 5121 | 2477 | 20828 | 9610 | 449.1 | 689 | 189.5 |
+| all+patience16 | 4849 | 2286 | 18466 | 8852 | 512.7 | 689 | 189.5 |
+| all+patience48 | 4668 | 2120 | 18584 | 8403 | 532.4 | 689 | 189.5 |
+| all+sorted | 4788 | 2185 | 18389 | 8484 | 494.2 | 689 | 189.5 |
+| all-pool | 4444 | 2097 | 19310 | 9025 | 552.5 | 689 | 189.5 |
+
+![sift1m](vector-results/day60/sift1m.svg)
+
+#### DBpedia 100k (1536d, cosine, 973 queries)
+
+| config | QPS@0.95 1t | QPS@0.99 1t | QPS@0.95 all | QPS@0.99 all | p99 us (recall>=0.95) | bytes/vec | build s |
+|---|---|---|---|---|---|---|---|
+| legacy | 980 | 302 | 4547 | 1390 | 1640.0 | 6389 | 93.0 |
+| all | 1939 | 592 | 6083 | 1798 | 874.1 | 6321 | 93.0 |
+| all+bfs | 1970 | 602 | 6281 | 1912 | 896.8 | 6321 | 93.0 |
+| all+rcm | 1921 | 607 | 6194 | 1891 | 845.0 | 6321 | 93.0 |
+| all+patience16 | 2007 | 556 | 6274 | 1712 | 899.7 | 6321 | 93.0 |
+| all+patience48 | 2011 | 604 | 6228 | 1817 | 854.6 | 6321 | 93.0 |
+
+![dbpedia100k](vector-results/day60/dbpedia100k.svg)
+
+#### GloVe-100 (1.18M, 100d, angular, 10000 queries)
+
+`M=16` par recall 0.95 aata hi nahi (ef=640 par 0.937), isliye yahan 0.90 / 0.93 par, 1 thread:
+
+| config | QPS@0.90 | QPS@0.93 |
+|---|---|---|
+| legacy | 279 | 172 |
+| all | 733 | 442 |
+| all+patience48 | 744 | 459 |
+| all+rcm | 860 | 524 |
+
+![glove100](vector-results/day60/glove100.svg)
+
+**Nateeje:**
+- Day 59 ka poore data par asar (recall 0.95 / 0.99, 1 thread): SIFT1M **3.0x / 2.9x**, DBpedia **2.0x / 2.0x**, GloVe
+  **2.6x** (0.90 aur 0.93 par). Subsets wale 2.15x / 1.66x se zyada.
+- **RCM reorder:** SIFT1M +7% (0.95) / +15% (0.99), GloVe +17-19%, DBpedia kuch nahi (±2%; wahan waqt distance
+  calculation mein jaata hai). BFS lagbhag RCM jaisa SIFT par. Recall wahi.
+- **Early termination:** `patience16` SIFT1M par +1% / +6%, DBpedia par +4% / -6%, `patience48` sab jagah noise ke andar.
+  Hypothesis lagbhag galat: **default band**.
+- Sorted queue: koi fayda nahi (band hi). `all-pool` SIFT1M par 1 thread 7% dheema, saare threads par 7% tez: pool default hi.
+- Prefetch poore dataset par alag se **nahi** naapa (sirf Day 59 subsets).
+
+### Recall target se `ef` (leave-one-out, test queries alag)
+
+| dataset | target | chuna `ef` | asli recall@10 | tune s |
+|---|---|---|---|---|
+| SIFT1M | 0.9 | 31 | 0.9116 | 3.1 |
+| SIFT1M | 0.95 | 54 | 0.9584 | 3.0 |
+| SIFT1M | 0.99 | 119 | 0.9892 | 3.5 |
+| DBpedia 100k | 0.9 | 25 | 0.9285 | 3.8 |
+| DBpedia 100k | 0.95 | 51 | 0.9657 | 4.4 |
+| DBpedia 100k | 0.99 | 156 | 0.9885 | 6.1 |
+| GloVe-100 | 0.9 | 269 | 0.8894 | 5.3 |
+| GloVe-100 | 0.95 | 644 | 0.9374 | 12.7 |
+| GloVe-100 | 0.99 | 4096 | 0.9905 | 10.9 |
+
+SIFT1M aur DBpedia par asli recall target se upar ya 0.002 ke andar neeche. GloVe par 0.90 aur 0.95 par ~1% **neeche**, aur 0.99
+ke liye `ef` 4096 (upari seema) tak jaata hai (69 QPS): aise data par bada `M` chahiye. `k > 10` ka recall naapa nahi
+(sirf ek chhota test). Tune ka waqt yahan 12 threads par ground truth ke saath hai; DB ka background tune 1 thread par
+aur ruk-ruk kar chalta hai, isliye usse lamba.
+
+### `M` x `ef_construction` (**subsets**, 2000 ya 973 queries)
+
+#### SIFT 100k (128d)
+
+| config | QPS@0.95 1t | QPS@0.99 1t | QPS@0.95 all | QPS@0.99 all | p99 us (recall>=0.95) | bytes/vec | build s |
+|---|---|---|---|---|---|---|---|
+| M8/efc100 | 8419 | 3998 | 43610 | 17937 | 255.7 | 627 | 3.1 |
+| M8/efc200 | 8606 | 4096 | 40366 | 17058 | 260.2 | 627 | 5.0 |
+| M8/efc400 | 9187 | 4133 | 33101 | 20237 | 222.3 | 627 | 8.5 |
+| M16/efc100 | 9606 | 5019 | 52920 | 24519 | 204.0 | 689 | 4.6 |
+| M16/efc200 | 10350 | 5541 | 39276 | 27150 | 231.4 | 689 | 7.4 |
+| M16/efc400 | 10411 | 5653 | 48639 | 26349 | 227.0 | 689 | 11.8 |
+| M32/efc100 | 8622 | 4593 | 49811 | 28409 | 223.7 | 816 | 8.5 |
+| M32/efc200 | 10147 | 5889 | 47263 | 20280 | 233.8 | 816 | 11.6 |
+| M32/efc400 | 10389 | 5547 | 51003 | 24376 | 211.7 | 816 | 17.1 |
+| M48/efc100 | 8290 | 4858 | 45829 | 18728 | 289.5 | 944 | 14.5 |
+| M48/efc200 | 8147 | 4537 | 50416 | 23120 | 286.6 | 944 | 18.0 |
+| M48/efc400 | 9076 | 4799 | 42408 | 19511 | 287.5 | 944 | 23.8 |
+
+#### GloVe 100k (100d)
+
+| config | QPS@0.95 1t | QPS@0.99 1t | QPS@0.95 all | QPS@0.99 all | p99 us (recall>=0.95) | bytes/vec | build s |
+|---|---|---|---|---|---|---|---|
+| M8/efc100 | n/a | n/a | n/a | n/a | n/a | 563 | 3.6 |
+| M8/efc200 | n/a | n/a | n/a | n/a | n/a | 563 | 5.8 |
+| M8/efc400 | n/a | n/a | n/a | n/a | n/a | 563 | 10.3 |
+| M16/efc100 | 1172 | n/a | 6226 | n/a | 1564.5 | 625 | 6.5 |
+| M16/efc200 | 1271 | n/a | 6259 | n/a | 1598.5 | 625 | 10.0 |
+| M16/efc400 | 1303 | n/a | 6593 | n/a | 1590.9 | 625 | 16.6 |
+| M32/efc100 | 1506 | 589 | 8329 | 3348 | 1400.6 | 752 | 16.6 |
+| M32/efc200 | 1549 | 663 | 6617 | 4018 | 1379.2 | 752 | 21.3 |
+| M32/efc400 | 1516 | 673 | 7291 | 3654 | 1435.9 | 752 | 30.4 |
+| M48/efc100 | 1535 | 625 | 7200 | 3562 | 1800.4 | 880 | 32.6 |
+| M48/efc200 | 1662 | 613 | 9415 | 3832 | 1124.9 | 880 | 38.1 |
+| M48/efc400 | 1501 | 701 | 6349 | 2996 | 1351.1 | 880 | 58.4 |
+
+#### DBpedia 50k (1536d)
+
+| config | QPS@0.95 1t | QPS@0.99 1t | QPS@0.95 all | QPS@0.99 all | p99 us (recall>=0.95) | bytes/vec | build s |
+|---|---|---|---|---|---|---|---|
+| M8/efc100 | 1567 | 432 | 4225 | 984 | 1512.7 | 6260 | 19.0 |
+| M8/efc200 | 1595 | 493 | 5022 | 1217 | 1649.6 | 6260 | 30.2 |
+| M8/efc400 | 1816 | 676 | 5387 | 1618 | 1487.7 | 6260 | 48.6 |
+| M16/efc100 | 1163 | 605 | 4290 | 1467 | 2011.1 | 6321 | 40.6 |
+| M16/efc200 | 2042 | 803 | 5791 | 2100 | 994.2 | 6321 | 47.7 |
+| M16/efc400 | 1931 | 862 | 6200 | 2603 | 915.8 | 6321 | 53.2 |
+| M32/efc100 | 2088 | 643 | 5807 | 1716 | 871.4 | 6448 | 34.8 |
+| M32/efc200 | 2140 | 935 | 5759 | 2471 | 901.7 | 6448 | 53.6 |
+| M32/efc400 | 2032 | 958 | 6193 | 3001 | 977.8 | 6448 | 83.0 |
+| M48/efc100 | 1880 | 704 | 6068 | 2227 | 1102.4 | 6576 | 66.6 |
+| M48/efc200 | 1942 | 920 | 6152 | 2854 | 1116.1 | 6576 | 83.7 |
+| M48/efc400 | 1639 | 876 | 5786 | 2855 | 1385.0 | 6576 | 116.2 |
+
+(DBpedia `M16/efc100` ka 0.95 wala number padosiyon se bahut alag hai: noise maana.)
+
+**Defaults ka faisla:** `M=16`, `efC=200` hi rehte hain, dimension ke hisaab se alag default **nahi**. SIFT (128d) par
+`M=16` aur `M=32` lagbhag barabar (`M16` memory mein sasta), GloVe (100d, lagbhag wahi dimension) par `M>=32` saaf behtar, DBpedia (1536d) par `M16` aur `M32`
+paas-paas (0.99 par `M32` +16%). Yaani farq data ki mushkil se hai, dimension se nahi; mushkil data ke liye per-index `m`
+(DDL mein pehle se hai). 768d bucket naapa hi nahi.
+
+**Nahi hua:** Gorder, medoid / kai entry points (hypothesis 6), hnswlib se tulna, 1M par poora grid.

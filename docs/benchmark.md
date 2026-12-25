@@ -220,3 +220,14 @@ Index build 4.6 s. Bahut common value par `limit` ke saath scan tez hai; Day 56 
 | DBpedia 50k, 1536d cosine | 1013 | 1686 |
 
 Ryzen 5 5500U; poora setup aur ablation docs/vector-research.md.
+
+## Day 60: HNSW poore dataset par (1 thread) aur parallel build
+
+| dataset | recall | pehle (legacy) QPS | baad (default) QPS |
+|---|---|---|---|
+| SIFT1M, 128d L2 | 0.95 | 1607 | 4794 |
+| DBpedia 100k, 1536d cosine | 0.95 | 980 | 1939 |
+| GloVe-100 1.18M, 100d | 0.90 | 279 | 733 |
+
+Build (SIFT 200k subset): 1 thread 118.9 s, 4 threads 37.7 s, 12 threads 17.8 s. Ryzen 5 5500U; setup, reorder, `ef`
+auto-tune aur grid docs/vector-research.md "Day 60".
