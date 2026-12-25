@@ -134,6 +134,7 @@ Repo ki har file ka kaam [../FILES.md](../FILES.md) mein hai. Har din ke test co
 - [0045-inverted-index.md](decisions/0045-inverted-index.md): JSON paths aur array elements par inverted index.
 - [0046-ttl-tombstone-compaction.md](decisions/0046-ttl-tombstone-compaction.md): TTL aur tombstone-heavy compaction.
 - [0047-stats-cost-planner-explain.md](decisions/0047-stats-cost-planner-explain.md): table stats, cost-based planner aur EXPLAIN.
+- [0052-hnsw-persistence-cleanup.md](decisions/0052-hnsw-persistence-cleanup.md): HNSW checkpoint file, replay, trim, cleanup.
 - [0048-aggregation-pipeline.md](decisions/0048-aggregation-pipeline.md): group / having / aggregates / top-n.
 
 ## Likhne ke niyam

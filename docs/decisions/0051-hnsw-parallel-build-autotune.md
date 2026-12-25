@@ -30,3 +30,4 @@
 - **Restart par peak RAM zyada:** `load()` saare vectors (`Vec<f32>` + pk) graph banne tak RAM mein rakhta hai; pehle
   ek-ek karke padh kar jodte the. Andaaza (naapa nahi): har vector par lagbhag `dim*4 + 70` bytes extra, yaani 1M x
   128d par ~0.6 GB aur 1M x 1536d par ~6 GB, jo memory budget mein nahi ginta. Theek karna: scan se chunks mein load.
+  **Day 61 mein theek (decision 0052).**

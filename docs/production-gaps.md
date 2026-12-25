@@ -70,8 +70,8 @@ Note: list ke claims code padh kar the; P0 ke teeno maine pehle verify/reproduce
 - [x] **Async HNSW indexing** (Day 36): commit graph ko nahi chhoota; index log + background indexer + delta search; `--ann-max-delta`. Ingest ke dauran search p99 58.7 -> 17.6 ms. Decision 0030. Test: `wisedb-model/tests/ann_async.rs`. Baaki: kabhi-kabhi ~200 ms lock wait (wajah pata nahi).
 - [x] **Vector benchmark harness** (Day 58): `wisedb-vecbench`, teen datasets par baseline. Decision 0049, `docs/vector-research.md`.
 - [x] **HNSW low-level speed** (Day 59): flat layout, visited pool, AVX2/AVX-512/NEON, prefetch. Decision 0050. Baaki: AVX-512/NEON chalaye nahi gaye; visited pool memory budget mein nahi.
-- [x] **HNSW parallel build + recall target** (Day 60): `insert_bulk`, `WITH (recall)`, reorder / early termination flags. Decision 0051. Baaki: restart par saare vectors graph ke saath RAM mein (peak zyada, budget mein nahi); tuned `ef` persist nahi; `k > 10` ka recall naapa nahi.
-- [ ] HNSW persist nahi; deleted nodes kabhi nahi hatte; ek index par ek RwLock.
+- [x] **HNSW parallel build + recall target** (Day 60): `insert_bulk`, `WITH (recall)`, reorder / early termination flags. Decision 0051. Baaki: `k > 10` ka recall naapa nahi. (Load ki peak RAM aur tuned `ef` persist: Day 61.)
+- [x] **HNSW persistence + cleanup** (Day 61): checkpoint file (crc, version, `last_applied_ts`), restart par load + log replay, deleted > 20% par background rebuild, insert ka hisaab read lock mein. Decision 0052. Test: `wisedb-model/tests/ann_persist.rs`. Baaki: cleanup mein do graph RAM mein (budget mein nahi); vector buffer badhte waqt copy write lock mein; expired (TTL) vectors cleanup shuru nahi karte; band karte waqt checkpoint nahi; power cut par `Async` + file ka kram sirf code se, test nahi.
 - [ ] Vector sirf f32, sab RAM mein (quantization).
 
 ## P2: Operations
