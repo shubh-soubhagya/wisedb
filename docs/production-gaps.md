@@ -36,7 +36,7 @@ Note: list ke claims code padh kar the; P0 ke teeno maine pehle verify/reproduce
 - [x] **Raft apply batching** (Day 35): max 256 entries, ek `sync()`, har entry ka apna result, `--apply-sync`. Tests: `batch_apply.rs` (2), `cluster.rs::concurrent_writes_with_batch_apply_leave_three_nodes_identical`. Mutations (APPLIED): batch=1 -> fail, logical error swallow -> fail. Bench: Raft 1-node 16 proposers 190 -> 270 (chhota gain).
 - [ ] Log/RPC JSON: bincode/prost.
 - [x] **Dynamic membership** (Day 34): `AddLearner`/`ChangeMembership`/`RemoveNode`/`ClusterStatus`, `--join`, `Op::AdminAddNode/AdminRemoveNode/AdminStatus` (admin token). Tests: `fourth_node_joins_as_learner_then_voter_and_data_is_identical`, `admin_commands_over_execute_add_remove_and_need_the_admin_token`, `two_simultaneous_membership_changes_are_serialized_and_both_succeed`. Mutations (APPLIED): admin check `if false` -> fail; membership list lock se pehle -> fail. Limits: hata hua node khud band nahi hota; node apne listen address se alag address advertise nahi kar sakta.
-- [ ] Cluster txn mein read/conflict check nahi.
+- [x] **Cluster txn mein read/conflict check:** reads (writes se pehle) + commit par content-hash jaanch, har replica par deterministic. Decision 0057. Tests: `wisedb-server/tests/cluster.rs` (stale read, phantom, concurrent writers, leader change, size cap), `wisedb-raft/src/sm.rs` (replica verdict, TTL, point read, log decode). Baaki: write ke baad read nahi, apply-time rescan ka kharcha naapa nahi.
 - [ ] MVCC ts = Raft log index nahi.
 
 ## P2: Query aur vector
@@ -63,7 +63,7 @@ Note: list ke claims code padh kar the; P0 ke teeno maine pehle verify/reproduce
 - [x] **Leveled compaction L0..L6** (Day 47-48). Decision 0041. Baaki: ek waqt par ek compaction, dynamic level sizing / priority nahi, 2 GB+ amplification naapa nahi.
 - [x] **Column families + per-table compaction strategy** (Day 49-50). Decision 0043. Baaki: purani table ki strategy badalna, TWCS mein poora window expire karna (Day 51), family metrics server par nahi.
 - [ ] Benchmark mein kabhi-kabhi ek `put` 1.2-8 s tak atka; wajah jaanchi nahi.
-- [ ] Cluster mode mein row locks nahi (`INVALID`): pehle cluster transaction ke andar read + conflict check chahiye. Tab tak hot counters ke liye merge operators.
+- [ ] Cluster mode mein row locks nahi (`INVALID`): sahi lock replicated state maangta hai (decision 0057). Optimistic check ab hai; hot counters ke liye merge operators.
 - [ ] Online index build nahi: lagataar writes wali table par `CREATE INDEX` / `DROP TABLE` baar-baar `Conflict` de sakta hai.
 - [x] Index range aur full scan ke beech cost-based chunaav (Day 56, decision 0047).
 - [x] **Prepared statements + params** (Day 37): `Prepare`, `statement_id` + binary `params`, injection ka rasta band. Decision 0031. Tests: `wisedb-lang/tests/prepared.rs`, `wisedb-server/tests/prepared.rs`. Baaki: text parser khud dheema.

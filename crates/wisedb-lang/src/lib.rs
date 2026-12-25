@@ -21,6 +21,7 @@ pub use prepared::{Prepared, PreparedCache};
 pub const MAX_EXPR_DEPTH: usize = 64;
 /// Ek script (request text) ki adhiktam lambai bytes mein. Isse bada text parse hone se pehle hi mana.
 pub const MAX_SCRIPT_BYTES: usize = 16 * 1024 * 1024;
+pub use op::ReadCheck;
 pub use op::{
     AggExpr, AggFn, AggItem, AggOrder, AggQuery, CmpOp, Consistency, Expr, IndexKind, KeySpec, Op,
     OrderKey, PathAssign, PathColumn, Projection,

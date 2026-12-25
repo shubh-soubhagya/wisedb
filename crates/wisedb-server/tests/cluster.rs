@@ -480,14 +480,14 @@ async fn transaction_is_one_atomic_replicated_command() {
     let ok = cl.execute(send("kw_commit;")).await.unwrap().into_inner();
     assert_eq!(ok.error, "");
     assert_eq!(rows(&exec(&c, 0, "", "kw_get id kw_from t;").await), 3);
-    // transaction ke andar read: mana
+    // transaction ke andar read (writes se pehle) committed data dikhata hai (decision 0057)
     cl.execute(send("kw_begin;")).await.unwrap();
     let r = cl
         .execute(send("kw_get id kw_from t;"))
         .await
         .unwrap()
         .into_inner();
-    assert!(r.error.contains("transaction ke andar read"), "{}", r.error);
+    assert_eq!(rows(&r), 3, "{}", r.error);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1193,4 +1193,295 @@ async fn strong_aggregates_follow_the_read_rules() {
     let got = stream_from(&c, &follower, "", q, 0).await;
     let last = got.last().unwrap();
     assert_eq!(last.code, ErrorCode::NotLeader as i32, "{}", last.error);
+}
+
+// ---- Decision 0057: cluster transaction mein read + commit par conflict check ----
+
+// Ek request seedha `addr` par (redirect follow nahi: test ko jawab jaisa hai waisa chahiye).
+async fn send_to(c: &Cluster, addr: &str, session: &str, text: &str) -> ExecuteResponse {
+    connect(addr, c.ca_pem.as_deref())
+        .await
+        .execute(with_token(
+            c,
+            ExecuteRequest {
+                session_id: session.into(),
+                text: text.into(),
+                consistency: 0,
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+}
+
+// `send_to`, jise safal hona hi hai.
+async fn must(c: &Cluster, addr: &str, session: &str, text: &str) -> ExecuteResponse {
+    let r = send_to(c, addr, session, text).await;
+    assert_eq!(r.error, "", "`{text}`");
+    r
+}
+
+// Aakhri nateeje ka pehla column (int).
+fn ints(r: &ExecuteResponse) -> Vec<i64> {
+    let last = r.results.last().unwrap();
+    last.rows
+        .iter()
+        .map(|row| match row.values[0].kind {
+            Some(wisedb_server::pb::value::Kind::Int(i)) => i,
+            ref other => panic!("{other:?}"),
+        })
+        .collect()
+}
+
+// Table `t (id, n)` mein ek row (1, 0). Leader ka address lautata hai.
+async fn counter_cluster(c: &Cluster) -> String {
+    exec(
+        c,
+        0,
+        "",
+        "kw_make kw_tbl t ( id t_int, n t_int ) kw_key ( id );",
+    )
+    .await;
+    exec(c, 0, "", "kw_put t ( id, n ) kw_rows (1, 0);").await;
+    find_leader(c).await
+}
+
+const READ_N: &str = "kw_get n kw_from t kw_when id == 1;";
+
+fn set_n(n: i64) -> String {
+    format!("kw_chg t kw_set n == {n} kw_when id == 1;")
+}
+
+// Har node ki local state mein `n` yahi ho (dheere-dheere pahunchta hai).
+async fn every_node_has_n(c: &Cluster, n: i64) {
+    let end = Instant::now() + Duration::from_secs(20);
+    for addr in &c.addrs {
+        loop {
+            let r = connect(addr, c.ca_pem.as_deref())
+                .await
+                .execute(with_token(
+                    c,
+                    ExecuteRequest {
+                        text: READ_N.into(),
+                        consistency: Consistency::Eventual as i32,
+                        ..Default::default()
+                    },
+                ))
+                .await
+                .unwrap()
+                .into_inner();
+            if ints(&r) == vec![n] {
+                break;
+            }
+            assert!(
+                Instant::now() < end,
+                "{addr}: n = {:?}, chahiye {n}",
+                ints(&r)
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+}
+
+// Padhi value commit se pehle badal gayi: Conflict, aur kisi node par kuch nahi likha jaata.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stale_read_aborts_the_commit_on_every_node() {
+    let c = start(3).await;
+    let leader = counter_cluster(&c).await;
+    let tx = open_session_on(&c, &leader).await;
+    must(&c, &leader, &tx, "kw_begin;").await;
+    assert_eq!(ints(&must(&c, &leader, &tx, READ_N).await), vec![0]);
+    must(&c, &leader, "", &set_n(10)).await;
+    must(&c, &leader, &tx, &set_n(1)).await;
+    let r = send_to(&c, &leader, &tx, "kw_commit;").await;
+    assert_eq!(r.code, ErrorCode::Conflict as i32, "{}", r.error);
+    every_node_has_n(&c, 10).await;
+
+    // Bina badlaav ke wahi transaction commit hoti hai; doosri table / row ka write beech mein ho to bhi.
+    must(&c, &leader, &tx, "kw_begin;").await;
+    assert_eq!(ints(&must(&c, &leader, &tx, READ_N).await), vec![10]);
+    must(&c, &leader, "", "kw_put t ( id, n ) kw_rows (2, 5);").await;
+    must(&c, &leader, &tx, &set_n(11)).await;
+    let r = must(&c, &leader, &tx, "kw_commit;").await;
+    // Sirf likhne wala statement aur `Ok`: andar ka check client ko nahi dikhta.
+    assert_eq!(r.results.len(), 2);
+    every_node_has_n(&c, 11).await;
+}
+
+// Read-only transaction, phantom (nayi matching row), DDL aur index se padhi rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn read_checks_cover_read_only_phantoms_and_index_reads() {
+    let c = start(1).await;
+    let leader = counter_cluster(&c).await;
+    let tx = open_session_on(&c, &leader).await;
+    let commit = |want_conflict: bool| {
+        let (c, leader, tx) = (&c, &leader, &tx);
+        async move {
+            let r = send_to(c, leader, tx, "kw_commit;").await;
+            let want = if want_conflict {
+                ErrorCode::Conflict
+            } else {
+                ErrorCode::Ok
+            };
+            assert_eq!(r.code, want as i32, "{}", r.error);
+        }
+    };
+
+    // Sirf padhne wali: beech mein badli to Conflict, warna Ok.
+    must(&c, &leader, &tx, "kw_begin;").await;
+    must(&c, &leader, &tx, READ_N).await;
+    commit(false).await;
+    must(&c, &leader, &tx, "kw_begin;").await;
+    must(&c, &leader, &tx, READ_N).await;
+    must(&c, &leader, "", &set_n(3)).await;
+    commit(true).await;
+
+    // Phantom: filter se koi row nahi mili, phir ek match karne wali aa gayi.
+    must(&c, &leader, &tx, "kw_begin;").await;
+    let r = must(&c, &leader, &tx, "kw_get id kw_from t kw_when n == 50;").await;
+    assert_eq!(rows(&r), 0);
+    must(&c, &leader, "", "kw_put t ( id, n ) kw_rows (7, 50);").await;
+    must(&c, &leader, &tx, &set_n(4)).await;
+    commit(true).await;
+
+    // Index se padha: match karne wali nayi row phir bhi pakdi jaati hai.
+    must(&c, &leader, "", "kw_make kw_idx t . n;").await;
+    must(&c, &leader, &tx, "kw_begin;").await;
+    let r = must(&c, &leader, &tx, "kw_get id kw_from t kw_when n == 50;").await;
+    assert_eq!(rows(&r), 1);
+    must(&c, &leader, "", "kw_put t ( id, n ) kw_rows (8, 50);").await;
+    must(&c, &leader, &tx, &set_n(4)).await;
+    commit(true).await;
+
+    // Write ke baad read: buffered write nahi dikhta, isliye saaf mana; transaction khuli rehti hai.
+    must(&c, &leader, &tx, "kw_begin;").await;
+    must(&c, &leader, &tx, &set_n(9)).await;
+    let r = send_to(&c, &leader, &tx, READ_N).await;
+    assert_eq!(r.code, ErrorCode::Invalid as i32, "{}", r.error);
+    commit(false).await;
+    assert_eq!(ints(&must(&c, &leader, "", READ_N).await), vec![9]);
+}
+
+// Kai clients ek hi counter badhate hain (padho, +1 likho, Conflict par dobara): koi update nahi khota.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_read_modify_write_loses_no_updates() {
+    const CLIENTS: i64 = 6;
+    const EACH: i64 = 5;
+    let c = Arc::new(start(3).await);
+    let leader = counter_cluster(&c).await;
+    let mut tasks = Vec::new();
+    for _ in 0..CLIENTS {
+        let (c, leader) = (Arc::clone(&c), leader.clone());
+        tasks.push(tokio::spawn(async move {
+            let tx = open_session_on(&c, &leader).await;
+            let mut conflicts = 0;
+            for _ in 0..EACH {
+                loop {
+                    must(&c, &leader, &tx, "kw_begin;").await;
+                    let n = ints(&must(&c, &leader, &tx, READ_N).await)[0];
+                    must(&c, &leader, &tx, &set_n(n + 1)).await;
+                    let r = send_to(&c, &leader, &tx, "kw_commit;").await;
+                    if r.code == ErrorCode::Ok as i32 {
+                        break;
+                    }
+                    assert_eq!(r.code, ErrorCode::Conflict as i32, "{}", r.error);
+                    conflicts += 1;
+                }
+            }
+            conflicts
+        }));
+    }
+    for t in tasks {
+        t.await.unwrap();
+    }
+    every_node_has_n(&c, CLIENTS * EACH).await;
+}
+
+// Node `i` ko leader banao (election trigger karte raho jab tak ho na jaaye).
+async fn make_leader(c: &Cluster, i: usize) {
+    let end = Instant::now() + Duration::from_secs(30);
+    while !c.nodes[i].raft.is_leader() {
+        assert!(Instant::now() < end, "node {i} leader nahi ban saka");
+        c.nodes[i].raft.raft().trigger().elect(false).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    // Baaki nodes bhi naye leader ko maan lein, aur wo STRONG read de sake.
+    while find_leader(c).await != c.addrs[i] {
+        assert!(Instant::now() < end, "cluster ne node {i} ko nahi maana");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_leader_change_never_lets_a_stale_transaction_commit() {
+    let c = start(3).await;
+    let first = counter_cluster(&c).await;
+    let old = c.addrs.iter().position(|a| *a == first).unwrap();
+    let new = (old + 1) % 3;
+    let tx = open_session_on(&c, &first).await;
+    let tx2 = open_session_on(&c, &first).await;
+    for s in [&tx, &tx2] {
+        must(&c, &first, s, "kw_begin;").await;
+        assert_eq!(ints(&must(&c, &first, s, READ_N).await), vec![0]);
+        must(&c, &first, s, &set_n(1)).await;
+    }
+
+    make_leader(&c, new).await;
+    // Purane leader par commit: NotLeader, kuch nahi likha; wahan naya read bhi nahi.
+    let r = send_to(&c, &first, &tx, "kw_commit;").await;
+    assert_eq!(r.code, ErrorCode::NotLeader as i32, "{}", r.error);
+    // Commit ne buffer le liya tha: transaction khatam.
+    let r = send_to(&c, &first, &tx, "kw_rollback;").await;
+    assert_eq!(r.code, ErrorCode::Invalid as i32, "{}", r.error);
+    must(&c, &c.addrs[new], "", &set_n(42)).await;
+
+    // Leadership wapas: `tx2` ka read ab bhi purana hai, to Conflict.
+    make_leader(&c, old).await;
+    let r = send_to(&c, &first, &tx2, "kw_commit;").await;
+    assert_eq!(r.code, ErrorCode::Conflict as i32, "{}", r.error);
+    every_node_has_n(&c, 42).await;
+}
+
+// Transaction ke reads ki bhi seema (`max_txn_bytes`), aur jo dobara jaancha nahi ja sakta wo padhne par mana.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn transaction_reads_are_bounded_and_limited_to_checkable_ops() {
+    let c = start_full(
+        1,
+        Opts {
+            service: ServiceConfig {
+                max_txn_bytes: 20_000,
+                ..ServiceConfig::default()
+            },
+            ..Opts::default()
+        },
+    )
+    .await;
+    exec(
+        &c,
+        0,
+        "",
+        "kw_make kw_tbl t ( id t_int, pad t_text ) kw_key ( id );",
+    )
+    .await;
+    let leader = find_leader(&c).await;
+    let pad = "x".repeat(200);
+    for id in 0..150 {
+        must(
+            &c,
+            &leader,
+            "",
+            &format!("kw_put t ( id, pad ) kw_rows ({id},'{pad}');"),
+        )
+        .await;
+    }
+    let tx = open_session_on(&c, &leader).await;
+    must(&c, &leader, &tx, "kw_begin;").await;
+    let r = send_to(&c, &leader, &tx, "kw_get id kw_from t;").await;
+    assert_eq!(r.code, ErrorCode::ResourceExhausted as i32, "{}", r.error);
+    // Ek row ka read seema ke andar hai.
+    must(&c, &leader, &tx, "kw_get id kw_from t kw_when id == 1;").await;
+    let r = send_to(&c, &leader, &tx, "kw_explain kw_get id kw_from t;").await;
+    assert_eq!(r.code, ErrorCode::Invalid as i32, "{}", r.error);
+    must(&c, &leader, &tx, "kw_rollback;").await;
 }

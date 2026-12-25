@@ -71,7 +71,7 @@ Phir REPL mein, jaise: `kw_make kw_tbl users ( id t_int, name t_text ) kw_key ( 
 
 - Production se pehle ka kaam: [docs/production-gaps.md](docs/production-gaps.md) (P0 ho chuka: apply fail-stop, parser depth limit, session expiry).
 - Auth sirf ek shared token (user/role nahi), mTLS nahi, `session_id` client banata hai; Raft RPC client wale port par (token se protected).
-- Cluster membership fixed (node jodna/hatana nahi); cluster mode mein transaction ke andar read nahi.
+- Cluster membership fixed (node jodna/hatana nahi); cluster mode mein transaction ke andar read sirf writes se pehle (commit par jaanch, decision 0057).
 - Cluster mein ~43 sequential writes/s (3 nodes par fsync); single node ~340 autocommit writes/s, ~15k rows/s batch mein.
 - HNSW graph persist nahi hota: restart ke baad pehli query par dobara banta hai (10k x 32d par ~4 s, 100k par minutes).
 - Bina index wale filter par poori table scan hoti hai (hybrid mein 3x dheema).

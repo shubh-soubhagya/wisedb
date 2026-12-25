@@ -222,6 +222,18 @@ pub struct AggQuery {
     pub offset: usize,
 }
 
+/// Cluster transaction ke ek read ki pehchaan (decision 0057): kaunsi storage keys padhi gayi aur tab unka content kya
+/// tha. Language se nahi banta: sirf leader banata hai, aur Raft log mein writes se pehle jaata hai.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct ReadCheck {
+    /// Padhi hui key, ya range ki pehli key.
+    pub start: Vec<u8>,
+    /// `None` = sirf `start` key; `Some` = `[start, end)` range.
+    pub end: Option<Vec<u8>>,
+    /// Padhne ke waqt ke (key, value) jodon ka 128-bit hash.
+    pub digest: [u8; 16],
+}
+
 /// Database ki fixed capabilities.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Op {
@@ -404,4 +416,10 @@ pub enum Op {
     // Day 57 (aakhir mein, upar wali wajah se).
     /// Aggregation pipeline: filter -> group -> having -> sort -> offset -> limit. Sirf read.
     Aggregate(Box<AggQuery>),
+    /// Andar ka op (keyword nahi): in reads mein se koi badla ho to poori command `Conflict` se fail. Purana binary is
+    /// variant ko decode nahi kar sakta, to wo bina check ke writes apply nahi karta (ruk jaata hai).
+    CheckReads {
+        /// Leader par transaction ke reads.
+        checks: Vec<ReadCheck>,
+    },
 }
