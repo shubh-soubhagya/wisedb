@@ -221,3 +221,11 @@ Windows laptop, NTFS. `async_lag_max_ms` = sabse purani bina-fsync Async write k
 | disk par bahari load, `--async-max-late-ms 100` | 36-429 / 29-424 / 96-1401 |
 
 Load ke saath lag fsync latency hi hai (dono taraf); backpressure sirf ye pakka karta hai ki us dauran naye acks purani bina-fsync writes ke peeche na jamte jaayein. `ASYNC_MAX_LATE_MS=0` se band karke tulna.
+
+## Hot row (decision 0055, `bench_locks -- locks`)
+64 threads, 6400 increments, ek row, 3 runs.
+| mode | txn/s pehle | txn/s baad | fsync/txn baad |
+|---|---|---|---|
+| row lock, interactive | 283-290 | 255-322 | 1.00 |
+| row lock, ek script | 297-303 | 7,107-8,040 | 0.04 |
+| row lock, Async | 720-795 | 3,544-3,677 | 0.02 |

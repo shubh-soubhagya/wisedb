@@ -1,5 +1,6 @@
 //! Day 42: row locks `Txn` ke level par. Thread ka rukna `lock_stats().waiting` poll karke pakadte hain (sleep-assert nahi).
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -294,4 +295,94 @@ fn waiting_for_a_row_lock_does_not_hold_the_schema_guard() {
         assert!(!matches!(err, TxnError::LockTimeout), "{err:?}");
     });
     assert_eq!(read(&mgr, "k").as_deref(), Some(&b"1"[..]));
+}
+
+// ---- Decision 0055: lock ke waqt fsync ka intezaar talna ----
+
+// Har write par fsync wala manager: `commit_async` ka handle `wait` hone tak commit durable nahi hota (deterministic).
+fn open_fsync(dir: &TempDir) -> Arc<TxnManager> {
+    let db = Db::open(dir.path()).unwrap();
+    let mgr = TxnManager::open(Arc::new(MvccDb::new(db))).unwrap();
+    mgr.set_lock_wait(Duration::from_secs(30));
+    mgr
+}
+
+#[test]
+fn deferred_lock_reads_a_not_yet_durable_commit_and_reports_it() {
+    let dir = TempDir::new().unwrap();
+    let mgr = open_fsync(&dir);
+    set(&mgr, "k", "0");
+    let mut first = mgr.begin();
+    first.put(b"k", b"1").unwrap();
+    let pending = first.commit_async().unwrap();
+    let barrier = Arc::new(AtomicU64::new(0));
+    let mut second = mgr.begin();
+    second.defer_lock_durability(Some(Arc::clone(&barrier)));
+    second.lock_key(b"k").unwrap();
+    assert_eq!(&second.get(b"k").unwrap().unwrap()[..], b"1");
+    // Value mil gayi par fsync abhi hua hi nahi, aur caller ko pata hai kis ts tak rukna hai.
+    assert_eq!(barrier.load(Ordering::SeqCst), pending.ts().0);
+    assert!(mgr.last_committed() < pending.ts());
+    // Aam `begin` wale ko na-durable value nahi dikhti.
+    assert_eq!(read(&mgr, "k").unwrap(), b"0");
+    mgr.wait_durable_ts(pending.ts()).unwrap();
+    assert!(mgr.last_committed() >= pending.ts());
+    pending.wait().unwrap();
+}
+
+#[test]
+fn a_lock_without_deferral_still_waits_for_the_fsync() {
+    let dir = TempDir::new().unwrap();
+    let mgr = open_fsync(&dir);
+    set(&mgr, "k", "0");
+    let mut first = mgr.begin();
+    first.put(b"k", b"1").unwrap();
+    let pending = first.commit_async().unwrap();
+    let mut second = mgr.begin();
+    second.lock_key(b"k").unwrap();
+    assert!(mgr.last_committed() >= pending.ts());
+    pending.wait().unwrap();
+}
+
+// Deferred lockers ek doosre ki na-durable value padhte hain: phir bhi koi lost update / conflict nahi.
+#[test]
+fn deferred_locked_counter_has_an_exact_sum() {
+    let dir = TempDir::new().unwrap();
+    let mgr = open_fsync(&dir);
+    set(&mgr, "k", "0");
+    std::thread::scope(|s| {
+        for _ in 0..8 {
+            s.spawn(|| {
+                for _ in 0..50 {
+                    let barrier = Arc::new(AtomicU64::new(0));
+                    let mut t = mgr.begin();
+                    t.defer_lock_durability(Some(barrier));
+                    t.lock_key(b"k").unwrap();
+                    let n: u32 = String::from_utf8(t.get(b"k").unwrap().unwrap().to_vec())
+                        .unwrap()
+                        .parse()
+                        .unwrap();
+                    t.put(b"k", (n + 1).to_string().as_bytes()).unwrap();
+                    t.commit().unwrap();
+                }
+            });
+        }
+    });
+    assert_eq!(read(&mgr, "k").unwrap(), b"400");
+    assert_eq!(mgr.stats().conflicts, 0);
+}
+
+// Predecessor ka write fail ho gaya: deferred locker ko uski value nahi milti.
+#[test]
+fn deferred_lock_fails_when_the_predecessor_write_failed() {
+    let dir = TempDir::new().unwrap();
+    let mgr = open_fsync(&dir);
+    set(&mgr, "k", "0");
+    mgr.inject_write_failure();
+    let mut first = mgr.begin();
+    first.put(b"k", b"1").unwrap();
+    assert!(first.commit_async().is_err());
+    let mut second = mgr.begin();
+    second.defer_lock_durability(Some(Arc::new(AtomicU64::new(0))));
+    assert!(matches!(second.lock_key(b"k"), Err(TxnError::Poisoned(_))));
 }
