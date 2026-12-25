@@ -30,6 +30,7 @@ use crate::catalog::{decode_schema, Catalog};
 use crate::datum::Datum;
 use crate::encoding::{decode_key, encode_key};
 use crate::error::{ModelError, Result};
+use crate::family::TableFamilySpec;
 use crate::hnsw::{Hnsw, HnswParams};
 use crate::indexer::{
     decode_log_value, encode_log_value, log_from, split_log_key, AnnStats, Indexer, Slot,
@@ -37,7 +38,8 @@ use crate::indexer::{
 use crate::inverted::Probe;
 use crate::json_path::JsonPath;
 use crate::keys::{
-    ann_log_prefix, catalog_prefix, kind, kv_key, meta_key, prefix_end, vector_prefix, DATA_END,
+    ann_log_prefix, catalog_prefix, compaction_prefix, kind, kv_key, meta_key, prefix_end,
+    vector_prefix, DATA_END,
 };
 use crate::merge::{MergeKind, RowMerge};
 use crate::range::KeyRange;
@@ -45,6 +47,7 @@ use crate::schema::{ConflictMode, DataModel, HnswSettings, TableSchema, VectorCo
 use crate::store::{Keyed, ModelStore, VectorHit, WideRow};
 use crate::vector::{decode_vector, distance};
 use crate::Durability;
+use wisedb_storage::CompactionStrategy;
 
 // Lock poisoning se na ghabrao: andar ka data har step par consistent chhoda jaata hai.
 pub(crate) fn rd<T>(l: &RwLock<T>) -> RwLockReadGuard<'_, T> {
@@ -321,8 +324,14 @@ impl ModelDb {
         for k in old {
             txn.delete(&k)?;
         }
+        let families = compaction_prefix();
         for (k, v) in entries {
             txn.put(k, v)?;
+            // Snapshot wali tables ki column families bhi (khaali node par ban jaati hain).
+            if k.starts_with(&families) {
+                let spec = crate::family::decode(v)?;
+                txn.declare_family(spec.prefixes, spec.strategy);
+            }
         }
         for (k, v) in meta {
             txn.put(&meta_key(k), v)?;
@@ -563,6 +572,25 @@ impl ModelTxn {
         // Schema badlav kimti aur kam hote hain: hamesha Strict.
         self.txn.note_table_durability(Some(Durability::Strict));
         Catalog::create_table(&mut self.txn, schema)
+    }
+
+    /// `create_table`, saath mein table ki apni column family aur `compaction` strategy (Day 50). `None` = default
+    /// family.
+    pub fn create_table_with(
+        &mut self,
+        schema: TableSchema,
+        compaction: Option<CompactionStrategy>,
+    ) -> Result<TableSchema> {
+        let schema = self.create_table(schema)?;
+        if let Some(strategy) = compaction {
+            crate::family::declare(&mut self.txn, &schema, strategy)?;
+        }
+        Ok(schema)
+    }
+
+    /// Table ki column family entry (`None` = default family).
+    pub fn table_family(&self, name: &str) -> Result<Option<TableFamilySpec>> {
+        crate::family::get(&self.txn, name)
     }
     /// Table ka schema.
     pub fn get_table(&self, name: &str) -> Result<Option<TableSchema>> {

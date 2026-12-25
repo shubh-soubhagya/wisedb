@@ -62,6 +62,21 @@ pub fn catalog_key(name: &str) -> Vec<u8> {
     out
 }
 
+/// Column family wali table ki entry ka prefix (Day 49): `01 "cmp" enc(name)`. Catalog ke data range mein, to Raft
+/// snapshot mein bhi jaata hai.
+pub fn compaction_prefix() -> Vec<u8> {
+    let mut out = vec![kind::CATALOG];
+    out.extend_from_slice(b"cmp");
+    out
+}
+
+/// `name` naam ki table ki column family entry.
+pub fn compaction_key(name: &str) -> Vec<u8> {
+    let mut out = compaction_prefix();
+    encode_datum(&mut out, &Datum::Text(name.to_string()));
+    out
+}
+
 /// Table id counter ki key.
 pub fn table_id_seq_key() -> Vec<u8> {
     let mut out = vec![kind::CATALOG];

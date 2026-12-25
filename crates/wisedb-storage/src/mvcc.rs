@@ -37,6 +37,7 @@ use crate::batch::{BatchOp, WriteBatch};
 use crate::db::Db;
 use crate::engine::{Engine, ScanIter, Value};
 use crate::error::{Result, StorageError};
+use crate::family::CompactionStrategy;
 use crate::filter::{CompactionFilter, CompactionSession};
 use crate::memtable::Entry;
 use crate::wal::Durability;
@@ -92,6 +93,19 @@ fn push_escaped(out: &mut Vec<u8>, user_key: &[u8]) {
             out.push(0xFF);
         }
     }
+}
+
+// User key prefixes -> storage prefixes. Escape jodne par bachta hai, to `user` ke prefix wali har internal key is se
+// shuru hoti hai.
+fn escaped(prefixes: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    prefixes
+        .iter()
+        .map(|p| {
+            let mut out = Vec::with_capacity(p.len());
+            push_escaped(&mut out, p);
+            out
+        })
+        .collect()
 }
 
 /// `(user_key, ts)` ki internal key.
@@ -344,6 +358,22 @@ impl MvccDb {
     /// `open`, par WAL sync mode alag (`SyncMode::OsDecides` + haath se `Db::sync`: Raft state machine batch ke baad ek sync).
     pub fn open_with(dir: impl AsRef<std::path::Path>, sync_mode: crate::SyncMode) -> Result<Self> {
         Ok(Self::new(Db::open_with(dir, sync_mode)?))
+    }
+
+    /// [`Db::declare_family`], user keys ke prefixes ke saath (har version usi family mein jaata hai).
+    pub fn declare_family(
+        &self,
+        prefixes: &[Vec<u8>],
+        strategy: CompactionStrategy,
+    ) -> Result<Option<u32>> {
+        self.db.declare_family(&escaped(prefixes), strategy)
+    }
+
+    /// [`Db::extend_family`], user keys ke prefixes ke saath.
+    pub fn extend_family(&self, member: &[u8], prefixes: &[Vec<u8>]) -> Result<bool> {
+        let mut key = Vec::new();
+        push_escaped(&mut key, member);
+        self.db.extend_family(&key, &escaped(prefixes))
     }
 
     /// Neeche ka `Db` (flush, compact, stats jaise kaam ke liye).

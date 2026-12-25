@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use serde::Deserialize;
-use wisedb_model::{ConflictMode, DataModel, Durability, MergeKind};
+use wisedb_model::{CompactionStrategy, ConflictMode, DataModel, Durability, MergeKind};
 
 use crate::error::{LangError, Result};
 use crate::lexer::{Lexer, Tok};
@@ -88,6 +88,9 @@ struct RawCommand {
     model: Option<String>,
     index: Option<String>,
     levels: Option<BTreeMap<String, String>>,
+    // Compaction slot ke strategy words (leveled / size_tiered / time_window).
+    #[serde(default)]
+    strategies: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Deserialize)]
@@ -190,6 +193,8 @@ impl OpKind {
                 ("partition", IdentList, false),
                 ("clustering", IdentList, false),
                 ("durability", Durability, false),
+                ("compaction", Compaction, false),
+                ("window", Int, false),
             ],
             Self::DropTable => &[("name", Ident, true)],
             // `col` (ek column) ya `cols` (list): dono mein se theek ek, neeche alag se jaancha jaata hai.
@@ -269,6 +274,8 @@ pub struct Command {
     pub durability_levels: Vec<(Vec<Tok>, Durability)>,
     /// `SetConflictMode` ke mode words.
     pub modes: Vec<(Vec<Tok>, ConflictMode)>,
+    /// Compaction slot (`CreateTable`) ke strategy words.
+    pub strategies: Vec<(Vec<Tok>, CompactionStrategy)>,
 }
 
 /// Operators ke token sequences.
@@ -754,6 +761,40 @@ impl Language {
                     "command `{name}`: `levels` sirf SetConsistency, SetConflictMode ya durability slot ke saath"
                 )));
             }
+            // Compaction slot ko teeno strategies ke words chahiye.
+            let mut strategies = Vec::new();
+            if present
+                .iter()
+                .any(|(_, k, _)| *k == pattern::SlotKind::Compaction)
+            {
+                let words = rc
+                    .strategies
+                    .as_ref()
+                    .ok_or_else(|| invalid(format!("command `{name}`: `strategies` chahiye")))?;
+                for (k, w) in words {
+                    let strategy = match k.as_str() {
+                        "leveled" => CompactionStrategy::Leveled,
+                        "size_tiered" => CompactionStrategy::SizeTiered,
+                        // Window alag slot se aata hai; 0 = server ka default.
+                        "time_window" => CompactionStrategy::TimeWindow { window_secs: 0 },
+                        _ => {
+                            return Err(invalid(format!(
+                                "command `{name}`: anjaani strategy `{k}` (leveled/size_tiered/time_window)"
+                            )))
+                        }
+                    };
+                    strategies.push((toks(w, &format!("{name}.strategies.{k}"))?, strategy));
+                }
+                if strategies.len() != 3 {
+                    return Err(invalid(format!(
+                        "command `{name}`: strategies mein leveled, size_tiered aur time_window chahiye"
+                    )));
+                }
+            } else if rc.strategies.is_some() {
+                return Err(invalid(format!(
+                    "command `{name}`: `strategies` sirf compaction slot ke saath"
+                )));
+            }
             commands.push(Command {
                 name: name.clone(),
                 kind,
@@ -765,6 +806,7 @@ impl Language {
                 levels,
                 durability_levels,
                 modes,
+                strategies,
             });
         }
         if commands.is_empty() {
@@ -839,6 +881,9 @@ impl Language {
                 all.extend(t.iter().cloned());
             }
             for (t, _) in &c.modes {
+                all.extend(t.iter().cloned());
+            }
+            for (t, _) in &c.strategies {
                 all.extend(t.iter().cloned());
             }
         }

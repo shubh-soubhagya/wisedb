@@ -33,6 +33,8 @@ pub enum SlotKind {
     Level,
     /// Durability level ka word (Day 40).
     Durability,
+    /// Compaction strategy ka word (Day 50).
+    Compaction,
     /// `naam [asc|desc]`, ...
     OrderList,
     /// JSON path `a.b[0]` (Day 55: inverted index ka path).
@@ -54,6 +56,7 @@ impl SlotKind {
             "assignments" => Self::Assignments,
             "level" => Self::Level,
             "durability" => Self::Durability,
+            "compaction" => Self::Compaction,
             "order_list" => Self::OrderList,
             "path" => Self::Path,
             _ => return None,

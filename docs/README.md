@@ -128,8 +128,10 @@ Repo ki har file ka kaam [../FILES.md](../FILES.md) mein hai. Har din ke test co
 - [0039-range-index.md](decisions/0039-range-index.md): range + composite + unique index, ORDER BY via index.
 - [0040-row-locks.md](decisions/0040-row-locks.md): row locks (lock-for-update), deadlock aur lock wait.
 - [0041-leveled-compaction.md](decisions/0041-leveled-compaction.md): L0..L6 leveled compaction.
+- [0043-column-families.md](decisions/0043-column-families.md): column families aur per-table compaction strategy.
 - [0042-ddl-writer-conflict.md](decisions/0042-ddl-writer-conflict.md): DDL aur concurrent writers conflict karte hain.
 - [0044-json-paths.md](decisions/0044-json-paths.md): nested JSON paths, contains, partial update.
+- [0045-inverted-index.md](decisions/0045-inverted-index.md): JSON paths aur array elements par inverted index.
 
 ## Likhne ke niyam
 - Har naye kaam ke saath uska doc update karo (setup, daily-log, ya decision).

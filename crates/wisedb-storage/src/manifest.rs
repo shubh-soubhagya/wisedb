@@ -26,6 +26,16 @@
 //! taaki purana binary saaf error de (khiskaayi table ko "hataayi gayi" na samjhe). Sirf L0/L1 wala database v1/v2
 //! hi rehta hai.
 //!
+//! # Version 4 (column families, Day 49-50)
+//! `flags` bit4 = family section, compact pointers ke baad:
+//! - `count | (family 4B, strategy tag 1B, window_secs 8B, prefix count 4B, (len 4B, bytes)*)*` (family ki paribhasha)
+//! - `count | (table id 8B, family 4B, age 8B, time 8B)*` (added tables mein se jo default family ki nahi)
+//! - `count | (family 4B, log number 8B)*` (is family ka is se purana WAL data SSTable mein hai)
+//! - `count | (family 4B, level 4B, len 4B, key)*` (us family ka compact pointer)
+//!
+//! Pehla family wala edit likhne se pehle manifest v4 header ke saath naya likha jaata hai. Purane manifest (bit4 nahi)
+//! ki saari tables default family ki hain.
+//!
 //! # Replay ke niyam (WAL jaise)
 //! Aakhri record adhoora ya bad-crc ho aur uske baad kuch na ho: crash, wahin ruko aur use kaat do.
 //! Bad-crc ke baad bhi sahi record ho: beech ki kharabi, `Corruption`.
@@ -37,6 +47,7 @@ use std::path::{Path, PathBuf};
 
 use crate::codec::{le_u32, Reader};
 use crate::error::{Result, StorageError};
+use crate::family::CompactionStrategy;
 use crate::fsutil::sync_dir;
 
 // Frame ka header: crc (4) + len (4).
@@ -51,8 +62,12 @@ const FLAG_VERSION: u8 = 0b100;
 const FLAG_POINTERS: u8 = 0b1000;
 // L0/L1 wale database ka rewrite isi version mein (purane binary bhi padh sakein).
 const BASE_VERSION: u32 = 2;
-// Level 2+ / compact pointers wala format. Isse bade version samajh nahi aate.
+// Level 2+ / compact pointers wala format.
 const LEVELED_VERSION: u32 = 3;
+// Column families wala format. Isse bade version samajh nahi aate.
+const FAMILY_VERSION: u32 = 4;
+// Edit ke flags mein family section wala bit.
+const FLAG_FAMILIES: u8 = 0b1_0000;
 
 /// Ek atomic badlav: kuch tables jodna/hatana, aur "is WAL se pehle ke sab WAL bekaar" batana.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -65,14 +80,146 @@ pub(crate) struct VersionEdit {
     pub min_log: Option<u64>,
     /// Agla free file id (taaki restart par id dobara use na ho).
     pub next_file_id: Option<u64>,
-    /// `(level, key)`: is level mein agli compaction is key ke baad wali file se (round-robin).
+    /// `(level, key)`: is level mein agli compaction is key ke baad wali file se (round-robin). Default family.
     pub compact_pointers: Vec<(u32, Vec<u8>)>,
+    /// Column family wale badlav (Day 49).
+    pub families: FamilyEdit,
+}
+
+/// Ek family ki paribhasha: id, strategy, aur uske key prefixes (naya likhna purani ko badal deta hai).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FamilyDef {
+    /// Family id (1 se).
+    pub id: u32,
+    /// Compaction strategy.
+    pub strategy: CompactionStrategy,
+    /// Storage key prefixes jo is family mein jaate hain.
+    pub prefixes: Vec<Vec<u8>>,
+}
+
+/// Non-default family ki table ki extra jaankari.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TableFamily {
+    /// Family id.
+    pub family: u32,
+    /// Data kitna naya (run ka order).
+    pub age: u64,
+    /// Disk par kab aaya (unix seconds).
+    pub time: u64,
+}
+
+/// Edit ka family wala hissa.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FamilyEdit {
+    /// Nayi / badli paribhashayein.
+    pub defs: Vec<FamilyDef>,
+    /// `(table id, jaankari)`.
+    pub tables: Vec<(u64, TableFamily)>,
+    /// `(family, log number)`: is se chhote WAL ka is family ka data SSTable mein hai. Default (0) bhi.
+    pub logs: Vec<(u32, u64)>,
+    /// `(family, level, key)` compact pointers.
+    pub pointers: Vec<(u32, u32, Vec<u8>)>,
+}
+
+impl FamilyEdit {
+    fn is_empty(&self) -> bool {
+        self.defs.is_empty()
+            && self.tables.is_empty()
+            && self.logs.is_empty()
+            && self.pointers.is_empty()
+    }
+
+    // Section ke bytes `out` mein.
+    fn encode(&self, out: &mut Vec<u8>) {
+        let put_u32 =
+            |out: &mut Vec<u8>, v: usize| out.extend_from_slice(&(v as u32).to_le_bytes());
+        let put_bytes = |out: &mut Vec<u8>, b: &[u8]| {
+            put_u32(out, b.len());
+            out.extend_from_slice(b);
+        };
+        put_u32(out, self.defs.len());
+        for def in &self.defs {
+            let (tag, window) = def.strategy.to_parts();
+            out.extend_from_slice(&def.id.to_le_bytes());
+            out.push(tag);
+            out.extend_from_slice(&window.to_le_bytes());
+            put_u32(out, def.prefixes.len());
+            for p in &def.prefixes {
+                put_bytes(out, p);
+            }
+        }
+        put_u32(out, self.tables.len());
+        for (id, t) in &self.tables {
+            out.extend_from_slice(&id.to_le_bytes());
+            out.extend_from_slice(&t.family.to_le_bytes());
+            out.extend_from_slice(&t.age.to_le_bytes());
+            out.extend_from_slice(&t.time.to_le_bytes());
+        }
+        put_u32(out, self.logs.len());
+        for (family, log) in &self.logs {
+            out.extend_from_slice(&family.to_le_bytes());
+            out.extend_from_slice(&log.to_le_bytes());
+        }
+        put_u32(out, self.pointers.len());
+        for (family, level, key) in &self.pointers {
+            out.extend_from_slice(&family.to_le_bytes());
+            out.extend_from_slice(&level.to_le_bytes());
+            put_bytes(out, key);
+        }
+    }
+
+    // Section padho. Jhoota count `with_capacity` ke bina hi padhne ki error par ruk jaata hai.
+    fn decode(r: &mut Reader<'_>) -> Result<Self> {
+        let mut out = Self::default();
+        for _ in 0..r.u32()? {
+            let id = r.u32()?;
+            let tag = r.u8()?;
+            let window = r.u64()?;
+            let strategy = CompactionStrategy::from_parts(tag, window).ok_or_else(|| {
+                StorageError::Corruption("manifest mein anjaani compaction strategy".into())
+            })?;
+            let mut prefixes = Vec::new();
+            for _ in 0..r.u32()? {
+                prefixes.push(r.bytes()?.to_vec());
+            }
+            out.defs.push(FamilyDef {
+                id,
+                strategy,
+                prefixes,
+            });
+        }
+        for _ in 0..r.u32()? {
+            let id = r.u64()?;
+            let t = TableFamily {
+                family: r.u32()?,
+                age: r.u64()?,
+                time: r.u64()?,
+            };
+            out.tables.push((id, t));
+        }
+        for _ in 0..r.u32()? {
+            out.logs.push((r.u32()?, r.u64()?));
+        }
+        for _ in 0..r.u32()? {
+            let (family, level) = (r.u32()?, r.u32()?);
+            out.pointers.push((family, level, r.bytes()?.to_vec()));
+        }
+        Ok(out)
+    }
 }
 
 impl VersionEdit {
-    // Ye edit sirf leveled (v3) manifest mein likha ja sakta hai?
-    fn needs_leveled(&self) -> bool {
-        !self.compact_pointers.is_empty() || self.add_tables.iter().any(|&(_, level)| level > 1)
+    // Is edit ko likhne ke liye manifest kam se kam kis version ka ho.
+    fn needs_version(&self) -> u32 {
+        if !self.families.is_empty() {
+            FAMILY_VERSION
+        } else if !self.compact_pointers.is_empty()
+            || self.add_tables.iter().any(|&(_, level)| level > 1)
+        {
+            LEVELED_VERSION
+        } else {
+            1
+        }
     }
 
     // Edit ke payload bytes.
@@ -83,6 +230,9 @@ impl VersionEdit {
         // Pointer na ho to bit nahi: purane jaisa hi byte-for-byte record.
         if !self.compact_pointers.is_empty() {
             flags |= FLAG_POINTERS;
+        }
+        if !self.families.is_empty() {
+            flags |= FLAG_FAMILIES;
         }
         out.push(flags);
         if let Some(v) = self.min_log {
@@ -109,6 +259,9 @@ impl VersionEdit {
                 out.extend_from_slice(key);
             }
         }
+        if !self.families.is_empty() {
+            self.families.encode(&mut out);
+        }
         out
     }
 
@@ -116,7 +269,7 @@ impl VersionEdit {
     fn decode(payload: &[u8]) -> Result<Self> {
         let mut r = Reader::new(payload);
         let flags = r.u8()?;
-        if flags & !(0b11 | FLAG_POINTERS) != 0 {
+        if flags & !(0b11 | FLAG_POINTERS | FLAG_FAMILIES) != 0 {
             return Err(StorageError::Corruption("manifest flags galat hain".into()));
         }
         let min_log = if flags & 1 != 0 { Some(r.u64()?) } else { None };
@@ -151,12 +304,18 @@ impl VersionEdit {
                 compact_pointers.push((level, r.bytes()?.to_vec()));
             }
         }
+        let families = if flags & FLAG_FAMILIES != 0 {
+            FamilyEdit::decode(&mut r)?
+        } else {
+            FamilyEdit::default()
+        };
         if !r.is_done() {
             return Err(StorageError::Corruption(
                 "manifest record mein faltu bytes".into(),
             ));
         }
         Ok(Self {
+            families,
             add_tables,
             remove_tables,
             min_log,
@@ -175,8 +334,16 @@ pub(crate) struct ManifestState {
     pub min_log: u64,
     /// Agla free file id.
     pub next_file_id: u64,
-    /// Level -> pichhli compaction ki aakhri key (round-robin).
+    /// Level -> pichhli compaction ki aakhri key (round-robin). Default family.
     pub compact_pointers: BTreeMap<u32, Vec<u8>>,
+    /// Non-default families (id -> paribhasha).
+    pub families: BTreeMap<u32, FamilyDef>,
+    /// Non-default family ki tables (file id -> jaankari). Jo yahan nahi wo default ki.
+    pub table_families: BTreeMap<u64, TableFamily>,
+    /// Family -> log number. Na ho to `min_log` hi seema.
+    pub family_logs: BTreeMap<u32, u64>,
+    /// (family, level) -> compact pointer.
+    pub family_pointers: BTreeMap<(u32, u32), Vec<u8>>,
 }
 
 impl ManifestState {
@@ -185,12 +352,26 @@ impl ManifestState {
         // Pehle remove, phir add: ek hi id dono mein ho to matlab "level badla" (purane edits mein aisa nahi hota).
         for id in &edit.remove_tables {
             self.tables.remove(id);
+            self.table_families.remove(id);
         }
         for (id, level) in &edit.add_tables {
             self.tables.insert(*id, *level);
         }
         for (level, key) in &edit.compact_pointers {
             self.compact_pointers.insert(*level, key.clone());
+        }
+        for def in &edit.families.defs {
+            self.families.insert(def.id, def.clone());
+        }
+        for (id, t) in &edit.families.tables {
+            self.table_families.insert(*id, *t);
+        }
+        for (family, log) in &edit.families.logs {
+            let slot = self.family_logs.entry(*family).or_insert(0);
+            *slot = (*slot).max(*log);
+        }
+        for (family, level, key) in &edit.families.pointers {
+            self.family_pointers.insert((*family, *level), key.clone());
         }
         // max: ye number kabhi peeche nahi jaane chahiye.
         if let Some(v) = edit.min_log {
@@ -285,7 +466,7 @@ fn replay(data: &[u8], state: &mut ManifestState, header: &mut Option<u32>) -> R
                     let mut r = Reader::new(&payload[1..]);
                     let version = r.u32()?;
                     // Aage ke version ko andaaze se padhna khatarnak hai.
-                    let known = (BASE_VERSION..=LEVELED_VERSION).contains(&version);
+                    let known = (BASE_VERSION..=FAMILY_VERSION).contains(&version);
                     if offset != 0 || !known || !r.is_done() {
                         return Err(StorageError::Corruption(format!(
                             "manifest version {version} samajh nahi aata (ya galat jagah)"
@@ -419,6 +600,24 @@ impl Manifest {
         Ok((manifest, state))
     }
 
+    /// Family `id` ke prefixes.
+    pub(crate) fn family_prefixes(&self, id: u32) -> Vec<Vec<u8>> {
+        self.state
+            .families
+            .get(&id)
+            .map(|d| d.prefixes.clone())
+            .unwrap_or_default()
+    }
+
+    /// Saare (prefix, family) routes.
+    pub(crate) fn routes(&self) -> Vec<(Vec<u8>, u32)> {
+        self.state
+            .families
+            .values()
+            .flat_map(|d| d.prefixes.iter().map(|p| (p.clone(), d.id)))
+            .collect()
+    }
+
     /// Rewrite ki seema (bytes); 0 = band.
     pub(crate) fn set_limit(&mut self, limit: u64) {
         self.limit = limit;
@@ -433,10 +632,11 @@ impl Manifest {
     /// Ek edit likhta hai aur `sync_all` se disk par pakka karta hai. Return hone ke baad edit crash-safe hai.
     /// `Ok(true)` = is edit ke baad manifest naya (chhota) likha gaya.
     pub(crate) fn append(&mut self, edit: &VersionEdit) -> Result<bool> {
-        // Pehla leveled edit: pehle v3 header wala manifest. Na ban paaye to edit likhna hi nahi.
-        let upgraded = edit.needs_leveled() && self.version < LEVELED_VERSION;
-        if upgraded && !self.rewrite(LEVELED_VERSION)? {
-            return Err(io::Error::other("manifest ko v3 mein badal nahi paaye").into());
+        // Pehla leveled / family edit: pehle naye version header wala manifest. Na ban paaye to edit likhna hi nahi.
+        let need = edit.needs_version();
+        let upgraded = need >= LEVELED_VERSION && self.version < need;
+        if upgraded && !self.rewrite(need)? {
+            return Err(io::Error::other("manifest ko naye version mein badal nahi paaye").into());
         }
         let frame = encode_frame(edit)?;
         self.file.write_all(&frame)?;
@@ -466,6 +666,27 @@ impl Manifest {
                 .iter()
                 .map(|(&level, key)| (level, key.clone()))
                 .collect(),
+            families: FamilyEdit {
+                defs: self.state.families.values().cloned().collect(),
+                tables: self
+                    .state
+                    .table_families
+                    .iter()
+                    .map(|(&id, &t)| (id, t))
+                    .collect(),
+                logs: self
+                    .state
+                    .family_logs
+                    .iter()
+                    .map(|(&f, &l)| (f, l))
+                    .collect(),
+                pointers: self
+                    .state
+                    .family_pointers
+                    .iter()
+                    .map(|(&(f, l), key)| (f, l, key.clone()))
+                    .collect(),
+            },
         }
     }
 
@@ -581,6 +802,7 @@ mod tests {
             min_log,
             next_file_id: next,
             compact_pointers: Vec::new(),
+            families: FamilyEdit::default(),
         }
     }
 

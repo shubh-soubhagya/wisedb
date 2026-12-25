@@ -19,6 +19,13 @@
 //! Picker (compaction.rs) sabse bhari level se ek file (L0 se saari) agli level ki overlap files ke saath merge karwata
 //! hai. Tombstone tabhi hatta hai jab output ke neeche kisi level mein us key ka data ho hi nahi sakta.
 //!
+//! # Column families (Day 49-50)
+//! Har family (family.rs) ka apna MemTable, immutables, levels aur compaction; **WAL sabka ek**, to kai families wala
+//! batch ek hi record hai (atomic). Ek family freeze hoti hai to naya WAL shuru hota hai; purana WAL tabhi hatta hai jab
+//! **saari** families ka us tak ka data SSTable mein ho (`min_log` = sab ka minimum). Manifest har family ka apna log
+//! number bhi rakhta hai, taaki replay us family mein flush ho chuka data dobara na daale (warna compaction se fold /
+//! saaf hua data purane records se bigad jaata).
+//!
 //! # Directory ki files
 //! - `MANIFEST`: kaun si SSTable live hai aur kaun se WAL bekaar (dekho manifest.rs).
 //! - `NNNNNN.sst`: SSTable. `NNNNNN.wal`: WAL. `LOCK`: ek hi Db ek folder khol sake.
@@ -46,13 +53,15 @@ use std::time::{Duration, Instant};
 use crate::batch::{BatchOp, WriteBatch};
 use crate::cache::BlockCache;
 use crate::compaction::{
-    CompactionJob, CompactionPicker, ExpandRange, LeveledPicker, PickInput, TableMeta,
+    runs_of, CompactionJob, CompactionPicker, ExpandRange, LeveledPicker, PickInput,
+    SizeTieredPicker, TableMeta, TimeWindowPicker,
 };
 use crate::engine::{Engine, Key, ScanIter, Value};
 use crate::error::{Result, StorageError};
+use crate::family::{prefix_end, CompactionStrategy, FamilyStats, Routes, DEFAULT_FAMILY};
 use crate::filter::{CompactionFilter, CompactionSession};
 use crate::fsutil::sync_dir;
-use crate::manifest::{Manifest, VersionEdit};
+use crate::manifest::{FamilyDef, FamilyEdit, Manifest, TableFamily, VersionEdit};
 use crate::memtable::{Entry, MemTable, MemTableCursor};
 use crate::merge::{EntryResult, MergeIterator};
 use crate::metrics::{Metrics, MetricsSnapshot};
@@ -77,6 +86,11 @@ const MAX_LEVEL: u32 = 63;
 const GRANDPARENT_LIMIT_FILES: u64 = 10;
 /// Async writes ka bina-fsync buffer itne bytes paar kare to likhne wala khud sync karwata hai (memory ki seema).
 const ASYNC_BUFFER_LIMIT: usize = 4 * 1024 * 1024;
+/// Kai families hon to saare active MemTables milkar itne `memtable_size_limit` se bade na hon (warna har family apni
+/// limit tak RAM le leti).
+const TOTAL_MEMTABLE_FACTOR: usize = 4;
+/// Size-tiered / time-window mein files nahi "runs" jamti hain (wo normal hai), isliye L0 brake itne guna door.
+const UNIVERSAL_STALL_FACTOR: usize = 3;
 
 /// Db ki settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
@@ -124,6 +138,8 @@ pub struct DbOptions {
     pub l1_bytes: u64,
     /// L2 se har level pichhle se itne guna bada. Default 10.
     pub level_multiplier: u64,
+    /// Time-window family ka default window (seconds), jab table ne apna na bataya ho. Default 86400 (ek din).
+    pub twcs_window_secs: u64,
 }
 
 impl DbOptions {
@@ -158,6 +174,7 @@ impl Default for DbOptions {
             max_levels: 7,
             l1_bytes: 64 * 1024 * 1024,
             level_multiplier: 10,
+            twcs_window_secs: 86_400,
         }
     }
 }
@@ -195,37 +212,141 @@ pub struct StorageMemory {
 // MemTable ki har entry ka skiplist node wala overhead (andaaza); `approx_size` sirf key+value ginta hai.
 const MEM_ENTRY_OVERHEAD: usize = 64;
 
-// Ek frozen MemTable aur wo WAL jisme uska data hai.
+// Ek family ka frozen MemTable aur wo WAL jinme uska data hai.
 #[derive(Debug)]
 struct ImmMem {
     mem: Arc<MemTable>,
-    wal_id: u64,
+    family: u32,
+    // Sabse purana WAL jisme is MemTable ka data hai (usse aage ke WAL abhi chahiye).
+    first_wal: u64,
+    // Freeze ke waqt shuru hua naya WAL: flush ka order.
+    end_wal: u64,
 }
 
-// Ek khuli SSTable aur uski file id.
+// Ek khuli SSTable, uski file id, aur data ki umar.
 #[derive(Debug)]
 struct TableHandle {
     id: u64,
     table: Arc<SsTable>,
+    // Data kitna naya (bada = naya). Universal families mein same age = ek sorted run.
+    age: u64,
+    // Disk par kab aaya (unix seconds): time window isi se.
+    time: u64,
+}
+
+// Family ki wo cheezein jo state swap ke aar-paar wahi rehti hain.
+#[derive(Debug, Default)]
+struct FamilyCtl {
+    // Is family ki ek waqt par ek hi compaction. Andar round-robin pointers: level -> pichhli compaction ki aakhri key.
+    compaction: Mutex<BTreeMap<u32, Vec<u8>>>,
+    flush_bytes: AtomicU64,
+    compaction_bytes: AtomicU64,
+    compactions: AtomicU64,
+}
+
+// Ek column family ki abhi ki haalat.
+#[derive(Clone, Debug)]
+struct FamilyState {
+    strategy: CompactionStrategy,
+    // Active MemTable: writes yahin jaate hain.
+    memtable: Arc<MemTable>,
+    // Frozen MemTables, newest pehle.
+    immutables: Vec<Arc<ImmMem>>,
+    // `levels[0]` = L0 SSTables, newest pehle. `levels[n]` (n >= 1, sirf leveled): keys ke hisaab se sorted aur **ek
+    // dusre se overlap nahi karte**, isliye ek key ke liye har level mein zyada se zyada ek table.
+    levels: Levels,
+    ctl: Arc<FamilyCtl>,
+}
+
+impl FamilyState {
+    fn new(strategy: CompactionStrategy, levels: usize) -> Self {
+        Self {
+            strategy,
+            memtable: Arc::new(MemTable::new()),
+            immutables: Vec::new(),
+            levels: vec![Vec::new(); levels],
+            ctl: Arc::default(),
+        }
+    }
+
+    // Kuch bhi data hai?
+    fn is_empty(&self) -> bool {
+        self.memtable.is_empty()
+            && self.immutables.is_empty()
+            && self.levels.iter().all(Vec::is_empty)
+    }
 }
 
 // Db ka ek "snapshot": reader isko clone karke (sasta, sirf Arcs) bina lock ke padhta hai.
 // Badlav hamesha poora naya `LsmState` banakar ek jhatke mein swap hota hai.
 #[derive(Clone, Debug)]
 struct LsmState {
-    // Active MemTable: writes yahin jaate hain.
-    memtable: Arc<MemTable>,
-    // Active MemTable ka WAL id.
-    memtable_wal: u64,
-    // Frozen MemTables, newest pehle.
-    immutables: Vec<Arc<ImmMem>>,
-    // `levels[0]` = L0 SSTables, newest pehle. `levels[n]` (n >= 1): keys ke hisaab se sorted aur **ek dusre se overlap
-    // nahi karte**, isliye ek key ke liye har level mein zyada se zyada ek table. Kam se kam `max_levels` lambi.
-    levels: Levels,
+    // Family id -> haalat. Default (0) hamesha hota hai.
+    families: BTreeMap<u32, Arc<FamilyState>>,
+    // Key prefix -> family.
+    routes: Arc<Routes>,
 }
+
+impl LsmState {
+    // `id` ki family; routes sirf maujooda families ki taraf ishaara karte hain, warna default.
+    fn family(&self, id: u32) -> &FamilyState {
+        self.families
+            .get(&id)
+            .unwrap_or_else(|| &self.families[&DEFAULT_FAMILY])
+    }
+
+    // Ek family ki haalat badal kar naya state.
+    fn with_family(&self, id: u32, change: impl FnOnce(&mut FamilyState)) -> Self {
+        let mut next = self.clone();
+        if let Some(family) = next.families.get_mut(&id) {
+            // Copy-on-write: purane snapshot wale readers ko kuch nahi badalta.
+            change(Arc::make_mut(family));
+        }
+        next
+    }
+
+    // Record kin families ko likhta hai.
+    fn touched(&self, record: &WalRecord) -> Vec<u32> {
+        // Koi route nahi: sirf default (har key dekhne ki zaroorat nahi).
+        if self.routes.is_empty() {
+            return vec![DEFAULT_FAMILY];
+        }
+        let mut ids = Vec::new();
+        for_each_op(record, |key, _| {
+            let id = self.routes.route(key);
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        });
+        ids
+    }
+
+    // Saari live tables.
+    fn tables(&self) -> impl Iterator<Item = &Arc<TableHandle>> {
+        self.families
+            .values()
+            .flat_map(|f| f.levels.iter().flatten())
+    }
+
+    fn immutable_count(&self) -> usize {
+        self.families.values().map(|f| f.immutables.len()).sum()
+    }
+}
+
+// Background compaction ka chuna hua kaam: (family, job, us family ka compaction lock).
+type Candidate<'a> = (u32, CompactionJob, MutexGuard<'a, BTreeMap<u32, Vec<u8>>>);
 
 // Har level ki tables.
 type Levels = Vec<Vec<Arc<TableHandle>>>;
+
+// Ek family ke active (bina freeze wale) data ki jaankari.
+#[derive(Clone, Copy, Debug)]
+struct Active {
+    // Sabse purana WAL jisme ye data hai.
+    first_wal: u64,
+    // Pehle write ka waqt (time checkpoint).
+    since: Instant,
+}
 
 // Sirf writer ke paas rehne wali cheezein (ek waqt par ek writer).
 #[derive(Debug)]
@@ -234,8 +355,10 @@ struct WriteState {
     wal_id: u64,
     // Is write ka sequence number (group commit mein "kahan tak durable" batane ke liye).
     next_seq: u64,
-    // Active MemTable ke pehle write ka waqt (khaali ho to `None`): WAL ki umar.
-    first_write: Option<Instant>,
+    // Sirf wo families jinka active MemTable khaali nahi.
+    active: BTreeMap<u32, Active>,
+    // Purane WAL jo abhi hate nahi: id -> bytes.
+    sealed: BTreeMap<u64, u64>,
     // Group commit mein is WAL ke liye encode hue bytes (bina group commit ke `Wal` khud ginta hai).
     group_bytes: u64,
 }
@@ -295,14 +418,14 @@ struct Inner {
     group_cv: Condvar,
     // Saanjhi cheezein jo har SSTable ko milti hain (block cache, counters).
     ctx: TableCtx,
-    // Ek waqt par ek hi compaction (background thread ka ya `Db::compact` ka). Andar round-robin pointers:
-    // level -> pichhli compaction ki aakhri key (manifest mein bhi).
-    compaction: Mutex<BTreeMap<u32, Vec<u8>>>,
     // "Naya L0 table aaya" ka signal compaction threads ko (flag taaki signal na chhoote).
     compact_pending: Mutex<bool>,
     compact_cv: Condvar,
-    // Kya compact karna hai, ka niyam.
-    picker: RwLock<Arc<dyn CompactionPicker>>,
+    // Sirf tests: har family ke liye picker ki jagah ye (`None` = strategy wala picker).
+    picker: RwLock<Option<Arc<dyn CompactionPicker>>>,
+    // Sirf tests: nakli ghadi (unix seconds, 0 = asli).
+    #[cfg(test)]
+    clock: AtomicU64,
     // Compaction I/O ki limit.
     limiter: RateLimiter,
     // Upar ki layer (MVCC) ka compaction niyam, agar laga ho.
@@ -343,22 +466,44 @@ fn poisoned(what: &str) -> StorageError {
     StorageError::Corruption(format!("{what} lock poisoned (kisi thread ne panic kiya)"))
 }
 
-// Ek WAL record ko MemTable par laagu karta hai. Live write aur replay dono yahi function
-// use karte hain, isliye "jo likha wahi replay hua" ki guarantee code mein hi bani rehti hai.
-fn apply_record(memtable: &MemTable, record: &WalRecord) {
+// Record ke har op par `f(key, value)`; `None` value = delete. Usi order mein, taaki aakhri op jeete.
+fn for_each_op(record: &WalRecord, mut f: impl FnMut(&Bytes, Option<&Bytes>)) {
     match record {
-        WalRecord::Put { key, value } => memtable.put(key.clone(), value.clone()),
-        WalRecord::Delete { key } => memtable.delete(key.clone()),
+        WalRecord::Put { key, value } => f(key, Some(value)),
+        WalRecord::Delete { key } => f(key, None),
         WalRecord::Batch(batch) => {
-            // Batch ke operations usi order mein, taaki aakhri op jeete.
             for op in batch.iter() {
                 match op {
-                    BatchOp::Put { key, value } => memtable.put(key.clone(), value.clone()),
-                    BatchOp::Delete { key } => memtable.delete(key.clone()),
+                    BatchOp::Put { key, value } => f(key, Some(value)),
+                    BatchOp::Delete { key } => f(key, None),
                 }
             }
         }
     }
+}
+
+// Ek op MemTable par. Live write aur replay dono yahi use karte hain, isliye "jo likha wahi replay hua".
+fn apply_op(memtable: &MemTable, key: &Bytes, value: Option<&Bytes>) {
+    match value {
+        Some(value) => memtable.put(key.clone(), value.clone()),
+        None => memtable.delete(key.clone()),
+    }
+}
+
+// Unix seconds (time window ke liye). Ghadi 1970 se pehle ho to 0.
+fn wall_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+// Universal family ka L0: naya run pehle, run ke andar key order.
+fn sort_runs(tables: &mut [Arc<TableHandle>]) {
+    tables.sort_by(|a, b| {
+        b.age
+            .cmp(&a.age)
+            .then_with(|| table_first(a).cmp(table_first(b)))
+    });
 }
 
 // Directory par exclusive lock. Do Db ek hi folder kholein to WAL/manifest bigad jaayenge.
@@ -385,7 +530,13 @@ struct TableCtx {
 }
 
 // Ek SSTable kholo, aur file na ho to saaf Corruption batao (manifest kehta hai honi chahiye).
-fn open_table(dir: &Path, id: u64, ctx: &TableCtx) -> Result<Arc<TableHandle>> {
+fn open_table(
+    dir: &Path,
+    id: u64,
+    ctx: &TableCtx,
+    age: u64,
+    time: u64,
+) -> Result<Arc<TableHandle>> {
     let path = sst_path(dir, id);
     if !path.exists() {
         return Err(StorageError::Corruption(format!(
@@ -395,6 +546,8 @@ fn open_table(dir: &Path, id: u64, ctx: &TableCtx) -> Result<Arc<TableHandle>> {
     }
     Ok(Arc::new(TableHandle {
         id,
+        age,
+        time,
         table: Arc::new(
             match &ctx.cache {
                 Some(cache) => SsTable::open_cached(&path, Arc::clone(cache), id)?,
@@ -403,6 +556,22 @@ fn open_table(dir: &Path, id: u64, ctx: &TableCtx) -> Result<Arc<TableHandle>> {
             .with_metrics(Arc::clone(&ctx.metrics)),
         ),
     }))
+}
+
+fn level_ids(family: &FamilyState) -> Vec<Vec<u64>> {
+    family
+        .levels
+        .iter()
+        .map(|l| l.iter().map(|t| t.id).collect())
+        .collect()
+}
+
+fn level_bytes(family: &FamilyState) -> Vec<u64> {
+    family
+        .levels
+        .iter()
+        .map(|l| l.iter().map(|t| t.table.file_size()).sum())
+        .collect()
 }
 
 // Table ki sabse chhoti/badi key. Kisi level mein khaali table nahi hoti (flush/compaction khaali table nahi banate).
@@ -539,17 +708,131 @@ impl Inner {
         Metrics::add(&self.ctx.metrics.stall_micros, micros);
     }
 
-    // L0 bhar raha ho to is write ko thoda rok do, taaki compaction ko pakadne ka mauka mile. Lock ke BAHAR, taaki
-    // flush/checkpoint na rukein. Stop trigger wala intezaar `write` ke andar hota hai.
-    fn slow_down_if_needed(&self) {
+    // Abhi ka waqt (unix seconds).
+    fn now_secs(&self) -> u64 {
+        #[cfg(test)]
+        {
+            let fake = self.clock.load(Ordering::SeqCst);
+            if fake != 0 {
+                return fake;
+            }
+        }
+        wall_secs()
+    }
+
+    // Family ka picker (tests ka override ho to wahi).
+    fn picker(&self, strategy: CompactionStrategy) -> Arc<dyn CompactionPicker> {
+        if let Some(p) = self
+            .picker
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            return Arc::clone(p);
+        }
+        let o = &self.options;
+        // Itne se zyada runs hon to size-tiered bucket ke bina bhi merge (stall stop se pehle).
+        let max_runs = o.stall_limits().0.saturating_mul(2);
+        match strategy {
+            CompactionStrategy::Leveled => Arc::new(LeveledPicker {
+                l0_trigger: o.l0_compaction_trigger.max(1),
+                l1_bytes: o.l1_bytes,
+                multiplier: o.level_multiplier,
+                max_levels: o.max_levels,
+            }),
+            CompactionStrategy::SizeTiered => Arc::new(SizeTieredPicker { max_runs }),
+            CompactionStrategy::TimeWindow { window_secs } => Arc::new(TimeWindowPicker {
+                window_secs,
+                max_runs,
+            }),
+        }
+    }
+
+    // Family kitni peeche hai: (ginti, slowdown seema, stop seema). Leveled mein L0 files; size-tiered mein runs;
+    // time-window mein har window ke ek run se **zyada** wale runs (band windows ka jamna normal hai).
+    fn backlog(&self, family: &FamilyState) -> (usize, usize, usize) {
         let (slowdown, stop) = self.options.stall_limits();
-        let l0 = self.snapshot().levels[0].len();
-        if l0 >= slowdown && l0 < stop {
+        let l0 = &family.levels[0];
+        let factor = UNIVERSAL_STALL_FACTOR;
+        match family.strategy {
+            CompactionStrategy::Leveled => (l0.len(), slowdown, stop),
+            // Files kam hain to runs ginne ki zaroorat hi nahi.
+            _ if l0.len() < slowdown.saturating_mul(factor) => (
+                0,
+                slowdown.saturating_mul(factor),
+                stop.saturating_mul(factor),
+            ),
+            strategy => {
+                let metas = table_metas(l0);
+                let runs = runs_of(&metas);
+                let count = match strategy {
+                    CompactionStrategy::TimeWindow { window_secs } => {
+                        let picker = TimeWindowPicker {
+                            window_secs,
+                            max_runs: 0,
+                        };
+                        runs.len() - picker.windows(&runs).len()
+                    }
+                    _ => runs.len(),
+                };
+                (
+                    count,
+                    slowdown.saturating_mul(factor),
+                    stop.saturating_mul(factor),
+                )
+            }
+        }
+    }
+
+    // Jis family mein ye write ja rahi hai wo peeche ho to is write ko thoda rok do, taaki compaction ko pakadne ka
+    // mauka mile. Lock ke BAHAR, taaki flush/checkpoint na rukein. Stop trigger wala intezaar `write` ke andar hota hai.
+    fn slow_down_if_needed(&self, record: &WalRecord) {
+        let state = self.snapshot();
+        let slow = state.touched(record).into_iter().any(|id| {
+            let (count, slowdown, stop) = self.backlog(state.family(id));
+            count >= slowdown && count < stop
+        });
+        if slow {
             let started = Instant::now();
             std::thread::sleep(Duration::from_micros(self.options.l0_slowdown_micros));
             Metrics::inc(&self.ctx.metrics.write_slowdowns);
             self.add_stall(started);
         }
+    }
+
+    // Is write ke baad kaun si families freeze hon. Doosra hissa: kya koi MemTable size se bhara (warna checkpoint).
+    fn freeze_plan(&self, ws: &WriteState, state: &LsmState, touched: &[u32]) -> (Vec<u32>, bool) {
+        let limit = self.options.memtable_size_limit;
+        let mut freeze: Vec<u32> = touched
+            .iter()
+            .copied()
+            .filter(|&id| state.family(id).memtable.approx_size() >= limit)
+            .collect();
+        let full = !freeze.is_empty();
+        let wal_limit = self.options.max_wal_bytes;
+        let current = ws.wal_bytes();
+        if wal_limit > 0 && current >= wal_limit {
+            // Size checkpoint: sab freeze, taaki WAL chhota rahe.
+            freeze = ws.active.keys().copied().collect();
+        } else if wal_limit > 0 && current + ws.sealed.values().sum::<u64>() >= wal_limit {
+            // Kam likhne wali family purane WAL pakde baithi hai: usi ko freeze karo taaki wo hat sakein.
+            let oldest = ws.active.values().map(|a| a.first_wal).min();
+            for (&id, a) in &ws.active {
+                if a.first_wal < ws.wal_id && Some(a.first_wal) == oldest && !freeze.contains(&id) {
+                    freeze.push(id);
+                }
+            }
+        }
+        // Saari families milkar RAM ki seema se bahar: sabse bada MemTable freeze.
+        if state.families.len() > 1 {
+            let size = |id: &u32| state.family(*id).memtable.approx_size();
+            let total: usize = ws.active.keys().map(size).sum();
+            if total >= limit.saturating_mul(TOTAL_MEMTABLE_FACTOR) {
+                let biggest = ws.active.keys().max_by_key(|id| size(id)).copied();
+                freeze.extend(biggest.filter(|id| !freeze.contains(id)));
+            }
+        }
+        (freeze, full)
     }
 
     // Ek record likho aur (EveryWrite mein) durable hone tak ruko.
@@ -565,17 +848,23 @@ impl Inner {
     // Append hissa: backpressure -> WAL -> MemTable -> (bhar gaya to) rotate. EveryWrite mein fsync ka intezaar NAHI:
     // lautaya hua `seq` `wait_durable` ko do (commit pipeline isi se kai commits ek fsync mein daalta hai).
     fn append(&self, record: &WalRecord, durability: Durability) -> Result<u64> {
-        self.slow_down_if_needed();
+        self.slow_down_if_needed(record);
         let mut ws = self.lock_write()?;
         // Flush ya compaction bahut peeche ho to yahin ruko, warna memory / L0 badhte jaayenge.
-        let (_, stop) = self.options.stall_limits();
         let mut stalled: Option<Instant> = None;
         let mut counted_stop = false;
         loop {
             self.check_error()?;
             let state = self.snapshot();
-            let l0_full = state.levels[0].len() >= stop;
-            if !l0_full && state.immutables.len() < self.options.max_immutables.max(1) {
+            // Sirf wo families maayne rakhti hain jinme ye write ja rahi hai.
+            let (mut l0_full, mut imm_full) = (false, false);
+            for id in state.touched(record) {
+                let family = state.family(id);
+                let (count, _, stop) = self.backlog(family);
+                l0_full |= count >= stop;
+                imm_full |= family.immutables.len() >= self.options.max_immutables.max(1);
+            }
+            if !l0_full && !imm_full {
                 break;
             }
             if l0_full && !counted_stop {
@@ -625,20 +914,30 @@ impl Inner {
             Durability::Strict => &self.ctx.metrics.strict_writes,
             Durability::Async => &self.ctx.metrics.async_writes,
         });
-        ws.first_write.get_or_insert_with(Instant::now);
         // Hum `write` lock pakde hain, isliye jo MemTable abhi active hai wahi rotation tak active rahega.
         let state = self.snapshot();
-        apply_record(&state.memtable, record);
-        let full = state.memtable.approx_size() >= self.options.memtable_size_limit;
-        let wal_limit = self.options.max_wal_bytes;
-        let wal_full = wal_limit > 0 && ws.wal_bytes() >= wal_limit;
-        if full || wal_full {
+        let wal_id = ws.wal_id;
+        let now = Instant::now();
+        let mut touched = Vec::new();
+        for_each_op(record, |key, value| {
+            let id = state.routes.route(key);
+            apply_op(&state.family(id).memtable, key, value);
+            if !touched.contains(&id) {
+                touched.push(id);
+                ws.active.entry(id).or_insert(Active {
+                    first_wal: wal_id,
+                    since: now,
+                });
+            }
+        });
+        let (freeze, full) = self.freeze_plan(&ws, &state, &touched);
+        if !freeze.is_empty() {
             if !full {
                 Metrics::inc(&self.ctx.metrics.checkpoint_rotations);
             }
             // Likhna to ho chuka (WAL + MemTable). Rotation fail ho to is write ko Err nahi dete (wo jhooth hota),
             // balki Db ko fail-stop karte hain: aage ke writes Err denge.
-            if let Err(e) = self.rotate(&mut ws) {
+            if let Err(e) = self.rotate(&mut ws, &freeze) {
                 self.set_error(&e);
             }
         }
@@ -769,21 +1068,25 @@ impl Inner {
         }
     }
 
-    // Active MemTable ko freeze karo, naya MemTable + naya WAL shuru karo, aur flusher ko jagao.
-    // Caller `write` lock pakde hona chahiye.
-    fn rotate(&self, ws: &mut WriteState) -> Result<()> {
+    // `ids` families ke active MemTables freeze karo, naya WAL shuru karo, aur flusher ko jagao. Baaki families ka
+    // MemTable waisa hi (uska data purane WAL mein pakda rehta hai). Caller `write` lock pakde hona chahiye.
+    fn rotate(&self, ws: &mut WriteState, ids: &[u32]) -> Result<()> {
+        if !ids.iter().any(|id| ws.active.contains_key(id)) {
+            return Ok(());
+        }
         // Purana WAL disk par pakka karo: uske baad koi "ched" nahi rehna chahiye jab naya WAL shuru ho.
         // (Group commit mein pending records bhi: unhe purane WAL mein hi jaana hai.)
         self.drain(ws)?;
         let new_id = self.alloc_id();
         let new_wal = Wal::open(&wal_path(&self.dir, new_id), self.options.sync_mode)?;
         sync_dir(&self.dir)?;
+        let bytes = ws.wal_bytes();
         // Purana Wal yahin drop hota hai (file handle band), Windows par baad mein delete ho sake.
         let old_id = std::mem::replace(&mut ws.wal_id, new_id);
+        ws.sealed.insert(old_id, bytes);
         let new_handle = Arc::new(new_wal.clone_file()?);
         drop(std::mem::replace(&mut ws.wal, new_wal));
         // Naya WAL khaali hai.
-        ws.first_write = None;
         ws.group_bytes = 0;
         // Group commit: purana WAL upar sync ho chuka, to ab tak ke saare records durable; handle naye WAL ka.
         {
@@ -792,29 +1095,44 @@ impl Inner {
         }
         self.group_cv.notify_all();
 
+        let frozen: Vec<(u32, Active)> = ids
+            .iter()
+            .filter_map(|&id| ws.active.remove(&id).map(|a| (id, a)))
+            .collect();
+        // Saari chuni hui families ek hi swap mein.
         self.update_state(|current| {
-            let mut immutables = Vec::with_capacity(current.immutables.len() + 1);
-            immutables.push(Arc::new(ImmMem {
-                mem: Arc::clone(&current.memtable),
-                wal_id: old_id,
-            }));
-            immutables.extend(current.immutables.iter().cloned());
-            LsmState {
-                memtable: Arc::new(MemTable::new()),
-                memtable_wal: new_id,
-                immutables,
-                ..current.clone()
+            let mut next = current.clone();
+            for &(id, active) in &frozen {
+                next = next.with_family(id, |family| {
+                    let mem = std::mem::replace(&mut family.memtable, Arc::new(MemTable::new()));
+                    family.immutables.insert(
+                        0,
+                        Arc::new(ImmMem {
+                            mem,
+                            family: id,
+                            first_wal: active.first_wal,
+                            end_wal: new_id,
+                        }),
+                    );
+                });
             }
+            next
         });
         self.notify_flusher();
         Ok(())
     }
 
-    // Sabse purana frozen MemTable SSTable mein flush karo. `true` agar kuch flush hua.
-    // Sirf flusher thread isko chalata hai, isliye "sabse purana" hamesha wahi rehta hai.
+    // Sabse purana frozen MemTable (kisi bhi family ka) SSTable mein flush karo. `true` agar kuch flush hua.
+    // Sirf flusher thread isko chalata hai, isliye chuna hua MemTable beech mein koi aur nahi uthata.
     fn flush_oldest(&self) -> Result<bool> {
         let snapshot = self.snapshot();
-        let Some(imm) = snapshot.immutables.last().cloned() else {
+        let Some(imm) = snapshot
+            .families
+            .values()
+            .filter_map(|f| f.immutables.last())
+            .min_by_key(|i| (i.end_wal, i.family))
+            .cloned()
+        else {
             return Ok(false);
         };
         let started = Instant::now();
@@ -823,25 +1141,56 @@ impl Inner {
         let id = self.alloc_id();
         let path = sst_path(&self.dir, id);
         write_memtable_with(&imm.mem, &path, self.options.sstable)?;
-        let table = open_table(&self.dir, id, &self.ctx)?;
+        let time = self.now_secs();
+        let table = open_table(&self.dir, id, &self.ctx, id, time)?;
         let (entries, bytes) = (table.table.entry_count(), table.table.file_size());
         Metrics::add(&self.ctx.metrics.flush_bytes_written, bytes);
+        Metrics::add(&snapshot.family(imm.family).ctl.flush_bytes, bytes);
 
-        // 2. Manifest: table jodo + wo WAL bekaar karo jinka data ab SSTable mein hai. `min_log` = bache hue
-        //    sabse purane MemTable ka WAL. (Snapshot purana ho sakta hai, par tab bhi ye sirf kam-ya-barabar
-        //    hota hai, isliye surakshit hai.)
-        let min_log = snapshot
-            .immutables
-            .iter()
-            .rev()
-            .nth(1)
-            .map_or(snapshot.memtable_wal, |next| next.wal_id);
+        // 2. Manifest: table jodo + wo WAL bekaar karo jinka data ab SSTables mein hai. `min_log` = **saari** families
+        //    ke bache hue data ka sabse purana WAL. Baad ke writes isse naye WAL mein hi jaate hain.
+        let (min_log, family_log, many) = {
+            let ws = self.lock_write()?;
+            let state = self.snapshot();
+            let oldest = |family: u32, f: &FamilyState| {
+                f.immutables
+                    .iter()
+                    .filter(|i| !Arc::ptr_eq(i, &imm))
+                    .map(|i| i.first_wal)
+                    .chain(ws.active.get(&family).map(|a| a.first_wal))
+                    .min()
+            };
+            let min_log = state
+                .families
+                .iter()
+                .filter_map(|(&n, f)| oldest(n, f))
+                .min()
+                .unwrap_or(ws.wal_id);
+            let family_log = oldest(imm.family, state.family(imm.family)).unwrap_or(ws.wal_id);
+            (min_log, family_log, state.families.len() > 1)
+        };
+        let mut families = FamilyEdit::default();
+        // Sirf default family ho to `min_log` hi kaafi hai (manifest purane format mein hi rahta hai).
+        if many {
+            families.logs.push((imm.family, family_log));
+        }
+        if imm.family != DEFAULT_FAMILY {
+            families.tables.push((
+                id,
+                TableFamily {
+                    family: imm.family,
+                    age: id,
+                    time,
+                },
+            ));
+        }
         self.append_manifest(&VersionEdit {
             add_tables: vec![(id, 0)],
             remove_tables: Vec::new(),
             min_log: Some(min_log),
             next_file_id: Some(self.next_file_id.load(Ordering::SeqCst)),
             compact_pointers: Vec::new(),
+            families,
         })?;
 
         // Counter state swap se PEHLE: `Db::flush()` ka waiter "immutables khaali" dekh kar laut jaata hai, aur wo state
@@ -851,31 +1200,32 @@ impl Inner {
 
         // 3. State swap: naya table jodo aur immutable hatao, ek saath (readers ko beech ka haal nahi dikhta).
         self.update_state(|current| {
-            let immutables = current
-                .immutables
-                .iter()
-                .filter(|i| !Arc::ptr_eq(i, &imm))
-                .cloned()
-                .collect();
-            let mut levels = current.levels.clone();
-            // Naya flush L0 mein sabse aage (newest).
-            levels[0].insert(0, table);
-            LsmState {
-                immutables,
-                levels,
-                ..current.clone()
-            }
+            current.with_family(imm.family, |family| {
+                family.immutables.retain(|i| !Arc::ptr_eq(i, &imm));
+                // Naya flush L0 mein sabse aage (newest).
+                family.levels[0].insert(0, table);
+            })
         });
 
         // Test hook: swap ho chuka, ab waiter chhoot sakte hain; flusher yahan ruka rehta hai (sirf tests mein).
         #[cfg(test)]
         self.run_after_swap_hook();
 
-        // 4. Purana WAL hatao. Fail hua to bhi theek: manifest ke hisaab se wo bekaar hai, startup par hat jaayega.
-        let _ = fs::remove_file(wal_path(&self.dir, imm.wal_id));
+        // 4. Bekaar WAL hatao. Fail hua to bhi theek: manifest ke hisaab se wo bekaar hain, startup par hat jaayenge.
+        let dead: Vec<u64> = {
+            let mut ws = self.lock_write()?;
+            let live = ws.sealed.split_off(&min_log);
+            std::mem::replace(&mut ws.sealed, live)
+                .into_keys()
+                .collect()
+        };
+        for wal in dead {
+            let _ = fs::remove_file(wal_path(&self.dir, wal));
+        }
         self.notify_space();
         tracing::info!(
             table_id = id,
+            family = imm.family,
             entries,
             bytes,
             elapsed_ms = started.elapsed().as_millis() as u64,
@@ -892,13 +1242,24 @@ impl Inner {
         }
         let age = Duration::from_secs(self.options.max_wal_age_secs);
         let mut ws = self.lock_write()?;
-        let due = ws.first_write.is_some_and(|t| t.elapsed() >= age);
-        let room = self.snapshot().immutables.len() < self.options.max_immutables.max(1);
         // Fail-stop ke baad naya WAL banana bekaar hai.
-        if !due || !room || self.check_error().is_err() {
+        if self.check_error().is_err() {
             return Ok(());
         }
-        self.rotate(&mut ws)?;
+        let state = self.snapshot();
+        let due: Vec<u32> = ws
+            .active
+            .iter()
+            .filter(|(&id, a)| {
+                a.since.elapsed() >= age
+                    && state.family(id).immutables.len() < self.options.max_immutables.max(1)
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        if due.is_empty() {
+            return Ok(());
+        }
+        self.rotate(&mut ws, &due)?;
         Metrics::inc(&self.ctx.metrics.checkpoint_rotations);
         Ok(())
     }
@@ -932,7 +1293,7 @@ impl Inner {
             if self.shutdown.load(Ordering::SeqCst) {
                 return;
             }
-            if !self.snapshot().immutables.is_empty() {
+            if self.snapshot().immutable_count() > 0 {
                 continue;
             }
             let _ = self.flush_cv.wait_timeout(guard, FLUSH_IDLE);
@@ -966,25 +1327,27 @@ impl Inner {
         }
     }
 
-    // Key ki sabse nayi entry: MemTable -> immutables -> L0.
+    // Key ki sabse nayi entry: uski family ke MemTable -> immutables -> L0 -> L1...
     fn get_entry(&self, key: &[u8]) -> Result<Option<Entry>> {
         let state = self.snapshot();
-        if let Some(entry) = state.memtable.get(key) {
+        // Ek key sirf ek family mein ho sakti hai.
+        let family = state.family(state.routes.route(key));
+        if let Some(entry) = family.memtable.get(key) {
             return Ok(Some(entry));
         }
-        for imm in &state.immutables {
+        for imm in &family.immutables {
             if let Some(entry) = imm.mem.get(key) {
                 return Ok(Some(entry));
             }
         }
         // Error ko aage nahi nikalte (neeche ki purani table se jawab dena galat hota).
-        for table in &state.levels[0] {
+        for table in &family.levels[0] {
             if let Some(entry) = table.table.get(key)? {
                 return Ok(Some(entry));
             }
         }
         // L1 se neeche, upar se: har level mein binary search se wo ek table jiski range mein key ho sakti hai.
-        for level in &state.levels[1..] {
+        for level in &family.levels[1..] {
             if let Some(t) = level.get(first_reaching(level, key)) {
                 if table_first(t) <= key {
                     if let Some(entry) = t.table.get(key)? {
@@ -996,49 +1359,148 @@ impl Inner {
         Ok(None)
     }
 
-    // Picker se job lo aur use merge karo. `force` = L0 ko trigger ke bina bhi L1 mein; `full` = saari levels ki saari
-    // tables dobara likho (GC ke liye: filter naye watermark se purane versions tab hi hata sakta hai jab table
-    // compaction mein shamil ho). `true` agar kuch compact hua.
+    // Picker ko family dikhao aur job lo (`full` = kai jobs ho sakte hain). `pointers` = family ka compaction lock.
+    fn pick(
+        &self,
+        family: &FamilyState,
+        filter: Option<&dyn CompactionFilter>,
+        pointers: &BTreeMap<u32, Vec<u8>>,
+        force: bool,
+        full: bool,
+    ) -> Vec<CompactionJob> {
+        // Filter laga ho to range failao: boundary ki logical key ke saare versions saath aayein.
+        let expand = |lo: &[u8], hi: &[u8]| match filter {
+            Some(f) => f.expand_range(lo, hi),
+            None => (lo.to_vec(), hi.to_vec()),
+        };
+        let input = PickInput {
+            levels: family.levels.iter().map(|l| table_metas(l)).collect(),
+            force,
+            full,
+            expand: &expand,
+            pointers,
+            now: self.now_secs(),
+        };
+        let picker = self.picker(family.strategy);
+        if full {
+            picker.pick_full(&input)
+        } else {
+            picker.pick(&input).into_iter().collect()
+        }
+    }
+
+    // Compaction. `force` = L0 ko trigger ke bina bhi L1 mein; `full` = har family ki saari tables dobara likho (GC ke
+    // liye: filter naye watermark se purane versions tab hi hata sakta hai jab table compaction mein shamil ho).
+    // Dono false = background: saari families mein sabse zyada score wala **ek** job. `true` agar kuch compact hua.
     //
-    // Tombstones aur dabe hue purane versions tabhi **gayab** hote hain jab output ke neeche kisi level mein us key ka
-    // data na ho (bottommost): warna wahan ki purani value "zinda" ho jaati.
+    // Har family ka apna lock hai, isliye `compaction_threads > 1` alag families ki compaction saath chala sakta hai.
     fn compact(&self, force: bool, full: bool) -> Result<bool> {
-        let mut pointers = self.compaction.lock().map_err(|_| poisoned("compaction"))?;
-        let snapshot = self.snapshot();
         let filter = self
             .filter
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        let picker = Arc::clone(&self.picker.read().unwrap_or_else(PoisonError::into_inner));
-        // Filter laga ho to range failao: boundary ki logical key ke saare versions saath aayein.
-        let expand = |lo: &[u8], hi: &[u8]| match &filter {
+        let ids: Vec<u32> = self.snapshot().families.keys().copied().collect();
+        if force || full {
+            let mut done = false;
+            for id in ids {
+                let ctl = Arc::clone(&self.snapshot().family(id).ctl);
+                let mut pointers = ctl.compaction.lock().map_err(|_| poisoned("compaction"))?;
+                // Lock ke BAAD ki tasveer: ab is family ki tables sirf flush badha sakta hai.
+                let jobs = self.pick(
+                    self.snapshot().family(id),
+                    filter.as_deref(),
+                    &pointers,
+                    force,
+                    full,
+                );
+                for job in jobs {
+                    done |= self.run_job(id, &job, filter.as_deref(), &mut pointers, full)?;
+                }
+            }
+            return Ok(done);
+        }
+        // Sabki score dekho; jo family pehle se compact ho rahi hai use chhodo.
+        let ctls: Vec<(u32, Arc<FamilyCtl>)> = {
+            let state = self.snapshot();
+            ids.iter()
+                .map(|&id| (id, Arc::clone(&state.family(id).ctl)))
+                .collect()
+        };
+        let mut best: Option<Candidate<'_>> = None;
+        for (id, ctl) in &ctls {
+            let pointers = match ctl.compaction.try_lock() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::WouldBlock) => continue,
+                Err(std::sync::TryLockError::Poisoned(_)) => return Err(poisoned("compaction")),
+            };
+            let job = self
+                .pick(
+                    self.snapshot().family(*id),
+                    filter.as_deref(),
+                    &pointers,
+                    false,
+                    false,
+                )
+                .pop();
+            if let Some(job) = job {
+                if best.as_ref().is_none_or(|(_, b, _)| job.score > b.score) {
+                    best = Some((*id, job, pointers));
+                }
+            }
+        }
+        let Some((id, job, mut pointers)) = best else {
+            return Ok(false);
+        };
+        self.run_job(id, &job, filter.as_deref(), &mut pointers, false)
+    }
+
+    // Family `id` ka ek job chalao. Caller us family ka compaction lock (`pointers`) pakde hai.
+    //
+    // Tombstones aur dabe hue purane versions tabhi **gayab** hote hain jab output ke neeche (leveled: neeche ki level;
+    // universal: purane runs) us key ka data na ho (bottommost): warna wahan ki purani value "zinda" ho jaati.
+    fn run_job(
+        &self,
+        id: u32,
+        job: &CompactionJob,
+        filter: Option<&dyn CompactionFilter>,
+        pointers: &mut BTreeMap<u32, Vec<u8>>,
+        full: bool,
+    ) -> Result<bool> {
+        let snapshot = self.snapshot();
+        let family = snapshot.family(id);
+        let leveled = family.strategy.is_leveled();
+        let expand = |lo: &[u8], hi: &[u8]| match filter {
             Some(f) => f.expand_range(lo, hi),
             None => (lo.to_vec(), hi.to_vec()),
         };
-        let job = picker.pick(&PickInput {
-            levels: snapshot.levels.iter().map(|l| table_metas(l)).collect(),
-            force,
-            full,
-            expand: &expand,
-            pointers: &pointers,
-        });
-        let Some(job) = job else {
-            return Ok(false);
+        // `older` = universal mein chune runs se purane tables, har ek apni "level" (overlap kar sakte hain).
+        let (inputs, older) = if leveled {
+            (job_inputs(&family.levels, job, &expand)?, Vec::new())
+        } else {
+            run_inputs(&family.levels[0], job)?
         };
-        let inputs = job_inputs(&snapshot, &job, &expand)?;
         let output_level = job.output_level as usize;
         // Sabse upar wali level jisse kuch liya gaya.
         let source_level = inputs.iter().position(|l| !l.is_empty()).unwrap_or(0);
         let removed: Vec<u64> = inputs.iter().flatten().map(|t| t.id).collect();
         let input_bytes: u64 = inputs.iter().flatten().map(|t| t.table.file_size()).sum();
+        // Universal output apne sabse naye input jitna "naya" rehta hai, warna beech ke runs ka order bigad jaata.
+        let age = (!leveled)
+            .then(|| inputs.iter().flatten().map(|t| t.age).max())
+            .flatten();
+        let time = inputs.iter().flatten().map(|t| t.time).max().unwrap_or(0);
         // Agli baar isi level ki agli file: aaj ki aakhri key yaad rakho.
         let pointer = (source_level > 0 && !full)
             .then(|| inputs[source_level].iter().map(|t| table_last(t)).max())
             .flatten()
             .map(|key| (source_level as u32, key.to_vec()));
-        // Output ke neeche ki levels (bottommost check), aur unme pehli wali "grandparent".
-        let lower = &snapshot.levels[output_level + 1..];
+        // Output ke neeche ka data (bottommost check); leveled mein pehli wali "grandparent" bhi.
+        let lower: &[Vec<Arc<TableHandle>>] = if leveled {
+            &family.levels[output_level + 1..]
+        } else {
+            &older
+        };
         // Trivial move: agli level mein overlap hi nahi, to file dobara likhe bina manifest mein level badal do. Sabse
         // neeche jaate waqt nahi (tab rewrite se tombstones aur purane versions hatte hain).
         let moved = !full
@@ -1068,8 +1530,9 @@ impl Inner {
                 ));
             }
             // Merge karke naye tables likho. Error aaye to adhoori outputs hata do; inputs ko chhua nahi gaya.
-            let written =
-                self.write_compaction_outputs(sources, filter.as_deref(), lower, &mut outputs);
+            let grand = if leveled { lower.first() } else { None };
+            let mut out = OutputWriter::new(self, filter, grand, age, time);
+            let written = self.write_compaction_outputs(sources, lower, &mut out, &mut outputs);
             if !matches!(written, Ok(true)) {
                 for t in &outputs {
                     let _ = fs::remove_file(sst_path(&self.dir, t.id));
@@ -1080,12 +1543,33 @@ impl Inner {
         }
 
         // Manifest: ek atomic edit "ye hatao, ye jodo". Iske baad hi state badalti hai.
+        let mut families = FamilyEdit::default();
+        let mut compact_pointers = Vec::new();
+        if id == DEFAULT_FAMILY {
+            compact_pointers.extend(pointer.clone());
+        } else {
+            families.tables = outputs
+                .iter()
+                .map(|t| {
+                    let meta = TableFamily {
+                        family: id,
+                        age: t.age,
+                        time: t.time,
+                    };
+                    (t.id, meta)
+                })
+                .collect();
+            families
+                .pointers
+                .extend(pointer.clone().map(|(level, key)| (id, level, key)));
+        }
         self.append_manifest(&VersionEdit {
             add_tables: outputs.iter().map(|t| (t.id, job.output_level)).collect(),
             remove_tables: removed.clone(),
             min_log: None,
             next_file_id: Some(self.next_file_id.load(Ordering::SeqCst)),
-            compact_pointers: pointer.clone().into_iter().collect(),
+            compact_pointers,
+            families,
         })?;
         if let Some((level, key)) = pointer {
             pointers.insert(level, key);
@@ -1099,28 +1583,24 @@ impl Inner {
             Metrics::inc(&self.ctx.metrics.compactions);
             let written_bytes = outputs.iter().map(|t| t.table.file_size()).sum();
             Metrics::add(&self.ctx.metrics.compaction_bytes_written, written_bytes);
+            Metrics::inc(&family.ctl.compactions);
+            Metrics::add(&family.ctl.compaction_bytes, written_bytes);
         }
 
         // State swap. Is beech flusher ne naye L0 tables jode ho sakte hain (wo humare inputs se nayi hain):
         // sirf apne inputs hatao, baaki rakho.
         self.update_state(|current| {
-            let mut levels: Levels = current
-                .levels
-                .iter()
-                .map(|level| {
-                    level
-                        .iter()
-                        .filter(|t| !removed.contains(&t.id))
-                        .cloned()
-                        .collect()
-                })
-                .collect();
-            levels[output_level].extend(outputs.iter().cloned());
-            levels[output_level].sort_by(|a, b| table_first(a).cmp(table_first(b)));
-            LsmState {
-                levels,
-                ..current.clone()
-            }
+            current.with_family(id, |family| {
+                for level in &mut family.levels {
+                    level.retain(|t| !removed.contains(&t.id));
+                }
+                family.levels[output_level].extend(outputs.iter().cloned());
+                if leveled {
+                    family.levels[output_level].sort_by(|a, b| table_first(a).cmp(table_first(b)));
+                } else {
+                    sort_runs(&mut family.levels[0]);
+                }
+            })
         });
 
         // Purani files hatao. Chal rahe readers ke paas `Arc` hai, wo apni file padh lete hain; file ka delete
@@ -1135,6 +1615,7 @@ impl Inner {
             }
         }
         tracing::info!(
+            family = id,
             source_level,
             output_level,
             inputs = removed_count,
@@ -1146,6 +1627,94 @@ impl Inner {
             "compaction poora hua"
         );
         Ok(true)
+    }
+
+    // Family ke prefixes (manifest ki state se).
+    fn family_prefixes(&self, id: u32) -> Result<Vec<Vec<u8>>> {
+        Ok(self
+            .manifest
+            .lock()
+            .map_err(|_| poisoned("manifest"))?
+            .family_prefixes(id))
+    }
+
+    // Naye prefixes kisi route se na takrayein aur default family mein unka kuch na ho.
+    fn prefixes_free(&self, state: &LsmState, prefixes: &[Vec<u8>]) -> Result<bool> {
+        for prefix in prefixes {
+            if state.routes.overlaps(prefix) || has_entries(state.family(DEFAULT_FAMILY), prefix)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    // Family ki paribhasha manifest mein, phir state mein. Caller `write` lock pakde hai.
+    fn save_family(
+        &self,
+        id: u32,
+        strategy: CompactionStrategy,
+        prefixes: Vec<Vec<u8>>,
+    ) -> Result<()> {
+        let def = FamilyDef {
+            id,
+            strategy,
+            prefixes,
+        };
+        self.append_manifest(&VersionEdit {
+            families: FamilyEdit {
+                defs: vec![def.clone()],
+                ..FamilyEdit::default()
+            },
+            ..VersionEdit::default()
+        })?;
+        let routes = self
+            .manifest
+            .lock()
+            .map_err(|_| poisoned("manifest"))?
+            .routes();
+        self.update_state(|current| {
+            let mut next = current.clone();
+            next.routes = Arc::new(Routes::new(routes));
+            let depth = current.family(DEFAULT_FAMILY).levels.len();
+            let family = next
+                .families
+                .entry(id)
+                .or_insert_with(|| Arc::new(FamilyState::new(strategy, depth)));
+            Arc::make_mut(family).strategy = strategy;
+            next
+        });
+        tracing::info!(family = id, ?strategy, "column family");
+        Ok(())
+    }
+
+    // Compaction ke intezaar mein pade bytes (andaaza).
+    fn pending_bytes(&self, family: &FamilyState) -> u64 {
+        let size = |l: &[Arc<TableHandle>]| l.iter().map(|t| t.table.file_size()).sum::<u64>();
+        if !family.strategy.is_leveled() {
+            let jobs = self.pick(family, None, &BTreeMap::new(), false, false);
+            return family.levels[0]
+                .iter()
+                .filter(|t| jobs.iter().any(|j| j.inputs.contains(&t.id)))
+                .map(|t| t.table.file_size())
+                .sum();
+        }
+        let o = &self.options;
+        let targets = LeveledPicker {
+            l0_trigger: o.l0_compaction_trigger.max(1),
+            l1_bytes: o.l1_bytes,
+            multiplier: o.level_multiplier,
+            max_levels: o.max_levels,
+        };
+        let l0 = if family.levels[0].len() > targets.l0_trigger {
+            size(&family.levels[0])
+        } else {
+            0
+        };
+        // Aakhri level ka koi lakshya nahi.
+        let last = o.max_levels.saturating_sub(1);
+        l0 + (1..last.min(family.levels.len()))
+            .map(|n| size(&family.levels[n]).saturating_sub(targets.target_bytes(n)))
+            .sum::<u64>()
     }
 
     fn grandparent_limit(&self) -> u64 {
@@ -1188,15 +1757,15 @@ impl Inner {
     fn write_compaction_outputs(
         &self,
         sources: Vec<Box<dyn Iterator<Item = EntryResult>>>,
-        filter: Option<&dyn CompactionFilter>,
         lower: &[Vec<Arc<TableHandle>>],
+        out: &mut OutputWriter<'_>,
         outputs: &mut Vec<Arc<TableHandle>>,
     ) -> Result<bool> {
+        let filter = out.filter;
         // Limiter se chhote tukdon mein ijazat, har entry par lock nahi.
         let chunk = self.limiter.chunk();
         let mut unpaid = 0u64;
         let mut session: Option<Box<dyn CompactionSession>> = filter.map(|f| f.begin());
-        let mut out = OutputWriter::new(self, filter, lower.first());
         // Neeche kuch hai hi nahi to har key bottommost: per-key check ki zaroorat nahi.
         let nothing_below = lower.iter().all(|l| l.is_empty());
         // Session se nikli, likhne ko tayyar entries (har chakkar mein khaali ho jaati hai).
@@ -1239,7 +1808,11 @@ impl Inner {
         }
         unpaid = unpaid.saturating_add(out.write(&mut ready, outputs)?);
         self.charge_compaction(unpaid);
-        self.finish_output(out.builder, outputs)?;
+        let builder = std::mem::replace(
+            &mut out.builder,
+            SsTableBuilder::with_options(self.options.sstable),
+        );
+        self.finish_output(builder, out.age, out.time, outputs)?;
         Ok(true)
     }
 
@@ -1247,6 +1820,8 @@ impl Inner {
     fn finish_output(
         &self,
         builder: SsTableBuilder,
+        age: Option<u64>,
+        time: u64,
         outputs: &mut Vec<Arc<TableHandle>>,
     ) -> Result<()> {
         if builder.entry_count() == 0 {
@@ -1256,7 +1831,7 @@ impl Inner {
         let path = sst_path(&self.dir, id);
         builder.finish(&path)?;
         // Kholne se pehle list mein dalna padega taaki open fail par bhi file hat sake: isliye pehle handle.
-        match open_table(&self.dir, id, &self.ctx) {
+        match open_table(&self.dir, id, &self.ctx, age.unwrap_or(id), time) {
             Ok(handle) => {
                 outputs.push(handle);
                 Ok(())
@@ -1282,6 +1857,9 @@ struct OutputWriter<'a> {
     next: usize,
     // Abhi ki file ne grandparent ke kitne bytes dhake.
     overlapped: u64,
+    // Output tables ki umar (`None` = file id) aur waqt.
+    age: Option<u64>,
+    time: u64,
 }
 
 impl<'a> OutputWriter<'a> {
@@ -1289,6 +1867,8 @@ impl<'a> OutputWriter<'a> {
         inner: &'a Inner,
         filter: Option<&'a dyn CompactionFilter>,
         grand: Option<&'a Vec<Arc<TableHandle>>>,
+        age: Option<u64>,
+        time: u64,
     ) -> Self {
         Self {
             inner,
@@ -1298,6 +1878,8 @@ impl<'a> OutputWriter<'a> {
             grand: grand.map_or(&[][..], |g| &g[..]),
             next: 0,
             overlapped: 0,
+            age,
+            time,
         }
     }
 
@@ -1329,7 +1911,8 @@ impl<'a> OutputWriter<'a> {
             {
                 let next = SsTableBuilder::with_options(self.inner.options.sstable);
                 let done = std::mem::replace(&mut self.builder, next);
-                self.inner.finish_output(done, outputs)?;
+                self.inner
+                    .finish_output(done, self.age, self.time, outputs)?;
                 self.last = None;
                 self.overlapped = 0;
             }
@@ -1361,22 +1944,23 @@ fn table_metas(tables: &[Arc<TableHandle>]) -> Vec<TableMeta<'_>> {
             first: table_first(t),
             last: table_last(t),
             bytes: t.table.file_size(),
+            age: t.age,
+            time: t.time,
         })
         .collect()
 }
 
 // Picker ke faisle ko snapshot ke handles mein badlo (level-wise, level ka apna order), aur wo shartein jaancho jinke
 // bina data galat ho jaata (dekho compaction.rs): galat job par Err, data chhue bina.
-fn job_inputs(state: &LsmState, job: &CompactionJob, expand: &ExpandRange<'_>) -> Result<Levels> {
+fn job_inputs(levels: &Levels, job: &CompactionJob, expand: &ExpandRange<'_>) -> Result<Levels> {
     let bad =
         |why: &str| StorageError::Corruption(format!("compaction picker ka job galat: {why}"));
     let output = job.output_level as usize;
-    if output == 0 || output >= state.levels.len() {
+    if output == 0 || output >= levels.len() {
         return Err(bad("output level seema se bahar"));
     }
     let chosen = |t: &&Arc<TableHandle>| job.inputs.contains(&t.id);
-    let inputs: Levels = state
-        .levels
+    let inputs: Levels = levels
         .iter()
         .enumerate()
         .map(|(n, level)| {
@@ -1389,13 +1973,13 @@ fn job_inputs(state: &LsmState, job: &CompactionJob, expand: &ExpandRange<'_>) -
         return Err(bad("anjaan, dohraya gaya ya output se neeche ka table id"));
     }
     // L0 newest pehle hai: chune hue tables uska aakhri (sabse purana) hissa hone chahiye.
-    let oldest = &state.levels[0][state.levels[0].len() - inputs[0].len()..];
+    let oldest = &levels[0][levels[0].len() - inputs[0].len()..];
     if !oldest.iter().zip(&inputs[0]).all(|(a, b)| a.id == b.id) {
         return Err(bad("L0 ke sabse purane tables nahi chune"));
     }
     // Upar se neeche: ab tak chune data ki range ko chhoone wali koi table is level mein bahar nahi rehni chahiye.
     let (mut lo, mut hi): (Option<&[u8]>, Option<&[u8]>) = (None, None);
-    for (n, level) in state.levels.iter().enumerate().take(output + 1) {
+    for (n, level) in levels.iter().enumerate().take(output + 1) {
         for t in &inputs[n] {
             lo = Some(lo.map_or(table_first(t), |k| k.min(table_first(t))));
             hi = Some(hi.map_or(table_last(t), |k| k.max(table_last(t))));
@@ -1412,6 +1996,78 @@ fn job_inputs(state: &LsmState, job: &CompactionJob, expand: &ExpandRange<'_>) -
         }
     }
     Ok(inputs)
+}
+
+// Universal job jaancho: chune tables `l0` (naye pehle) ka **lagataar** hissa hon aur koi run adhoora na ho, warna
+// purana data naye ke upar aa jaata. Lautata hai (inputs, unse purani har table alag "level").
+fn run_inputs(l0: &[Arc<TableHandle>], job: &CompactionJob) -> Result<(Levels, Levels)> {
+    let bad =
+        |why: &str| StorageError::Corruption(format!("compaction picker ka job galat: {why}"));
+    let chosen = |t: &Arc<TableHandle>| job.inputs.contains(&t.id);
+    let start = l0
+        .iter()
+        .position(chosen)
+        .ok_or_else(|| bad("khaali job"))?;
+    let end = start + l0[start..].iter().take_while(|t| chosen(t)).count();
+    if job.output_level != 0 || end - start != job.inputs.len() {
+        return Err(bad("lagataar runs nahi"));
+    }
+    let splits = |at: usize| at > 0 && at < l0.len() && l0[at - 1].age == l0[at].age;
+    if splits(start) || splits(end) {
+        return Err(bad("run adhoora chuna"));
+    }
+    let older = l0[end..].iter().map(|t| vec![Arc::clone(t)]).collect();
+    Ok((vec![l0[start..end].to_vec()], older))
+}
+
+// Default family mein `prefix` ki koi bhi entry (tombstone samet) hai? Route sirf khaali prefix par banta hai.
+fn has_entries(family: &FamilyState, prefix: &[u8]) -> Result<bool> {
+    let Some(end) = prefix_end(prefix) else {
+        return Ok(true);
+    };
+    let mut sources: Vec<Box<dyn Iterator<Item = EntryResult>>> = Vec::new();
+    push_sources(&mut sources, family, prefix, &end);
+    Ok(MergeIterator::new(sources).next().transpose()?.is_some())
+}
+
+// Ek family ke `[start, end)` wale sorted sources, nayi se purani order mein (active MemTable, immutables, L0 tables,
+// phir L1, L2 ...). Same key par nayi layer jeet-ti hai.
+fn push_sources(
+    sources: &mut Vec<Box<dyn Iterator<Item = EntryResult>>>,
+    family: &FamilyState,
+    start: &[u8],
+    end: &[u8],
+) {
+    let inside = |t: &Arc<TableHandle>| table_first(t) < end && table_last(t) >= start;
+    sources.push(Box::new(
+        MemTableCursor::new(Arc::clone(&family.memtable), start, end).map(Ok),
+    ));
+    for imm in &family.immutables {
+        sources.push(Box::new(
+            MemTableCursor::new(Arc::clone(&imm.mem), start, end).map(Ok),
+        ));
+    }
+    for handle in family.levels[0].iter().filter(|t| inside(t)) {
+        sources.push(Box::new(SsTable::range_owned(&handle.table, start, end)));
+    }
+    // L1 se neeche har level ka ek "level iterator": sirf [start, end) wali files, aur file tabhi kholo jab pichhli
+    // khatam ho (ek level mein ek key kai files mein nahi hoti).
+    for level in &family.levels[1..] {
+        let tables: Vec<Arc<TableHandle>> = level[first_reaching(level, start)..]
+            .iter()
+            .take_while(|t| table_first(t) < end)
+            .cloned()
+            .collect();
+        if tables.is_empty() {
+            continue;
+        }
+        let (start, end) = (start.to_vec(), end.to_vec());
+        sources.push(Box::new(
+            tables
+                .into_iter()
+                .flat_map(move |t| SsTable::range_owned(&t.table, &start, &end)),
+        ));
+    }
 }
 
 /// LSM key-value engine: crash-safe, background flush aur compaction ke saath.
@@ -1513,34 +2169,83 @@ impl Db {
             )));
         }
         // `max_levels` ghata kar kholne par bhi gehra data padha jaata hai.
-        let mut levels: Levels = vec![Vec::new(); options.max_levels.max(deepest as usize + 1)];
+        let depth = options.max_levels.max(deepest as usize + 1);
+        let mut families = BTreeMap::new();
+        families.insert(
+            DEFAULT_FAMILY,
+            FamilyState::new(CompactionStrategy::Leveled, depth),
+        );
+        let mut routes = Vec::new();
+        for def in mstate.families.values() {
+            if def.id == DEFAULT_FAMILY {
+                return Err(StorageError::Corruption(
+                    "manifest mein default family ki paribhasha".into(),
+                ));
+            }
+            routes.extend(def.prefixes.iter().map(|p| (p.clone(), def.id)));
+            families.insert(def.id, FamilyState::new(def.strategy, depth));
+        }
+        let routes = Routes::new(routes);
         for (&id, &level) in mstate.tables.iter().rev() {
-            levels[level as usize].push(open_table(&dir, id, &ctx)?);
+            let meta = mstate.table_families.get(&id).copied();
+            let n = meta.map_or(DEFAULT_FAMILY, |m| m.family);
+            let family = families.get_mut(&n).ok_or_else(|| {
+                StorageError::Corruption(format!("table {id} anjaani family {n} ki hai"))
+            })?;
+            if level > 0 && !family.strategy.is_leveled() {
+                return Err(StorageError::Corruption(format!(
+                    "family {n} leveled nahi, par table {id} level {level} par hai"
+                )));
+            }
+            let (age, time) = meta.map_or((id, 0), |m| (m.age, m.time));
+            family.levels[level as usize].push(open_table(&dir, id, &ctx, age, time)?);
         }
         // L1 se neeche har level key order mein, aur overlap nahi hona chahiye (warna lookup galat jawab dega).
-        for (n, level) in levels.iter_mut().enumerate().skip(1) {
-            level.sort_by(|a, b| table_first(a).cmp(table_first(b)));
-            if level.iter().any(|t| t.table.first_key().is_none()) {
-                return Err(StorageError::Corruption(format!(
-                    "L{n} mein khaali table hai"
-                )));
+        for family in families.values_mut() {
+            if !family.strategy.is_leveled() {
+                sort_runs(&mut family.levels[0]);
             }
-            if level
-                .windows(2)
-                .any(|w| table_last(&w[0]) >= table_first(&w[1]))
-            {
-                return Err(StorageError::Corruption(format!(
-                    "L{n} tables overlap kar rahi hain"
-                )));
+            for (n, level) in family.levels.iter_mut().enumerate().skip(1) {
+                level.sort_by(|a, b| table_first(a).cmp(table_first(b)));
+                if level.iter().any(|t| t.table.first_key().is_none()) {
+                    return Err(StorageError::Corruption(format!(
+                        "L{n} mein khaali table hai"
+                    )));
+                }
+                if level
+                    .windows(2)
+                    .any(|w| table_last(&w[0]) >= table_first(&w[1]))
+                {
+                    return Err(StorageError::Corruption(format!(
+                        "L{n} tables overlap kar rahi hain"
+                    )));
+                }
             }
+        }
+        // Compaction pointers apni apni family mein.
+        for (n, family) in &mut families {
+            let pointers = if *n == DEFAULT_FAMILY {
+                mstate.compact_pointers.clone()
+            } else {
+                mstate
+                    .family_pointers
+                    .range((*n, 0)..=(*n, u32::MAX))
+                    .map(|(&(_, level), key)| (level, key.clone()))
+                    .collect()
+            };
+            family.ctl = Arc::new(FamilyCtl {
+                compaction: Mutex::new(pointers),
+                ..FamilyCtl::default()
+            });
         }
         // Manifest mein na hone wali SSTable orphan hai (flush ke beech crash). Uska data WAL mein abhi bhi hai.
         for id in sst_ids.difference(&mstate.tables.keys().copied().collect()) {
             let _ = fs::remove_file(sst_path(&dir, *id));
         }
 
-        // WAL replay: `min_log` se chhote bekaar hain, baaki ko usi order mein MemTable mein chalao.
-        let recovered = MemTable::new();
+        // WAL replay: `min_log` se chhote bekaar hain, baaki ko usi order mein har op ki family ke MemTable mein.
+        // Family apne log number se purana data SSTable mein rakh chuki hai, wo dobara nahi daalte.
+        let mut recovered: BTreeMap<u32, MemTable> = BTreeMap::new();
         let mut replayed_wals = Vec::new();
         for &id in &wal_ids {
             let path = wal_path(&dir, id);
@@ -1549,7 +2254,12 @@ impl Db {
                 continue;
             }
             for record in &replay_prefix(&path)?.records {
-                apply_record(&recovered, record);
+                for_each_op(record, |key, value| {
+                    let n = routes.route(key);
+                    if id >= mstate.family_logs.get(&n).copied().unwrap_or(0) {
+                        apply_op(recovered.entry(n).or_default(), key, value);
+                    }
+                });
             }
             replayed_wals.push(id);
         }
@@ -1558,16 +2268,28 @@ impl Db {
         let new_wal_id = next_file_id.fetch_add(1, Ordering::SeqCst);
         if !replayed_wals.is_empty() {
             // Recovered data ko seedha L0 SSTable bana do (LevelDB ki tarah), taaki purane WAL hat sakein
-            // aur aadha-adhoora tukda kabhi naye WAL ke saath na mile.
+            // aur aadha-adhoora tukda kabhi naye WAL ke saath na mile. Saari families ek hi edit mein.
             let mut edit = VersionEdit {
                 min_log: Some(new_wal_id),
                 ..VersionEdit::default()
             };
-            if !recovered.is_empty() {
+            let time = wall_secs();
+            for (n, mem) in &recovered {
+                let Some(family) = families.get_mut(n) else {
+                    continue;
+                };
                 let id = next_file_id.fetch_add(1, Ordering::SeqCst);
-                write_memtable_with(&recovered, &sst_path(&dir, id), options.sstable)?;
-                levels[0].insert(0, open_table(&dir, id, &ctx)?);
+                write_memtable_with(mem, &sst_path(&dir, id), options.sstable)?;
+                family.levels[0].insert(0, open_table(&dir, id, &ctx, id, time)?);
                 edit.add_tables.push((id, 0));
+                if *n != DEFAULT_FAMILY {
+                    let meta = TableFamily {
+                        family: *n,
+                        age: id,
+                        time,
+                    };
+                    edit.families.tables.push((id, meta));
+                }
             }
             edit.next_file_id = Some(next_file_id.load(Ordering::SeqCst));
             manifest.append(&edit)?;
@@ -1580,8 +2302,12 @@ impl Db {
         sync_dir(&dir)?;
         tracing::info!(
             dir = %dir.display(),
-            l0_tables = levels[0].len(),
-            tables = levels.iter().map(Vec::len).sum::<usize>(),
+            families = families.len(),
+            tables = families
+                .values()
+                .flat_map(|f| f.levels.iter())
+                .map(Vec::len)
+                .sum::<usize>(),
             recovered_wals = replayed_count,
             "wisedb khula"
         );
@@ -1590,10 +2316,11 @@ impl Db {
             dir,
             options,
             state: RwLock::new(Arc::new(LsmState {
-                memtable: Arc::new(MemTable::new()),
-                memtable_wal: new_wal_id,
-                immutables: Vec::new(),
-                levels,
+                families: families
+                    .into_iter()
+                    .map(|(id, f)| (id, Arc::new(f)))
+                    .collect(),
+                routes: Arc::new(routes),
             })),
             group: Mutex::new(Group {
                 pending: Vec::new(),
@@ -1611,7 +2338,8 @@ impl Db {
                 wal,
                 wal_id: new_wal_id,
                 next_seq: 0,
-                first_write: None,
+                active: BTreeMap::new(),
+                sealed: BTreeMap::new(),
                 group_bytes: 0,
             }),
             space_cv: Condvar::new(),
@@ -1619,15 +2347,11 @@ impl Db {
             flush_cv: Condvar::new(),
             manifest: Mutex::new(manifest),
             ctx,
-            compaction: Mutex::new(mstate.compact_pointers),
             compact_pending: Mutex::new(false),
             compact_cv: Condvar::new(),
-            picker: RwLock::new(Arc::new(LeveledPicker {
-                l0_trigger: options.l0_compaction_trigger.max(1),
-                l1_bytes: options.l1_bytes,
-                multiplier: options.level_multiplier,
-                max_levels: options.max_levels,
-            })),
+            picker: RwLock::new(None),
+            #[cfg(test)]
+            clock: AtomicU64::new(0),
             limiter: RateLimiter::new(options.compaction_rate_bytes),
             filter: RwLock::new(None),
             next_file_id,
@@ -1671,14 +2395,12 @@ impl Db {
         let mem = |m: &MemTable| m.approx_size() + m.len() * MEM_ENTRY_OVERHEAD;
         StorageMemory {
             block_cache: self.inner.ctx.cache.as_ref().map_or(0, |c| c.size_bytes()),
-            memtables: mem(&state.memtable)
-                + state.immutables.iter().map(|i| mem(&i.mem)).sum::<usize>(),
-            table_meta: state
-                .levels
-                .iter()
-                .flatten()
-                .map(|t| t.table.meta_bytes())
+            memtables: state
+                .families
+                .values()
+                .map(|f| mem(&f.memtable) + f.immutables.iter().map(|i| mem(&i.mem)).sum::<usize>())
                 .sum(),
+            table_meta: state.tables().map(|t| t.table.meta_bytes()).sum(),
         }
     }
 
@@ -1760,13 +2482,12 @@ impl Db {
         let mut ws = inner.lock_write()?;
         inner.check_error()?;
         // Khaali MemTable ka SSTable nahi banta.
-        if !inner.snapshot().memtable.is_empty() {
-            inner.rotate(&mut ws)?;
-        }
+        let ids: Vec<u32> = ws.active.keys().copied().collect();
+        inner.rotate(&mut ws, &ids)?;
         // Saare frozen MemTables flush hone tak ruko.
         loop {
             inner.check_error()?;
-            if inner.snapshot().immutables.is_empty() {
+            if inner.snapshot().immutable_count() == 0 {
                 return Ok(());
             }
             ws = inner.wait_space(ws)?;
@@ -1780,13 +2501,38 @@ impl Db {
             .inner
             .picker
             .write()
-            .unwrap_or_else(PoisonError::into_inner) = picker;
+            .unwrap_or_else(PoisonError::into_inner) = Some(picker);
+    }
+
+    // Sirf tests: nakli ghadi (unix seconds).
+    #[cfg(test)]
+    pub(crate) fn set_clock(&self, secs: u64) {
+        self.inner.clock.store(secs, Ordering::SeqCst);
     }
 
     // Sirf tests: score wali ek compaction abhi isi thread par. `false` = koi level bhari nahi.
     #[cfg(test)]
     pub(crate) fn compact_step(&self) -> Result<bool> {
-        self.inner.compact(false, false)
+        let inner = &self.inner;
+        let ids: Vec<u32> = inner.snapshot().families.keys().copied().collect();
+        for id in ids {
+            let ctl = Arc::clone(&inner.snapshot().family(id).ctl);
+            // Background wali chal rahi ho to intezaar (warna "kuch nahi" jhootha jawab hota).
+            let mut pointers = ctl.compaction.lock().map_err(|_| poisoned("compaction"))?;
+            let filter = inner
+                .filter
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            let state = inner.snapshot();
+            let job = inner
+                .pick(state.family(id), filter.as_deref(), &pointers, false, false)
+                .pop();
+            if let Some(job) = job {
+                return inner.run_job(id, &job, filter.as_deref(), &mut pointers, false);
+            }
+        }
+        Ok(false)
     }
 
     // Sirf tests: manifest ka agla rewrite `point` par "crash" kare.
@@ -1828,26 +2574,130 @@ impl Db {
         snapshot
     }
 
-    /// Abhi ki haalat ka saar.
+    /// Abhi ki haalat ka saar. Level / table wale fields **default family** ke hain (baaki ke liye
+    /// [`Db::family_stats`]); `immutable_memtables` sabka jod.
     pub fn stats(&self) -> DbStats {
         let state = self.inner.snapshot();
+        let family = state.family(DEFAULT_FAMILY);
         DbStats {
-            memtable_bytes: state.memtable.approx_size(),
-            immutable_memtables: state.immutables.len(),
-            l0_table_ids: state.levels[0].iter().map(|t| t.id).collect(),
-            l1_table_ids: state.levels[1].iter().map(|t| t.id).collect(),
-            level_table_ids: state
-                .levels
-                .iter()
-                .map(|l| l.iter().map(|t| t.id).collect())
-                .collect(),
-            level_bytes: state
-                .levels
-                .iter()
-                .map(|l| l.iter().map(|t| t.table.file_size()).sum())
-                .collect(),
+            memtable_bytes: state
+                .families
+                .values()
+                .map(|f| f.memtable.approx_size())
+                .sum(),
+            immutable_memtables: state.immutable_count(),
+            l0_table_ids: family.levels[0].iter().map(|t| t.id).collect(),
+            l1_table_ids: family.levels[1].iter().map(|t| t.id).collect(),
+            level_table_ids: level_ids(family),
+            level_bytes: level_bytes(family),
             group_syncs: self.inner.lock_group().sync_calls,
         }
+    }
+
+    /// Har column family ke numbers (id order mein; pehla hamesha default).
+    pub fn family_stats(&self) -> Vec<FamilyStats> {
+        let state = self.inner.snapshot();
+        state
+            .families
+            .iter()
+            .map(|(&id, f)| {
+                let bytes = level_bytes(f);
+                let base_bytes = if f.strategy.is_leveled() {
+                    bytes.iter().rev().copied().find(|&b| b > 0).unwrap_or(0)
+                } else {
+                    runs_of(&table_metas(&f.levels[0]))
+                        .last()
+                        .map_or(0, |r| r.bytes)
+                };
+                FamilyStats {
+                    id,
+                    strategy: f.strategy,
+                    level_table_ids: level_ids(f),
+                    memtable_bytes: f.memtable.approx_size(),
+                    immutable_memtables: f.immutables.len(),
+                    flush_bytes_written: f.ctl.flush_bytes.load(Ordering::Relaxed),
+                    compaction_bytes_written: f.ctl.compaction_bytes.load(Ordering::Relaxed),
+                    compactions: f.ctl.compactions.load(Ordering::Relaxed),
+                    pending_compaction_bytes: self.inner.pending_bytes(f),
+                    level_bytes: bytes,
+                    base_bytes,
+                }
+            })
+            .collect()
+    }
+
+    /// `prefixes` se shuru hone wali keys ke liye nayi column family (apna MemTable, SSTables aur `strategy` wali
+    /// compaction). Manifest mein pakki hone ke baad hi laut-ta hai.
+    ///
+    /// Family ki id lautata hai. `Ok(None)` = family nahi bani (kisi prefix mein pehle se data hai, ya wo kisi aur
+    /// route se takraata hai); tab keys jahan thi wahin rehti hain, data par koi asar nahi. Prefix pehle se isi tarah
+    /// bane hon to wahi family (khaali ho to strategy badal jaati hai).
+    pub fn declare_family(
+        &self,
+        prefixes: &[Vec<u8>],
+        strategy: CompactionStrategy,
+    ) -> Result<Option<u32>> {
+        let strategy = match strategy {
+            CompactionStrategy::TimeWindow { window_secs: 0 } => CompactionStrategy::TimeWindow {
+                window_secs: self.inner.options.twcs_window_secs,
+            },
+            other => other,
+        };
+        if prefixes.is_empty() || prefixes.iter().any(Vec::is_empty) {
+            return Ok(None);
+        }
+        let inner = &self.inner;
+        // `write` lock: jaanch aur route ke beech koi write na ghuse.
+        let _ws = inner.lock_write()?;
+        inner.check_error()?;
+        let state = inner.snapshot();
+        let existing = state.routes.route(&prefixes[0]);
+        if existing != DEFAULT_FAMILY {
+            // Sirf wahi prefix dobara (andar ka ya bahar ka prefix takraana hai).
+            let members = inner.family_prefixes(existing)?;
+            if !prefixes.iter().all(|p| members.contains(p)) {
+                return Ok(None);
+            }
+            let family = state.family(existing);
+            if family.strategy != strategy && family.is_empty() {
+                inner.save_family(existing, strategy, prefixes.to_vec())?;
+            }
+            return Ok(Some(existing));
+        }
+        if !inner.prefixes_free(&state, prefixes)? {
+            return Ok(None);
+        }
+        let id = state.families.keys().max().map_or(1, |&n| n + 1);
+        inner.save_family(id, strategy, prefixes.to_vec())?;
+        Ok(Some(id))
+    }
+
+    /// `member` prefix wali family mein aur prefixes jodo (jaise table ki CF mein uska naya index). `false` = `member`
+    /// default family ka hai, ya naye prefix khaali nahi.
+    pub fn extend_family(&self, member: &[u8], prefixes: &[Vec<u8>]) -> Result<bool> {
+        let inner = &self.inner;
+        let _ws = inner.lock_write()?;
+        inner.check_error()?;
+        let state = inner.snapshot();
+        let id = state.routes.route(member);
+        if id == DEFAULT_FAMILY {
+            return Ok(false);
+        }
+        let new: Vec<Vec<u8>> = prefixes
+            .iter()
+            .filter(|p| state.routes.route(p) != id)
+            .cloned()
+            .collect();
+        if new.is_empty() {
+            return Ok(true);
+        }
+        if !inner.prefixes_free(&state, &new)? {
+            return Ok(false);
+        }
+        let mut all = inner.family_prefixes(id)?;
+        all.extend(new);
+        inner.save_family(id, state.family(id).strategy, all)?;
+        Ok(true)
     }
 
     /// Poora compaction: **saari** levels ki saari tables merge karke sabse gehri bhari level (kam se kam L1) mein dobara
@@ -1942,34 +2792,9 @@ impl Engine for Db {
         Metrics::inc(&self.inner.ctx.metrics.scans);
         let state = self.inner.snapshot();
         let mut sources: Vec<Box<dyn Iterator<Item = EntryResult>>> = Vec::new();
-        sources.push(Box::new(
-            MemTableCursor::new(Arc::clone(&state.memtable), start, end).map(Ok),
-        ));
-        for imm in &state.immutables {
-            sources.push(Box::new(
-                MemTableCursor::new(Arc::clone(&imm.mem), start, end).map(Ok),
-            ));
-        }
-        for handle in &state.levels[0] {
-            sources.push(Box::new(SsTable::range_owned(&handle.table, start, end)));
-        }
-        // L1 se neeche har level ka ek "level iterator": sirf [start, end) wali files, aur file tabhi kholo jab pichhli
-        // khatam ho (ek level mein ek key kai files mein nahi hoti).
-        for level in &state.levels[1..] {
-            let tables: Vec<Arc<TableHandle>> = level[first_reaching(level, start)..]
-                .iter()
-                .take_while(|t| table_first(t) < end)
-                .cloned()
-                .collect();
-            if tables.is_empty() {
-                continue;
-            }
-            let (start, end) = (start.to_vec(), end.to_vec());
-            sources.push(Box::new(
-                tables
-                    .into_iter()
-                    .flat_map(move |t| SsTable::range_owned(&t.table, &start, &end)),
-            ));
+        // Sirf wo families jinki keys is range mein ho sakti hain (unki keys alag hain, order ka farak nahi).
+        for id in state.routes.families_in(start, end) {
+            push_sources(&mut sources, state.family(id), start, end);
         }
         // Tombstones yahin hatate hain; error aage pass hota hai.
         let live = MergeIterator::new(sources).filter_map(|item| match item {

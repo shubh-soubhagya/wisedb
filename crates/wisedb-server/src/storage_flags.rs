@@ -5,7 +5,7 @@
 use wisedb_storage::DbOptions;
 
 /// Usage line mein jodne ke liye.
-pub const STORAGE_USAGE: &str = "[--max-wal-age-secs 300] [--max-wal-bytes 67108864] [--compaction-threads 1] [--l0-compaction-trigger 4] [--l0-slowdown-trigger 12] [--l0-stop-trigger 20] [--compaction-rate-mb 0] [--max-manifest-mb 4] [--async-sync-ms 10] [--max-levels 7] [--l1-bytes 67108864] [--level-multiplier 10]";
+pub const STORAGE_USAGE: &str = "[--max-wal-age-secs 300] [--max-wal-bytes 67108864] [--compaction-threads 1] [--l0-compaction-trigger 4] [--l0-slowdown-trigger 12] [--l0-stop-trigger 20] [--compaction-rate-mb 0] [--max-manifest-mb 4] [--async-sync-ms 10] [--max-levels 7] [--l1-bytes 67108864] [--level-multiplier 10] [--twcs-window 86400]";
 
 // `--naam value` ka number; flag na ho to `None`, value na ho ya number na ho to error.
 fn number(args: &[String], name: &str) -> Result<Option<u64>, String> {
@@ -62,6 +62,9 @@ pub fn storage_options(args: &[String], base: DbOptions) -> Result<DbOptions, St
     if let Some(v) = number(args, "--level-multiplier")? {
         options.level_multiplier = v;
     }
+    if let Some(v) = number(args, "--twcs-window")? {
+        options.twcs_window_secs = v;
+    }
     options.validate().map_err(|e| e.to_string())?;
     Ok(options)
 }
@@ -82,7 +85,7 @@ mod tests {
         let o = parse(
             "--max-wal-age-secs 7 --max-wal-bytes 8000 --compaction-threads 3 --l0-compaction-trigger 5 \
              --l0-slowdown-trigger 9 --l0-stop-trigger 11 --compaction-rate-mb 2 --max-manifest-mb 6 \
-             --async-sync-ms 25 --max-levels 4 --l1-bytes 9000 --level-multiplier 3",
+             --async-sync-ms 25 --max-levels 4 --l1-bytes 9000 --level-multiplier 3 --twcs-window 60",
         );
         assert_eq!(
             o,
@@ -99,6 +102,7 @@ mod tests {
                 max_levels: 4,
                 l1_bytes: 9000,
                 level_multiplier: 3,
+                twcs_window_secs: 60,
                 ..DbOptions::default()
             })
         );
