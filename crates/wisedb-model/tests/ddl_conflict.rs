@@ -46,6 +46,7 @@ fn table(name: &str) -> TableSchema {
             hnsw: None,
         }],
         indexes: vec![],
+        inverted: vec![],
         clustering_desc: vec![],
         durability: None,
         conflict_mode: ConflictMode::Strict,

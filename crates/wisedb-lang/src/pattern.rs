@@ -35,6 +35,8 @@ pub enum SlotKind {
     Durability,
     /// `naam [asc|desc]`, ...
     OrderList,
+    /// JSON path `a.b[0]` (Day 55: inverted index ka path).
+    Path,
 }
 
 impl SlotKind {
@@ -53,6 +55,7 @@ impl SlotKind {
             "level" => Self::Level,
             "durability" => Self::Durability,
             "order_list" => Self::OrderList,
+            "path" => Self::Path,
             _ => return None,
         })
     }

@@ -71,6 +71,10 @@ pub fn check_merge(schema: &TableSchema, col: usize, kind: MergeKind, value: &Da
     if schema.indexes.iter().any(|ix| ix.columns().contains(&col)) {
         return bad("indexed column par merge abhi mana hai");
     }
+    // Inverted index ki entries bhi purani value se hatti hain (Day 55).
+    if schema.inverted.iter().any(|ix| ix.col == Some(col)) {
+        return bad("indexed column par merge abhi mana hai");
+    }
     if *value == Datum::Null {
         return bad("value null nahi ho sakti");
     }

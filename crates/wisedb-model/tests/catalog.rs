@@ -33,6 +33,7 @@ fn users() -> TableSchema {
         clustering_key: vec![],
         vector_cols: vec![],
         indexes: vec![],
+        inverted: vec![],
         clustering_desc: vec![],
         conflict_mode: Default::default(),
     }
@@ -172,4 +173,34 @@ fn old_schema_bytes_decode_as_strict_and_lww_bumps_the_version() {
     let new = encode_schema(&schema).unwrap();
     assert_eq!(new[0], 2);
     assert_eq!(decode_schema(&new.into()).unwrap(), schema);
+}
+
+// Day 55: inverted index wala schema format 3 hai (purana binary entries maintain nahi karta, to padhe hi na); uske
+// bina bytes pehle jaise, aur purane v1 / v2 bytes aaj bhi padhe jaate hain.
+#[test]
+fn an_inverted_index_bumps_the_schema_format_and_old_bytes_still_decode() {
+    use wisedb_model::catalog::{decode_schema, encode_schema};
+    use wisedb_model::{ConflictMode, InvertedIndex, JsonPath};
+    let old = br#"{"id":3,"name":"d","model":"Document","columns":[],"primary_key":[],"partition_key":[],"clustering_key":[],"vector_cols":[]}"#;
+    for version in [1u8, 2] {
+        let mut bytes = vec![version];
+        bytes.extend_from_slice(old);
+        assert!(decode_schema(&bytes.into()).unwrap().inverted.is_empty());
+    }
+    let mut bytes = vec![1u8];
+    bytes.extend_from_slice(old);
+    let mut schema = decode_schema(&bytes.into()).unwrap();
+    assert_eq!(encode_schema(&schema).unwrap()[0], 1);
+    schema.inverted.push(InvertedIndex {
+        id: 4,
+        col: None,
+        path: Some(JsonPath::key("a")),
+    });
+    schema.validate().unwrap();
+    let new = encode_schema(&schema).unwrap();
+    assert_eq!(new[0], 3);
+    assert_eq!(decode_schema(&new.into()).unwrap(), schema);
+    // last-writer-wins par purani entry hatane wala koi nahi bachta: mana
+    schema.conflict_mode = ConflictMode::LastWriterWins;
+    assert!(schema.validate().is_err());
 }

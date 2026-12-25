@@ -906,6 +906,14 @@ impl Txn {
         self.pinned_at.contains_key(key)
     }
 
+    /// `[start, end)` ke andar meri locked keys, sorted. (Inke `get` snapshot nahi, lock ke waqt ki value dete hain,
+    /// to snapshot wale index se inhe dhoondhna kaafi nahi.)
+    pub fn locked_keys<'a>(&'a self, start: &[u8], end: &[u8]) -> impl Iterator<Item = &'a Bytes> {
+        self.pins
+            .range::<[u8], _>((Bound::Included(start), Bound::Excluded(end)))
+            .map(|(k, _)| k)
+    }
+
     /// Kya koi row lock mere paas hai?
     pub fn has_locks(&self) -> bool {
         !self.held.is_empty()

@@ -45,6 +45,12 @@ pub enum IndexKind {
         /// Search beam (`None` = default).
         ef: Option<usize>,
     },
+    // Day 55 (aakhir mein: purane Raft log entries ka encoding na badle).
+    /// JSON ke andar ki values par inverted index. `Op::CreateIndex.col` khaali rehta hai.
+    Inverted {
+        /// Relational: `column[.andar ka path]`. Document: field path; `None` = saare paths.
+        path: Option<JsonPath>,
+    },
 }
 
 /// Kaun se columns laane hain.

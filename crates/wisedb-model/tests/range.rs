@@ -42,6 +42,7 @@ fn table() -> TableSchema {
         conflict_mode: Default::default(),
         vector_cols: vec![],
         indexes: vec![],
+        inverted: vec![],
         clustering_desc: vec![],
     }
 }
@@ -368,6 +369,6 @@ fn catalog_reads_v1_and_writes_v2_only_for_new_index_features() {
     // anjaana version ab bhi error
     s.name = "x".into();
     let mut out = encode_schema(&s).unwrap();
-    out[0] = 3;
+    out[0] = 4; // 3 = inverted index (Day 55)
     assert!(decode_schema(&Bytes::from(out)).is_err());
 }

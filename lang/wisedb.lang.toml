@@ -89,6 +89,13 @@ op = "CreateIndex"
 index = "unique"
 pattern = "{{KW_CREATE_INDEX}} {{KW_UNIQUE}} <table:ident> . <cols:order_list>"
 
+# Day 55: JSON ke andar ki values / array elements par index. Collection: path na do to saare paths.
+# Relational table: column zaroori (JSON type), jaise `users . profile {{PATH_SEP}} tags`.
+[commands.create_inverted_index]
+op = "CreateIndex"
+index = "inverted"
+pattern = "{{KW_CREATE_INVERTED_INDEX}} <table:ident> [ . <path:path> ]"
+
 [commands.create_vector_index]
 op = "CreateIndex"
 index = "hnsw"

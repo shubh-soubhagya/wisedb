@@ -77,6 +77,11 @@ op = "CreateIndex"
 index = "unique"
 pattern = "kw_make kw_unique kw_idx <table:ident> . <cols:order_list>"
 
+[commands.create_inverted_index]
+op = "CreateIndex"
+index = "inverted"
+pattern = "kw_make kw_inv <table:ident> [ . <path:path> ]"
+
 [commands.create_hnsw]
 op = "CreateIndex"
 index = "hnsw"

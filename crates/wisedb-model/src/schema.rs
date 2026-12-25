@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use crate::datum::Datum;
 use crate::encoding::SortOrder;
 use crate::error::{ModelError, Result};
+use crate::inverted::{normalize, InvertedIndex};
+use crate::json_path::JsonPath;
 use crate::Durability;
 
 /// Kis model ki table hai.
@@ -190,6 +192,9 @@ pub struct TableSchema {
     /// Secondary indexes (sirf relational). Purane stored schemas mein nahi hote: default khaali.
     #[serde(default)]
     pub indexes: Vec<IndexDef>,
+    /// JSON par inverted indexes (Day 55): document collection, ya relational JSON column.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inverted: Vec<InvertedIndex>,
     /// Wide-column: har clustering column descending hai? (khaali / chhota = baaki ascending)
     #[serde(default)]
     pub clustering_desc: Vec<bool>,
@@ -231,6 +236,34 @@ impl TableSchema {
                     "{what}: key column `{}` nullable nahi ho sakta",
                     col.name
                 )));
+            }
+        }
+        Ok(())
+    }
+
+    // Inverted index: sahi model / column / path, aur ek hi (column, path) do baar nahi.
+    fn check_inverted(&self) -> Result<()> {
+        let mut seen = HashSet::new();
+        for ix in &self.inverted {
+            match (self.model, ix.col) {
+                (DataModel::Document, None) => {}
+                (DataModel::Relational, Some(c))
+                    if self.columns.get(c).is_some_and(|c| c.ty == ColType::Json) => {}
+                _ => {
+                    return Err(invalid(
+                        "inverted index sirf document collection ya relational JSON column par",
+                    ))
+                }
+            }
+            let path = ix.path.as_ref().map(|p| normalize(&p.segs));
+            if path
+                .as_ref()
+                .is_some_and(|p| p.is_empty() || p.len() > JsonPath::MAX_SEGMENTS)
+            {
+                return Err(invalid("inverted index ka path khaali ya bahut lamba"));
+            }
+            if !seen.insert((ix.col, path)) {
+                return Err(invalid("is column / path par inverted index pehle se hai"));
             }
         }
         Ok(())
@@ -296,7 +329,9 @@ impl TableSchema {
             }
         }
         // LWW mein do writers ek row badlein to purani index entry dono hatate aur dono apni jodte: ek baasi bach jaati.
-        if self.conflict_mode == ConflictMode::LastWriterWins && !self.indexes.is_empty() {
+        if self.conflict_mode == ConflictMode::LastWriterWins
+            && (!self.indexes.is_empty() || !self.inverted.is_empty())
+        {
             return Err(invalid(
                 "last-writer-wins table par secondary index mana hai",
             ));
@@ -333,6 +368,7 @@ impl TableSchema {
                 return Err(invalid(format!("index `{}` do baar", ix.name)));
             }
         }
+        self.check_inverted()?;
         if self.clustering_desc.len() > self.clustering_key.len() {
             return Err(invalid("clustering_desc clustering_key se lamba"));
         }

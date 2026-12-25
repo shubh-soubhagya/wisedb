@@ -9,7 +9,8 @@ use std::collections::{BTreeMap, HashSet};
 
 use wisedb_lang::{CmpOp, Expr, OrderKey};
 use wisedb_model::{
-    encode_datum, Bound, ColType, ColumnDef, DataModel, Datum, KeyRange, TableSchema,
+    encode_datum, Bound, ColType, ColumnDef, DataModel, Datum, JsonPath, KeyRange, PathSeg, Probe,
+    TableSchema,
 };
 use wisedb_storage::WorkMem;
 
@@ -26,6 +27,8 @@ pub(crate) enum Plan {
     PkRange(KeyRange),
     /// Secondary index par prefix / range scan.
     Index { index: String, range: KeyRange },
+    /// JSON inverted index se candidates (pk order), Day 55.
+    Inverted(Probe),
     /// Poori table (pk order).
     Full,
     /// Wide-column: ek partition.
@@ -52,6 +55,91 @@ fn conjuncts<'a>(expr: &'a Expr, out: &mut Vec<(&'a str, CmpOp, &'a Datum)>) {
         // or / not ke andar ki shartein har row par lagu nahi hoti: unse seema nahi banate
         _ => {}
     }
+}
+
+// `path` kis inverted-index column mein aur uske andar kahan? (`None` = index se nahi dekh sakte.)
+fn inverted_target<'a>(
+    schema: &TableSchema,
+    path: &'a JsonPath,
+) -> Option<(Option<usize>, &'a [PathSeg])> {
+    if schema.model == DataModel::Document {
+        return match path.root() {
+            "id" => None,
+            "doc" => Some((None, path.rest())),
+            _ => Some((None, &path.segs)),
+        };
+    }
+    let col = schema.columns.iter().position(|c| c.name == path.root())?;
+    Some((Some(col), path.rest()))
+}
+
+// Ek shart ka term: pehle path wala index (chhota), warna "saare paths" wala.
+fn inverted_term(
+    schema: &TableSchema,
+    col: Option<usize>,
+    inner: &[PathSeg],
+    element: bool,
+    value: &Datum,
+) -> Option<Probe> {
+    let usable = |specific: bool| {
+        schema
+            .inverted
+            .iter()
+            .filter(move |ix| ix.col == col && ix.path.is_some() == specific)
+    };
+    usable(true)
+        .chain(usable(false))
+        .find_map(|ix| ix.term(inner, element, value))
+        .map(Probe::Term)
+}
+
+// Filter se index probe. Nateeja hamesha filter ka superset: `and` mein koi ek hissa bhi kaafi, `or` mein dono chahiye,
+// `not` / range / exists se kuch nahi.
+fn inverted_probe(schema: &TableSchema, expr: &Expr) -> Option<Probe> {
+    match expr {
+        // document ka seedha field. Relational column par `==` index se nahi: JSON column par wo type error deta hai.
+        Expr::Cmp {
+            col,
+            op: CmpOp::Eq,
+            value,
+        } if schema.model == DataModel::Document && col != "id" && col != "doc" => {
+            inverted_term(schema, None, &[PathSeg::Key(col.clone())], false, value)
+        }
+        Expr::PathCmp {
+            path,
+            op: CmpOp::Eq,
+            value,
+        } => {
+            let (col, inner) = inverted_target(schema, path)?;
+            inverted_term(schema, col, inner, false, value)
+        }
+        Expr::Contains { path, value } => {
+            let (col, inner) = inverted_target(schema, path)?;
+            inverted_term(schema, col, inner, true, value)
+        }
+        Expr::And(a, b) => match (inverted_probe(schema, a), inverted_probe(schema, b)) {
+            (Some(a), Some(b)) => Some(Probe::And(flatten(a, b, true))),
+            (one, other) => one.or(other),
+        },
+        Expr::Or(a, b) => {
+            let (a, b) = (inverted_probe(schema, a)?, inverted_probe(schema, b)?);
+            Some(Probe::Or(flatten(a, b, false)))
+        }
+        _ => None,
+    }
+}
+
+// `a and b and c` = ek hi merge-join, ped nahi.
+fn flatten(a: Probe, b: Probe, and: bool) -> Vec<Probe> {
+    let mut out = Vec::new();
+    for p in [a, b] {
+        match p {
+            Probe::And(v) if and => out.extend(v),
+            Probe::Or(v) if !and => out.extend(v),
+            one => out.push(one),
+        }
+    }
+    out
 }
 
 // Ek column par filter se nikli jaankari.
@@ -316,8 +404,34 @@ impl Executor {
             eq_conjuncts(f, &mut eqs);
         }
         let eq_of = |col: &str| eqs.iter().find(|(c, _)| c == col).map(|(_, v)| v.clone());
+        let probe = match filter {
+            Some(f) if !schema.inverted.is_empty() => inverted_probe(schema, f),
+            _ => None,
+        };
         let (plan, sorted) = match schema.model {
-            DataModel::Relational => relational(schema, &conj, order, limit),
+            DataModel::Relational => {
+                let (plan, sorted) = relational(schema, &conj, order, limit);
+                // inverted index (equality) poori table, sirf-range aur sirf-order wale raste se behtar; pk / index ke
+                // `==` columns wala rasta usse aage (stats Day 56)
+                let weak = match &plan {
+                    Plan::Full => true,
+                    Plan::PkRange(r) | Plan::Index { range: r, .. } => r.eq.is_empty(),
+                    _ => false,
+                };
+                match probe {
+                    Some(probe) if weak => {
+                        let constant: HashSet<&str> = eqs.iter().map(|(c, _)| c.as_str()).collect();
+                        let pk_seq: Vec<(&str, bool)> = schema
+                            .primary_key
+                            .iter()
+                            .map(|&i| (schema.columns[i].name.as_str(), false))
+                            .collect();
+                        let sorted = satisfies(order, &pk_seq, &constant);
+                        (Plan::Inverted(probe), sorted)
+                    }
+                    _ => (plan, sorted),
+                }
+            }
             DataModel::WideColumn => {
                 let part: Option<Vec<Datum>> = schema
                     .partition_key
@@ -352,7 +466,7 @@ impl Executor {
                 Some(id) => (Plan::DocId(id), true),
                 None => {
                     let sorted = satisfies(order, &[("id", false)], &HashSet::new());
-                    (Plan::DocFull, sorted)
+                    (probe.map_or(Plan::DocFull, Plan::Inverted), sorted)
                 }
             },
         };

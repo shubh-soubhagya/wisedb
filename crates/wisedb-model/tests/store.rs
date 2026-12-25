@@ -35,6 +35,7 @@ fn base(name: &str, model: DataModel) -> TableSchema {
         clustering_key: vec![],
         vector_cols: vec![],
         indexes: vec![],
+        inverted: vec![],
         clustering_desc: vec![],
         conflict_mode: Default::default(),
     }
