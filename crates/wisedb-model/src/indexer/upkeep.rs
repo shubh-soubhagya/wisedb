@@ -618,6 +618,7 @@ impl Indexer {
         let fresh = RwLock::new(self.build(vc, live, threads, &self.stopping)?);
         let dim = usize::from(vc.dim);
         let mut resume = None;
+        self.hook("rebuilt")?;
         // Build ke dauran aaye commits, pehle bina kisi lock ke.
         while self.apply_batch(&fresh, id, dim, &mut resume)?.more {
             if self.stopping.load(Ordering::Relaxed) {

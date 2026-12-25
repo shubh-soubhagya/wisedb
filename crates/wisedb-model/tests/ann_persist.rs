@@ -499,7 +499,6 @@ fn cleanup_after_deletes_frees_memory_and_keeps_recall() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
     let s = items(&db);
-    db.set_ann_trim_every(1); // safai ke dauran bhi trim: naye graph ko chahiye wala log bache
     insert(&db, &s, 0..3_000);
     search(&db, &s, &far(0.0), 1);
     db.wait_ann_indexed();
@@ -539,6 +538,37 @@ fn cleanup_after_deletes_frees_memory_and_keeps_recall() {
     let db = open(dir.path());
     assert_eq!(answers(&db, &s), want);
     assert_eq!(db.ann_stats().loads, 1);
+}
+
+// Naya graph banne ke beech ke commits: purana graph unhe dikhata rahe, log trim na ho, aur swap ke baad kuch na chhoote.
+#[test]
+fn writes_during_a_cleanup_reach_the_new_graph() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let s = items(&db);
+    db.set_ann_trim_every(1);
+    insert(&db, &s, 0..1_100);
+    search(&db, &s, &far(0.0), 1);
+    db.pause_ann_indexer(true);
+    delete(&db, &s, 0..400);
+    let (weak, s2) = (Arc::downgrade(&db), s.clone());
+    db.set_ann_checkpoint_hook(Some(Arc::new(move |at| {
+        if at == "rebuilt" {
+            let db = weak.upgrade().unwrap();
+            put(&db, &s2, 5_000, far(5.0));
+            db.wait_ann_indexed();
+            delete(&db, &s2, [1_000]);
+            db.wait_ann_indexed();
+            assert_eq!(search(&db, &s2, &far(5.0), 1), vec![5_000]);
+        }
+        Ok(())
+    })));
+    db.pause_ann_indexer(false);
+    until("cleanup", || db.ann_stats().cleanups == 1);
+    db.wait_ann_indexed();
+    assert_eq!(db.ann_len(index_id(&s)), Some(700));
+    assert_eq!(search(&db, &s, &far(5.0), 1), vec![5_000]);
+    assert!(!search(&db, &s, &vector(1_000), 5).contains(&1_000));
 }
 
 // Background: kuch badlavon ke baad file apne aap; aur waqt poora hone par kam badlavon par bhi.
@@ -606,9 +636,13 @@ fn searches_writes_checkpoints_and_cleanups_together() {
             })
             .collect();
         let ok = writers.into_iter().all(|w| w.join().is_ok());
-        until("cleanup", || !ok || db.ann_stats().cleanups > 0);
+        // Assert se pehle `done`: warna fail hone par baaki threads chalte reh jaate.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while ok && db.ann_stats().cleanups == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         done.store(true, Ordering::Relaxed);
-        assert!(ok);
+        assert!(ok && db.ann_stats().cleanups > 0);
         keeper.join().unwrap();
     });
     let check = |db: &Arc<ModelDb>| {
