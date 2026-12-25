@@ -1067,6 +1067,7 @@ impl Language {
                     IndexKind::Hnsw {
                         m: uint(c, "m")?,
                         ef: uint(c, "ef")?,
+                        recall: uint(c, "recall")?,
                     }
                 } else if first_desc || cmd.unique || !more.is_empty() {
                     IndexKind::Ordered {

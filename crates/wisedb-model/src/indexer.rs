@@ -24,9 +24,9 @@ use std::time::{Duration, Instant};
 
 use wisedb_txn::TxnManager;
 
-use crate::ann::{rd, wr, AnnIndex};
+use crate::ann::{rd, wr, AnnIndex, TUNE_K, TUNE_SAMPLES};
 use crate::error::{ModelError, Result};
-use crate::hnsw::HnswParams;
+use crate::hnsw::{tune_on, Hnsw, HnswParams, Lend};
 use crate::keys::{ann_log_prefix, prefix_end, vector_prefix};
 use crate::schema::VectorColDef;
 use crate::vector::decode_vector;
@@ -40,6 +40,8 @@ const MAX_THROTTLE: Duration = Duration::from_millis(200);
 
 /// Default `max_delta`: isse zyada entries graph mein lagni baaki hon to naye vector commits dheere hote hain.
 pub const DEFAULT_MAX_DELTA: usize = 1_000;
+// Background tune itni der graph padh kar utni hi der sota hai, taaki indexer ko write lock milta rahe.
+const TUNE_SLICE: Duration = Duration::from_millis(2);
 // Default: itni lag chuki entries ke baad log trim.
 const DEFAULT_TRIM_EVERY: usize = 1_024;
 
@@ -110,6 +112,8 @@ pub(crate) struct Slot {
     // Build, apply aur trim ek waqt mein ek.
     maint: Mutex<Maint>,
     backlog: Mutex<Backlog>,
+    // Aakhri background `ef` tune (tests iska intezaar karte hain).
+    tuner: Mutex<Option<JoinHandle<()>>>,
 }
 
 #[derive(Debug, Default)]
@@ -137,6 +141,7 @@ impl Slot {
             bytes: AtomicUsize::new(0),
             maint: Mutex::new(Maint::default()),
             backlog: Mutex::new(Backlog::default()),
+            tuner: Mutex::new(None),
         }
     }
 
@@ -152,6 +157,51 @@ impl Slot {
         });
         b.total = left;
     }
+}
+
+// Background tune ko graph read lock par udhaar; `owed` = pichhli neend ke baad kitni der lock pakda.
+struct Shared<'a> {
+    graph: &'a RwLock<AnnIndex>,
+    owed: Mutex<Duration>,
+}
+
+impl Lend for Shared<'_> {
+    fn lend<R>(&self, f: impl FnOnce(&Hnsw) -> R) -> R {
+        let g = rd(self.graph);
+        let at = Instant::now();
+        let out = f(&g.hnsw);
+        drop(g);
+        let mut owed = lock(&self.owed);
+        *owed += at.elapsed();
+        if *owed >= TUNE_SLICE {
+            std::thread::sleep(std::mem::take(&mut *owed));
+        }
+        out
+    }
+}
+
+// Tune ka waqt ho to alag thread par chalao: bade index par seconds lagte hain, tab tak indexing nahi rukni chahiye.
+// Thread sirf `slot` pakadta hai (storage nahi); `ModelDb` band ho jaye to bhi apna kaam khatam karke nikal jaata hai.
+fn retune_in_background(slot: &Arc<Slot>) {
+    let Some(target) = slot.graph.get().and_then(|g| rd(g).claim_retune()) else {
+        return;
+    };
+    let mine = Arc::clone(slot);
+    let spawned = std::thread::Builder::new()
+        .name("wisedb-ann-tune".into())
+        .spawn(move || {
+            let Some(graph) = mine.graph.get() else {
+                return;
+            };
+            let shared = Shared {
+                graph,
+                owed: Mutex::new(Duration::ZERO),
+            };
+            let ef = tune_on(&shared, target, TUNE_K, TUNE_SAMPLES, 1);
+            rd(graph).set_tuned_ef(ef);
+        });
+    // Thread na bane to purana `ef` chalta rahe; agle doubling par phir koshish.
+    *lock(&slot.tuner) = spawned.ok();
 }
 
 #[derive(Debug, Default)]
@@ -261,12 +311,13 @@ impl Indexer {
             params.ef_construction = params.ef_construction.max(m);
         }
         let mut ix = AnnIndex::new(vc, params)?;
+        let mut rows = Vec::new();
         for item in snap.scan(&prefix, &end)? {
             let (key, value) = item?;
             let v = decode_vector(&value, usize::from(vc.dim))?;
-            ix.apply(&key[prefix.len()..], Some(&v), ts)?;
+            rows.push((key[prefix.len()..].to_vec(), v));
         }
-        ix.indexed_ts = ts;
+        ix.load(rows, ts)?;
         Ok(ix)
     }
 
@@ -280,6 +331,14 @@ impl Indexer {
     pub(crate) fn clear(&self) {
         let _gate = lock(&self.trim_gate);
         wr(&self.indexes).clear();
+    }
+
+    // Is index ka chalta background tune poora hone tak ruko.
+    pub(crate) fn join_tuner(&self, id: u32) {
+        let slot = rd(&self.indexes).get(&id).cloned();
+        if let Some(t) = slot.and_then(|s| lock(&s.tuner).take()) {
+            let _ = t.join(); // panic hua ho to `ef` purana hi
+        }
     }
 
     /// Graph bana hua ho to live vectors ki ginti.
@@ -486,6 +545,8 @@ impl Indexer {
             slot.bytes.store(g.memory_bytes(), Ordering::Relaxed);
         }
         slot.drain_backlog(indexed);
+        // Data do guna ho gaya ho to `ef` dobara, alag thread par.
+        retune_in_background(&slot);
         maint.untrimmed += batch.len();
         if maint.untrimmed >= trim_every && self.trim(id, &slot, &mut maint, indexed + 1, 1)? {
             maint.untrimmed = 0;
@@ -527,5 +588,68 @@ impl Indexer {
             maint.trimmed_to = split_log_key(last, prefix_len)?.0;
         }
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schema::{HnswSettings, Metric};
+
+    // Kitni baar graph udhaar liya gaya.
+    struct Counting<'a>(&'a Hnsw, AtomicUsize);
+
+    impl Lend for Counting<'_> {
+        fn lend<R>(&self, f: impl FnOnce(&Hnsw) -> R) -> R {
+            self.1.fetch_add(1, Ordering::Relaxed);
+            f(self.0)
+        }
+    }
+
+    fn graph(rows: u32) -> AnnIndex {
+        let col = VectorColDef {
+            col: 0,
+            dim: 2,
+            metric: Metric::L2,
+            index_id: 1,
+            hnsw: Some(HnswSettings {
+                m: None,
+                ef: None,
+                recall: Some(90),
+            }),
+        };
+        let mut ix = AnnIndex::new(&col, HnswParams::default()).unwrap();
+        for i in 0..rows {
+            let v = [(i * 7919 % 10_007) as f32, (i * 104_729 % 10_009) as f32];
+            ix.apply(&i.to_be_bytes(), Some(&v), 1).unwrap();
+        }
+        ix
+    }
+
+    // Tune poora ek hi udhaar mein nahi: beech-beech mein writer lock le sake. Jawab seedhe tune jaisa.
+    #[test]
+    fn tune_borrows_the_graph_in_small_pieces() {
+        let ix = graph(5_000);
+        let counting = Counting(&ix.hnsw, AtomicUsize::new(0));
+        let ef = tune_on(&counting, 0.9, TUNE_K, TUNE_SAMPLES, 1);
+        assert_eq!(ef, ix.hnsw.tune_ef(0.9, TUNE_K, TUNE_SAMPLES));
+        // Har sample: ground truth ke 3 chunk + ids + kam se kam ek search.
+        assert!(counting.1.load(Ordering::Relaxed) >= 5 * TUNE_SAMPLES);
+    }
+
+    // Retune indexer se alag thread par chalta hai aur ek hi baar shuru hota hai.
+    #[test]
+    fn retune_runs_on_its_own_thread() {
+        let slot = Arc::new(Slot::new());
+        slot.graph.set(RwLock::new(graph(3_000))).unwrap();
+        retune_in_background(&slot);
+        let thread = lock(&slot.tuner).take().expect("tune thread");
+        assert_ne!(thread.thread().id(), std::thread::current().id());
+        thread.join().unwrap();
+        let ix = rd(slot.graph.get().unwrap());
+        assert!(ix.tuned_ef().is_some());
+        drop(ix);
+        retune_in_background(&slot); // data do guna nahi hua
+        assert!(lock(&slot.tuner).is_none());
     }
 }
