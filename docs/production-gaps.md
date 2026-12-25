@@ -79,5 +79,5 @@ Note: list ke claims code padh kar the; P0 ke teeno maine pehle verify/reproduce
 ## Suggested order
 1. P0 (ho gaya). 2. Security (TLS + auth, Raft alag port, server-generated session ids). 3. Txn throughput + Raft apply batching. 4. Storage scale. 5. Snapshot + membership. 6. Query. 7. Vector. 8. Operations.
 
-- [ ] **Hot row par row lock sirf ~253 txn/s** (`bench_locks`). Wajah ka andaaza: lockers fsync ke peechhe ek-ek karke; profile karna hai.
+- [x] **Hot row par row lock ~253 txn/s:** profile: 1 fsync per txn + release par `notify_all` (thundering herd). Ek request wali transaction ab fsync ka intezaar jawab tak taalti hai (297 -> 7,100-8,000 txn/s), har waiter ka apna condvar (Async 720 -> 3,600). Interactive (client value padh kar likhta hai) 1 commit per fsync par hi rahega: durable data dikhane ke niyam ke saath isse aage nahi ja sakte. Decision 0055. Tests: `wisedb-txn/tests/locks.rs::deferred_*`, `wisedb-exec/tests/locks.rs`.
 - [ ] **`FamilyStats::space_amp` sirf andaaza hai** (non-leveled mein base = sabse purana run).

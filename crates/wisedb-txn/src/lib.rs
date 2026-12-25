@@ -330,6 +330,7 @@ impl TxnManager {
             expiries: HashMap::new(),
             read_ts: Ts(read_ts),
             id: self.next_txn.fetch_add(1, Ordering::Relaxed),
+            barrier: None,
             held: HashSet::new(),
             pins: BTreeMap::new(),
             pinned_at: HashMap::new(),
@@ -570,6 +571,12 @@ impl TxnManager {
         self.applied.upto() >= target
     }
 
+    /// `ts` tak ke saare commits ack layak (durable) hone tak ruko; zaroorat ho to fsync khud chalao. Jo ts durable ho
+    /// chuka us par turant lautta hai. `Err` = wo commit kabhi durable nahi hoga (nateeja anjaan).
+    pub fn wait_durable_ts(&self, ts: Ts) -> TxnResult<()> {
+        self.await_durable(ts.0)
+    }
+
     /// Aakhri committed ts.
     pub fn last_committed(&self) -> Ts {
         Ts(self.durable.upto())
@@ -662,6 +669,8 @@ pub struct Txn {
     expiries: HashMap<Bytes, u64>,
     // Day 42: lock table mein meri pehchaan.
     id: u64,
+    // Decision 0055: `Some` = lock ke waqt pichhle commit ke fsync ka intezaar mat karo, uska ts yahan likh do.
+    barrier: Option<Arc<AtomicU64>>,
     // Jin keys ke row locks mere paas hain.
     held: HashSet<Bytes>,
     // Locked keys ki lock ke waqt ki committed value (Delete = row nahi thi): snapshot ke upar ki parat.
@@ -955,9 +964,20 @@ impl Txn {
         self.account(0, key.len() + WRITE_OVERHEAD)?;
         self.acquire(&key)?;
         let manager = Arc::clone(&self.manager);
-        // Pichhla commit jiski ts history mein hai, padhne layak hone tak ruko.
-        manager.await_durable(manager.shards.last_commit(&key).unwrap_or(0))?;
-        let at = manager.durable.upto().max(self.read_ts.0);
+        let last = manager.shards.last_commit(&key).unwrap_or(0);
+        match &self.barrier {
+            // Pichhla commit jiski ts history mein hai, padhne layak (durable) hone tak ruko.
+            None => manager.await_durable(last)?,
+            // Sirf uske WAL + MemTable mein pahunchne ka intezaar; durable hone ka caller ke zimme.
+            Some(barrier) => {
+                if !manager.await_applied(last) {
+                    return Err(manager.poisoned_error());
+                }
+                barrier.fetch_max(last, Ordering::SeqCst);
+            }
+        }
+        // Lock mere paas hai, to `last` ke baad is key ko koi commit nahi kar sakta.
+        let at = manager.durable.upto().max(self.read_ts.0).max(last);
         let value = manager
             .engine
             .get_at_time(&key, Ts(at), self.now)?
@@ -967,6 +987,16 @@ impl Txn {
         self.pins
             .insert(key, value.map_or(Write::Delete, Write::Put));
         Ok(())
+    }
+
+    /// Row lock ke waqt pichhle commit ke fsync ka intezaar **talo** (decision 0055): `lock_key` uski ts `barrier` mein
+    /// (max) likhta hai aur us commit ki value pin karta hai, chahe wo abhi durable na ho. `None` = wapas aam tareeka.
+    ///
+    /// **Zimmedari caller ki:** is transaction se padhi koi cheez client ko tab tak na do jab tak
+    /// [`TxnManager::wait_durable_ts`]`(barrier)` safal na ho jaye. Is transaction ka apna commit khud safe hai: uska ts
+    /// bada hai, to ack prefix rule se predecessor ke baad hi aata hai.
+    pub fn defer_lock_durability(&mut self, barrier: Option<Arc<AtomicU64>>) {
+        self.barrier = barrier;
     }
 
     /// Kya `key` is transaction ne [`Txn::lock_key`] se lock ki hai?

@@ -268,3 +268,73 @@ fn a_pipelined_script_can_lock() {
     assert!(matches!(&results[5], QueryResult::Rows { rows, .. } if rows[0][0] == Datum::Int(1)));
     assert!(!env.mgr.has_row_locks());
 }
+
+// ---- Decision 0055: ek script wali transaction pichhle fsync ke peeche lock pakad kar nahi rukti ----
+
+// Har write par fsync wala env, aur `n` ko 7 karne wala ek commit jo abhi durable NAHI (handle `wait` nahi hua).
+fn env_with_pending_write(dir: &TempDir) -> (Env, wisedb_model::ModelCommitHandle) {
+    let db = Db::open(dir.path()).unwrap();
+    let mgr = TxnManager::open(Arc::new(MvccDb::new(db))).unwrap();
+    let env = Env {
+        lang: Language::from_toml(LANG).unwrap(),
+        ex: Executor::new(ModelDb::new(Arc::clone(&mgr))),
+        mgr,
+    };
+    env.auto("kw_make kw_tbl t ( id t_int, n t_int ) kw_key ( id )");
+    env.auto("kw_put t ( id, n ) kw_rows (1, 0)");
+    let mut txn = env.ex.db().begin();
+    let schema = txn.get_table("t").unwrap().unwrap();
+    txn.upsert_row(&schema, vec![Datum::Int(1), Datum::Int(7)])
+        .unwrap();
+    let pending = txn.commit_async().unwrap();
+    assert!(env.mgr.last_committed() < pending.ts());
+    (env, pending)
+}
+
+// Script rollback par khatam hoti hai (apna koi commit nahi): tab bhi padhi hui value jawab se pehle durable ho.
+#[test]
+fn script_results_wait_for_the_commit_they_read_under_a_lock() {
+    for end in ["kw_rollback", COMMIT] {
+        let dir = TempDir::new().unwrap();
+        let (env, pending) = env_with_pending_write(&dir);
+        let ops = [BEGIN, HOLD, end]
+            .iter()
+            .map(|t| env.lang.parse(t).unwrap())
+            .collect();
+        let mut s = Session::new();
+        let (results, error) = env.ex.execute_script(&mut s, ops);
+        assert!(error.is_none(), "{error:?}");
+        match &results[1] {
+            QueryResult::Rows { rows, .. } => assert_eq!(rows[0], vec![Datum::Int(7)]),
+            other => panic!("{other:?}"),
+        }
+        assert!(env.mgr.last_committed() >= pending.ts(), "{end}");
+        pending.wait().unwrap();
+    }
+}
+
+// Script khuli transaction chhod kar lautti hai: jawab durable, aur aage ke akele statements aam tareeke se rukte hain.
+#[test]
+fn a_transaction_left_open_by_a_script_stops_deferring() {
+    let dir = TempDir::new().unwrap();
+    let (env, pending) = env_with_pending_write(&dir);
+    env.auto("kw_put t ( id, n ) kw_rows (2, 0)");
+    let mut s = Session::new();
+    let ops = vec![
+        env.lang.parse(BEGIN).unwrap(),
+        env.lang.parse(HOLD).unwrap(),
+    ];
+    let (_, error) = env.ex.execute_script(&mut s, ops);
+    assert!(error.is_none(), "{error:?}");
+    assert!(env.mgr.last_committed() >= pending.ts());
+    pending.wait().unwrap();
+    let mut txn = env.ex.db().begin();
+    let schema = txn.get_table("t").unwrap().unwrap();
+    txn.upsert_row(&schema, vec![Datum::Int(2), Datum::Int(9)])
+        .unwrap();
+    let later = txn.commit_async().unwrap();
+    let seen = env.ints(&mut s, "kw_hold n kw_from t kw_when id == 2");
+    assert_eq!(seen, vec![9]);
+    assert!(env.mgr.last_committed() >= later.ts());
+    later.wait().unwrap();
+}

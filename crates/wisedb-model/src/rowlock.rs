@@ -5,6 +5,9 @@
 //!
 //! Wide-column yahan nahi: uski row kai cell keys hai, aur naya cell lock se bahar reh jaata.
 
+use std::sync::atomic::AtomicU64;
+use std::sync::Arc;
+
 use serde_json::Value;
 
 use crate::ann::ModelTxn;
@@ -30,6 +33,11 @@ impl ModelTxn {
     /// Raw key ka row lock (dekho `Txn::lock_key`). Executor auto-commit statement dobara chalate waqt use karta hai.
     pub fn lock_key(&mut self, key: &[u8]) -> Result<()> {
         Ok(self.txn.lock_key(key)?)
+    }
+
+    /// Lock ke waqt fsync ka intezaar talo (dekho [`wisedb_txn::Txn::defer_lock_durability`], shart wahi).
+    pub fn defer_lock_durability(&mut self, barrier: Option<Arc<AtomicU64>>) {
+        self.txn.defer_lock_durability(barrier);
     }
 
     /// Kya koi row lock mere paas hai?

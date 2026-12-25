@@ -6,6 +6,7 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -55,6 +56,10 @@ struct Pipeline {
     last: Ts,
     // Abhi chal raha statement.
     statement: usize,
+    // Row locks ne jin commits ka fsync taala (decision 0055): jawab dene se pehle yahan tak durable hona zaroori.
+    barrier: Arc<AtomicU64>,
+    // Pehla statement jisne aisi (abhi na-durable ho sakti) value padhi.
+    unstable_from: Option<usize>,
 }
 
 /// Lazy rows ka stream: `(resume_key, row)`.
@@ -214,12 +219,18 @@ impl Executor {
             // Ts(0) = abhi koi pipelined commit nahi.
             last: Ts(0),
             statement: 0,
+            barrier: Arc::new(AtomicU64::new(0)),
+            unstable_from: None,
         };
         let mut results = Vec::with_capacity(ops.len());
         let mut failed = None;
         for (n, op) in ops.into_iter().enumerate() {
             pipeline.statement = n;
-            match self.execute_in(session, op, Some(&mut pipeline)) {
+            let outcome = self.execute_in(session, op, Some(&mut pipeline));
+            if pipeline.barrier.load(Ordering::SeqCst) > 0 {
+                pipeline.unstable_from.get_or_insert(n);
+            }
+            match outcome {
                 Ok(r) => results.push(r),
                 Err(e) => {
                     failed = Some(e);
@@ -229,11 +240,31 @@ impl Executor {
         }
         // Error ke baad bhi: pehle ke commits ho chuke hain, unka intezaar zaroori. Pehla wait-fail baaki error se upar
         // (wo statement pehle aata hai), aur uske nateeje se aage kuch nahi lautate.
+        let mut broken = None;
         for (n, commit) in pipeline.commits {
             if let Err(e) = commit.wait() {
-                results.truncate(n);
-                return (results, Some(e));
+                broken = Some((n, e));
+                break;
             }
+        }
+        // Lock ke waqt jo fsync taala tha wo yahan poora: iske bina koi padhi hui value client tak nahi jaati, chahe
+        // script rollback / error / khuli transaction par khatam hui ho.
+        let need = Ts(pipeline.barrier.load(Ordering::SeqCst));
+        let barrier_failed = self.db.manager().wait_durable_ts(need).err();
+        if let (Some(e), Some(from)) = (barrier_failed, pipeline.unstable_from) {
+            // Khuli txn ke pins na-durable values hain: use bhi girao.
+            session.abort_transaction();
+            if broken.as_ref().is_none_or(|(n, _)| from < *n) {
+                broken = Some((from, e.into()));
+            }
+        }
+        // Script ke baad khuli reh gayi txn: agle (akele) statements aam tareeke se rukein.
+        if let Some(txn) = session.txn.as_mut() {
+            txn.defer_lock_durability(None);
+        }
+        if let Some((n, e)) = broken {
+            results.truncate(n);
+            return (results, Some(e));
         }
         (results, failed)
     }
@@ -319,6 +350,9 @@ impl Executor {
                     return Ok(out);
                 }
                 if let Some(txn) = session.txn.as_mut() {
+                    if let Some(p) = &pipeline {
+                        txn.defer_lock_durability(Some(Arc::clone(&p.barrier)));
+                    }
                     let mut work = self.work_mem(limits.work_mem);
                     txn.set_deadline(limits.deadline);
                     txn.set_max_write_bytes(limits.max_txn_bytes);
@@ -353,6 +387,9 @@ impl Executor {
                 loop {
                     // Auto-commit: error par txn drop = rollback.
                     let mut txn = self.begin(pipeline.as_deref_mut());
+                    if let Some(p) = &pipeline {
+                        txn.defer_lock_durability(Some(Arc::clone(&p.barrier)));
+                    }
                     txn.set_deadline(limits.deadline);
                     txn.set_max_write_bytes(limits.max_txn_bytes);
                     for key in &prelock {

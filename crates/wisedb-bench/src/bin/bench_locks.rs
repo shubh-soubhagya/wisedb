@@ -1,5 +1,6 @@
 //! Day 42 benchmark: ek hot counter row, 64 threads: optimistic read-modify-write (conflict par retry) vs row lock.
-//! `cargo run --release -p wisedb-bench --bin bench_locks`. Numbers machine par nirbhar hain.
+//! Lock ke do aur roop (decision 0055): poori transaction ek hi request/script mein, aur session `Async`.
+//! `cargo run --release -p wisedb-bench --bin bench_locks` (`-- locks` = dheema optimistic chhodo).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -8,6 +9,7 @@ use std::time::Instant;
 use tempfile::TempDir;
 use wisedb_exec::{ErrKind, Executor, QueryResult, Session};
 use wisedb_lang::{Language, Op};
+use wisedb_model::Durability;
 use wisedb_model::{Datum, ModelDb};
 use wisedb_storage::MvccDb;
 use wisedb_txn::TxnManager;
@@ -42,8 +44,22 @@ fn rmw(
     }
 }
 
+// Ek mode kaise chalta hai.
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    // Bina lock, conflict par retry.
+    Optimistic,
+    // Lock, har statement alag (client beech mein value dekhta hai).
+    Locked,
+    // Lock, chaaron statement ek hi script mein (jawab aakhir mein).
+    Script,
+    // `Locked`, session ki durability `Async`.
+    Async,
+}
+
 // Ek mode chalao aur line chhapo.
-fn run(name: &str, locked: bool) -> Result<(), Failure> {
+fn run(name: &str, mode: Mode) -> Result<(), Failure> {
+    let locked = mode != Mode::Optimistic;
     let dir = TempDir::new()?;
     let mgr = TxnManager::open(Arc::new(MvccDb::open(dir.path())?))?;
     let lang = Language::from_toml(include_str!("../../../../lang/test.lang.toml"))?;
@@ -59,6 +75,13 @@ fn run(name: &str, locked: bool) -> Result<(), Failure> {
     let hold = lang.parse("kw_hold n kw_from t kw_when id == 1")?;
     let get = lang.parse("kw_get n kw_from t kw_when id == 1")?;
     let begin = lang.parse("kw_begin")?;
+    // Script literal hi likh sakta hai (padhi value se jod nahi), to yahan sirf throughput naapte hain.
+    let script = [
+        begin.clone(),
+        hold.clone(),
+        lang.parse("kw_chg t kw_set n == 1 kw_when id == 1")?,
+        Op::Commit,
+    ];
     let retries = AtomicU64::new(0);
     let started = Instant::now();
     std::thread::scope(|scope| -> Result<(), Failure> {
@@ -66,7 +89,16 @@ fn run(name: &str, locked: bool) -> Result<(), Failure> {
             .map(|_| {
                 scope.spawn(|| -> Result<(), Failure> {
                     let mut s = Session::new();
+                    if mode == Mode::Async {
+                        s.durability = Some(Durability::Async);
+                    }
                     for _ in 0..PER_THREAD {
+                        if mode == Mode::Script {
+                            if let (_, Some(e)) = ex.execute_script(&mut s, script.to_vec()) {
+                                return Err(e.into());
+                            }
+                            continue;
+                        }
                         let read = if locked { &hold } else { &get };
                         while !rmw(&ex, &mut s, &begin, read, &lang)? {
                             retries.fetch_add(1, Ordering::Relaxed);
@@ -83,23 +115,33 @@ fn run(name: &str, locked: bool) -> Result<(), Failure> {
     })?;
     let secs = started.elapsed().as_secs_f64();
     let total = THREADS * PER_THREAD;
+    let want = if mode == Mode::Script {
+        1
+    } else {
+        total as i64
+    };
     match ex.execute(&mut Session::new(), get.clone())? {
-        QueryResult::Rows { rows, .. } if rows == vec![vec![Datum::Int(total as i64)]] => {}
+        QueryResult::Rows { rows, .. } if rows == vec![vec![Datum::Int(want)]] => {}
         other => return Err(format!("galat jod: {other:?}").into()),
     }
     println!(
-        "| {name} | {total} | {:.0} | {} | {} |",
+        "| {name} | {total} | {:.0} | {} | {} | {:.2} |",
         total as f64 / secs,
         mgr.stats().conflicts,
-        retries.load(Ordering::Relaxed)
+        retries.load(Ordering::Relaxed),
+        mgr.engine().inner().metrics().group_syncs as f64 / total as f64
     );
     Ok(())
 }
 
 fn main() -> Result<(), Failure> {
-    println!("| mode ({THREADS} threads, 1 hot row) | increments | txn/s | conflicts | retries |");
-    println!("|---|---|---|---|---|");
-    run("optimistic (retry)", false)?;
-    run("row lock", true)?;
+    println!("| mode ({THREADS} threads, 1 hot row) | increments | txn/s | conflicts | retries | fsync/txn |");
+    println!("|---|---|---|---|---|---|");
+    if !std::env::args().any(|a| a == "locks") {
+        run("optimistic (retry)", Mode::Optimistic)?;
+    }
+    run("row lock", Mode::Locked)?;
+    run("row lock, ek script", Mode::Script)?;
+    run("row lock, Async", Mode::Async)?;
     Ok(())
 }

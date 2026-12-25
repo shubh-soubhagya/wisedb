@@ -5,7 +5,7 @@
 ## Faisle
 
 1. **`Op::LockRows`** (`{{KW_LOCK_ROWS}}`): sirf khuli transaction mein. Matching rows lock karta hai aur unki **abhi ki** committed values lautata hai. Relational aur document; wide-column mana (row = kai cell keys, naya cell lock se bahar reh jaata).
-2. **Lock table conflict history ke 64 shards mein** (`locks.rs`): key -> owner + FIFO queue. Commit ka "kisi aur ka lock hai?" + conflict check + record ek hi shard lock mein, to beech mein koi naya lock nahi ghus sakta. Lock transaction ke khatam hone tak (commit: WAL append + register ke baad; fsync se pehle chhoot sakta hai, agla locker `await_durable` se wahi fsync chalata hai).
+2. **Lock table conflict history ke 64 shards mein** (`locks.rs`): key -> owner + FIFO queue. Commit ka "kisi aur ka lock hai?" + conflict check + record ek hi shard lock mein, to beech mein koi naya lock nahi ghus sakta. Lock transaction ke khatam hone tak (commit: WAL append + register ke baad; fsync se pehle chhoot sakta hai, agla locker `await_durable` se wahi fsync chalata hai; ek request wali transaction ye intezaar jawab tak taalti hai, dekho 0055).
 3. **Locked key ka apna read ts.** Lock milne par pichhle commit ke durable hone tak ruko, value `at` ts par padh kar pin karo. Aage ke `get`/`scan` pinned value dete hain; conflict check us key par `at` se hota hai, `read_ts` se nahi. Baaki keys par Snapshot Isolation pehle jaisa. Locked row likhte waqt uske index / unique / vector keys bhi lock + pin hote hain.
 4. **Optimistic writer** (bina lock) commit par, locked key mile to, usi line mein rukta hai (blind merge aur LWW tables bhi, warna maalik ka likha unka kaam mita deta). Phir aam conflict check:
    - blind merge / LWW: conflict nahi.

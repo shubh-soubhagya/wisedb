@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -24,8 +24,8 @@ pub(crate) const DEFAULT_LOCK_WAIT: Duration = Duration::from_secs(5);
 pub(crate) struct LockEntry {
     /// Abhi ka maalik (txn id).
     pub(crate) owner: u64,
-    // Line mein khade txns, aane ke order mein.
-    queue: VecDeque<u64>,
+    // Line mein khade txns, aane ke order mein, har ek ka apna condvar: lock chhootne par sirf agla jaagta hai.
+    queue: VecDeque<(u64, Arc<Condvar>)>,
 }
 
 /// Row locks ke counters ki tasveer.
@@ -49,6 +49,8 @@ struct Waiting {
     weight: usize,
     // Detector ne ise victim chuna: jaag kar abort ho.
     doomed: Arc<AtomicBool>,
+    // Isi waiter ko jagane ka condvar (key ke shard Mutex ke saath).
+    wake: Arc<Condvar>,
 }
 
 /// Locks ka shard se bahar wala hissa.
@@ -62,6 +64,9 @@ pub(crate) struct Locks {
     total_waits: AtomicU64,
     deadlocks: AtomicU64,
     timeouts: AtomicU64,
+    // Sirf tests: waiters kul kitni baar jaage (thundering herd pakadne ke liye).
+    #[cfg(test)]
+    wakeups: AtomicU64,
 }
 
 impl Default for Locks {
@@ -73,6 +78,8 @@ impl Default for Locks {
             total_waits: AtomicU64::new(0),
             deadlocks: AtomicU64::new(0),
             timeouts: AtomicU64::new(0),
+            #[cfg(test)]
+            wakeups: AtomicU64::new(0),
         }
     }
 }
@@ -117,6 +124,7 @@ impl Locks {
             }
         }
         let doomed = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new(Condvar::new());
         {
             // `waits` pakad kar line mein lagna + cycle dhoondhna: do waiters ek saath cycle banakar ek doosre ko
             // miss nahi kar sakte.
@@ -129,7 +137,7 @@ impl Locks {
                         insert(shards, &mut shard.locks, key, txn);
                         return Ok(true);
                     }
-                    Some(entry) => entry.queue.push_back(txn),
+                    Some(entry) => entry.queue.push_back((txn, Arc::clone(&wake))),
                 }
             }
             waits.insert(
@@ -138,13 +146,14 @@ impl Locks {
                     key: key.clone(),
                     weight,
                     doomed: Arc::clone(&doomed),
+                    wake: Arc::clone(&wake),
                 },
             );
             self.break_cycle(shards, &waits, txn);
         }
         self.total_waits.fetch_add(1, Ordering::SeqCst);
         self.waiting.fetch_add(1, Ordering::SeqCst);
-        let result = self.wait(shards, at, txn, key, &doomed, deadline);
+        let result = self.wait(shards, txn, key, &doomed, &wake, deadline);
         self.waiting.fetch_sub(1, Ordering::SeqCst);
         // Jaagne ke baad graph se hato (mila ho ya na mila ho).
         lock(&self.waits).remove(&txn);
@@ -193,7 +202,7 @@ impl Locks {
             let at = shards.index_of(&node.key);
             // Shard lock lekar notify: victim ke "doomed dekho, phir so jao" ke beech wakeup na khoye.
             let _shard = shards.shard(at);
-            shards.released(at).notify_all();
+            node.wake.notify_one();
         }
     }
 
@@ -201,16 +210,16 @@ impl Locks {
     fn wait(
         &self,
         shards: &Shards,
-        at: usize,
         txn: u64,
         key: &Bytes,
         doomed: &AtomicBool,
+        wake: &Condvar,
         deadline: Option<Instant>,
     ) -> TxnResult<bool> {
         let limit = Duration::from_micros(self.wait_us.load(Ordering::SeqCst));
         // `None` = itna lamba ki `Instant` mein na aaye (yaani koi seema nahi).
         let until = Instant::now().checked_add(limit);
-        let mut shard = shards.shard(at);
+        let mut shard = shards.shard(shards.index_of(key));
         loop {
             let now = Instant::now();
             let gave_up = if doomed.load(Ordering::SeqCst) {
@@ -230,23 +239,23 @@ impl Locks {
                 // Line se hato; isi beech lock mil gaya ho to aage de do.
                 if shard.locks.get(key).is_some_and(|e| e.owner == txn) {
                     pass_on(shards, &mut shard.locks, key);
-                    shards.released(at).notify_all();
                 } else if let Some(entry) = shard.locks.get_mut(key) {
-                    entry.queue.retain(|&t| t != txn);
+                    entry.queue.retain(|(t, _)| *t != txn);
                 }
                 return Err(error);
             }
             // Dono deadlines mein jo pehle: utni hi neend.
             let next = [deadline, until].into_iter().flatten().min();
-            let cv = shards.released(at);
             shard = match next {
                 Some(next) => {
-                    cv.wait_timeout(shard, next.saturating_duration_since(now))
+                    wake.wait_timeout(shard, next.saturating_duration_since(now))
                         .unwrap_or_else(PoisonError::into_inner)
                         .0
                 }
-                None => cv.wait(shard).unwrap_or_else(PoisonError::into_inner),
+                None => wake.wait(shard).unwrap_or_else(PoisonError::into_inner),
             };
+            #[cfg(test)]
+            self.wakeups.fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -257,7 +266,6 @@ impl Locks {
             let mut shard = shards.shard(at);
             if shard.locks.get(key).is_some_and(|e| e.owner == txn) {
                 pass_on(shards, &mut shard.locks, key);
-                shards.released(at).notify_all();
             }
         }
     }
@@ -273,13 +281,17 @@ fn insert(shards: &Shards, locks: &mut HashMap<Bytes, LockEntry>, key: &Bytes, o
     locks.insert(key.clone(), entry);
 }
 
-// Maalik gaya: line ka pehla naya maalik, line khaali ho to entry hi hatao.
+// Maalik gaya: line ka pehla naya maalik (sirf wahi jagaaya jaata hai), line khaali ho to entry hi hatao. Caller shard
+// lock pakde hai, isliye "maalik bana?" dekh kar sone wale waiter ka wakeup kho nahi sakta.
 fn pass_on(shards: &Shards, locks: &mut HashMap<Bytes, LockEntry>, key: &Bytes) {
     let Some(entry) = locks.get_mut(key) else {
         return;
     };
     match entry.queue.pop_front() {
-        Some(next) => entry.owner = next,
+        Some((next, wake)) => {
+            entry.owner = next;
+            wake.notify_one();
+        }
         None => {
             locks.remove(key);
             shards.locked_keys.fetch_sub(1, Ordering::SeqCst);
@@ -307,9 +319,40 @@ mod tests {
                 key: key.clone(),
                 weight: 0,
                 doomed: Arc::clone(&doomed),
+                wake: Arc::new(Condvar::new()),
             },
         )]);
         locks.break_cycle(&shards, &waits, 7);
         assert!(!doomed.load(Ordering::SeqCst));
+    }
+
+    // Ek lock ke peeche N waiters: har chhootne par sirf agla jaage. Sabko jagane par ~N*N/2 wakeups hote the.
+    #[test]
+    fn releasing_a_lock_wakes_only_the_next_waiter() {
+        const WAITERS: u64 = 16;
+        let shards = Shards::new();
+        let locks = Locks::default();
+        locks.set_wait(Duration::from_secs(30));
+        let key = Bytes::from_static(b"hot");
+        let held = HashSet::from([key.clone()]);
+        assert!(locks.acquire(&shards, 1, &key, 0, None).unwrap());
+        std::thread::scope(|s| {
+            for txn in 2..2 + WAITERS {
+                let (shards, locks, key, held) = (&shards, &locks, &key, &held);
+                s.spawn(move || {
+                    assert!(locks.acquire(shards, txn, key, 0, None).unwrap());
+                    Locks::release(shards, txn, held);
+                });
+            }
+            let end = Instant::now() + Duration::from_secs(20);
+            while locks.stats().waiting != WAITERS {
+                assert!(Instant::now() < end, "{:?}", locks.stats());
+                std::thread::yield_now();
+            }
+            Locks::release(&shards, 1, &held);
+        });
+        // Har waiter ek baar; kuch spurious wakeups ki chhoot.
+        let wakeups = locks.wakeups.load(Ordering::SeqCst);
+        assert!(wakeups <= 2 * WAITERS, "{wakeups} wakeups");
     }
 }

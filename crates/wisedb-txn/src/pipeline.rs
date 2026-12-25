@@ -6,8 +6,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{
-    Condvar, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
-    TryLockError,
+    Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError,
 };
 
 use bytes::Bytes;
@@ -160,8 +159,6 @@ pub(crate) struct Shards {
     shards: Box<[Mutex<Shard>]>,
     // Key -> shard ka hash.
     hasher: RandomState,
-    // Har shard ka condvar: us shard ka koi row lock chhoota (ya koi waiter victim bana).
-    released: Box<[Condvar]>,
     // Abhi kitni keys locked hain (saare shards). Optimistic raasta 64 mutex lene ke bajaye ise padhta hai.
     pub(crate) locked_keys: AtomicUsize,
     // Round-robin: jin shards par naye commit nahi aate unki history bhi dheere-dheere saaf ho.
@@ -173,7 +170,6 @@ impl Shards {
         Self {
             shards: (0..SHARDS).map(|_| Mutex::default()).collect(),
             hasher: RandomState::new(),
-            released: (0..SHARDS).map(|_| Condvar::new()).collect(),
             locked_keys: AtomicUsize::new(0),
             next_prune: AtomicUsize::new(0),
         }
@@ -187,11 +183,6 @@ impl Shards {
     /// Ek shard lock karo (row lock ke kaam ke liye; contention metric commit ka hi rehta hai).
     pub(crate) fn shard(&self, index: usize) -> MutexGuard<'_, Shard> {
         lock(&self.shards[index])
-    }
-
-    /// Shard `index` ke row-lock waiters ka condvar.
-    pub(crate) fn released(&self, index: usize) -> &Condvar {
-        &self.released[index]
     }
 
     /// Kisi shard mein koi row lock hai?
