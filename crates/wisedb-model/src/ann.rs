@@ -393,7 +393,7 @@ impl ModelDb {
     }
 
     /// **Sirf tests:** checkpoint ke in kadmon par hook chalta hai (`"graph"` = badalne wala hissa likha, `"written"` =
-    /// tmp file poori, rename baaki). `Err` = wahin crash jaisa: tmp file padi rehti hai. Stable API nahi.
+    /// tmp file poori, rename baaki) aur cleanup ke `"rebuilt"` (naya graph bana, barabari aur swap baaki). `Err` = wahin crash jaisa: tmp file padi rehti hai. Stable API nahi.
     #[doc(hidden)]
     pub fn set_ann_checkpoint_hook(&self, hook: Option<crate::indexer::CheckpointHook>) {
         self.indexer.set_hook(hook);
