@@ -1074,3 +1074,51 @@ async fn merges_converge_to_the_same_sum_on_every_node() {
         }
     }
 }
+
+// Day 54: partial update Raft se jaata hai aur har node par wahi document banta hai.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn partial_updates_give_the_same_document_on_every_node() {
+    let c = start(3).await;
+    let r = exec(
+        &c,
+        0,
+        "",
+        r#"kw_make kw_doc d; kw_put d ( id, doc ) kw_rows (1, '{"a":{"b":1},"tags":["x"]}');"#,
+    )
+    .await;
+    assert!(r.error.is_empty(), "{}", r.error);
+    // follower (node 2) se bhejo: write hai, to leader par jaana chahiye
+    let r = exec(
+        &c,
+        2,
+        "",
+        "kw_chg d kw_set a.c == 'pune', tags kw_push 'y', n kw_add 5 kw_when id == 1;",
+    )
+    .await;
+    assert!(r.error.is_empty(), "{}", r.error);
+    let end = Instant::now() + Duration::from_secs(30);
+    for addr in &c.addrs {
+        loop {
+            // Eventual read: isi node ka apna data.
+            let session = open_session_on(&c, addr).await;
+            let mut client = connect(addr, c.ca_pem.as_deref()).await;
+            let resp = client
+                .execute(with_token(
+                    &c,
+                    ExecuteRequest {
+                        session_id: session,
+                        text: "kw_level lv_eventual; kw_get id kw_from d kw_when a.c == 'pune' kw_and tags kw_has 'y' kw_and n == 5 kw_and a.b == 1;".into(),
+                        ..Default::default()
+                    },
+                ))
+                .await
+                .unwrap()
+                .into_inner();
+            if rows(&resp) == 1 {
+                break;
+            }
+            assert!(Instant::now() < end, "{addr}: {}", resp.error);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+}

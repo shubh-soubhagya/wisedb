@@ -18,6 +18,8 @@ statement_end = "{{STMT_END}}"      # jaise ";" ya "\n" (newline)
 # star = "{{STAR}}"                 # optional: "saare columns" ka symbol/word
 # param = "{{PARAM}}"             # optional: prepared statement mein value ki jagah (jaise "?")
 
+path_sep = "{{PATH_SEP}}"           # nested JSON path: address {{PATH_SEP}} city (jaise "."); array: tags[0]
+
 [operators]
 eq = "{{OP_EQ}}"
 lt = "{{OP_LT}}"
@@ -33,6 +35,8 @@ append = "{{KW_SET_APPEND}}"        # JSON array mein unique add
 le = "{{OP_LE}}"                    # chhota ya barabar
 ge = "{{OP_GE}}"                    # bada ya barabar
 between = "{{KW_BETWEEN}}"          # use: <col> {{KW_BETWEEN}} a {{OP_AND}} b
+contains = "{{OP_CONTAINS}}"        # use: <path> {{OP_CONTAINS}} value   (JSON array mein value hai)
+exists = "{{OP_EXISTS}}"            # use: <path> {{OP_EXISTS}}           (path maujood hai)
 
 # ORDER BY aur index columns ki disha: <col> {{KW_ASC}} / <col> {{KW_DESC}} (kuch na likho to ascending)
 [ordering]

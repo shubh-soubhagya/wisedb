@@ -224,6 +224,19 @@ Docs intent ke hisaab se folders mein baante gaye hain. Index: [docs/README.md](
 | [crates/wisedb-storage/src/leveled_tests.rs](crates/wisedb-storage/src/leveled_tests.rs) | Leveled compaction, tombstone/merge safety, model tests. | Test. |
 | [docs/daily-log/day-47-48-leveled-compaction.md](docs/daily-log/day-47-48-leveled-compaction.md) | Day 47-48 record. | Roz ka record. |
 | [docs/decisions/0041-leveled-compaction.md](docs/decisions/0041-leveled-compaction.md) | Leveled compaction faisle. | Docs. |
+| [crates/wisedb-model/src/json_path.rs](crates/wisedb-model/src/json_path.rs) | `JsonPath`: resolve, write slot, depth check. | Code. |
+| [crates/wisedb-lang/tests/paths.rs](crates/wisedb-lang/tests/paths.rs) | Path syntax aur `Op` encoding tests. | Test. |
+| [crates/wisedb-exec/tests/paths.rs](crates/wisedb-exec/tests/paths.rs) | Nested filter, update, lock, model tests. | Test. |
+| [crates/wisedb-bench/src/bin/bench_json.rs](crates/wisedb-bench/src/bin/bench_json.rs) | Nested filter / partial update benchmark. | Bench. |
+| [docs/daily-log/day-54-json-paths.md](docs/daily-log/day-54-json-paths.md) | Day 54 record. | Roz ka record. |
+| [docs/decisions/0044-json-paths.md](docs/decisions/0044-json-paths.md) | JSON path faisle. | Docs. |
+| [crates/wisedb-storage/src/family.rs](crates/wisedb-storage/src/family.rs) | `CompactionStrategy`, `FamilyStats`, key prefix -> family routing. | Code. |
+| [crates/wisedb-storage/src/family_tests.rs](crates/wisedb-storage/src/family_tests.rs) | Column family, size-tiered / TWCS aur model tests. | Test. |
+| [crates/wisedb-model/src/family.rs](crates/wisedb-model/src/family.rs) | Table -> column family entry. | Code. |
+| [crates/wisedb-model/tests/families.rs](crates/wisedb-model/tests/families.rs) | Table family create / restore / abort tests. | Test. |
+| [crates/wisedb-bench/src/bin/bench_families.rs](crates/wisedb-bench/src/bin/bench_families.rs) | Teeno strategies ka write amp aur read latency. | Bench. |
+| [docs/daily-log/day-49-50-column-families.md](docs/daily-log/day-49-50-column-families.md) | Day 49-50 record. | Roz ka record. |
+| [docs/decisions/0043-column-families.md](docs/decisions/0043-column-families.md) | Column families faisle. | Docs. |
 | [docs/daily-log/day-43-streaming-cursors.md](docs/daily-log/day-43-streaming-cursors.md) | Day 43 record. | Roz ka record. |
 | [docs/decisions/0029-streaming-cursors.md](docs/decisions/0029-streaming-cursors.md) | Streaming/cursor faisle. | Docs. |
 | [crates/wisedb-exec/src/stream.rs](crates/wisedb-exec/src/stream.rs) | `execute_stream` aur `Cursor`. | Bade nateeje chunks mein. |
