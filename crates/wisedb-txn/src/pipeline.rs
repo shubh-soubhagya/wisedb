@@ -159,6 +159,8 @@ pub(crate) struct Shards {
     hasher: RandomState,
     // Har shard ka condvar: us shard ka koi row lock chhoota (ya koi waiter victim bana).
     released: Box<[Condvar]>,
+    // Abhi kitni keys locked hain (saare shards). Optimistic raasta 64 mutex lene ke bajaye ise padhta hai.
+    pub(crate) locked_keys: AtomicUsize,
     // Round-robin: jin shards par naye commit nahi aate unki history bhi dheere-dheere saaf ho.
     next_prune: AtomicUsize,
 }
@@ -169,6 +171,7 @@ impl Shards {
             shards: (0..SHARDS).map(|_| Mutex::default()).collect(),
             hasher: RandomState::new(),
             released: (0..SHARDS).map(|_| Condvar::new()).collect(),
+            locked_keys: AtomicUsize::new(0),
             next_prune: AtomicUsize::new(0),
         }
     }
@@ -190,7 +193,7 @@ impl Shards {
 
     /// Kisi shard mein koi row lock hai?
     pub(crate) fn any_locked(&self) -> bool {
-        self.shards.iter().any(|m| !lock(m).locks.is_empty())
+        self.locked_keys.load(Ordering::SeqCst) != 0
     }
 
     /// `key` ka aakhri commit ts, agar history mein hai.

@@ -109,13 +109,7 @@ impl Locks {
             let mut shard = shards.shard(at);
             match shard.locks.get(key) {
                 None => {
-                    shard.locks.insert(
-                        key.clone(),
-                        LockEntry {
-                            owner: txn,
-                            queue: VecDeque::new(),
-                        },
-                    );
+                    insert(shards, &mut shard.locks, key, txn);
                     return Ok(true);
                 }
                 Some(entry) if entry.owner == txn => return Ok(false),
@@ -132,13 +126,7 @@ impl Locks {
                 match shard.locks.get_mut(key) {
                     // Beech mein chhoot gaya.
                     None => {
-                        shard.locks.insert(
-                            key.clone(),
-                            LockEntry {
-                                owner: txn,
-                                queue: VecDeque::new(),
-                            },
-                        );
+                        insert(shards, &mut shard.locks, key, txn);
                         return Ok(true);
                     }
                     Some(entry) => entry.queue.push_back(txn),
@@ -236,7 +224,7 @@ impl Locks {
             if let Some(error) = gave_up {
                 // Line se hato; isi beech lock mil gaya ho to aage de do.
                 if shard.locks.get(key).is_some_and(|e| e.owner == txn) {
-                    pass_on(&mut shard.locks, key);
+                    pass_on(shards, &mut shard.locks, key);
                     shards.released(at).notify_all();
                 } else if let Some(entry) = shard.locks.get_mut(key) {
                     entry.queue.retain(|&t| t != txn);
@@ -263,15 +251,25 @@ impl Locks {
             let at = shards.index_of(key);
             let mut shard = shards.shard(at);
             if shard.locks.get(key).is_some_and(|e| e.owner == txn) {
-                pass_on(&mut shard.locks, key);
+                pass_on(shards, &mut shard.locks, key);
                 shards.released(at).notify_all();
             }
         }
     }
 }
 
+// Free key ka naya lock. Caller shard lock pakde hai.
+fn insert(shards: &Shards, locks: &mut HashMap<Bytes, LockEntry>, key: &Bytes, owner: u64) {
+    shards.locked_keys.fetch_add(1, Ordering::SeqCst);
+    let entry = LockEntry {
+        owner,
+        queue: VecDeque::new(),
+    };
+    locks.insert(key.clone(), entry);
+}
+
 // Maalik gaya: line ka pehla naya maalik, line khaali ho to entry hi hatao.
-fn pass_on(locks: &mut HashMap<Bytes, LockEntry>, key: &Bytes) {
+fn pass_on(shards: &Shards, locks: &mut HashMap<Bytes, LockEntry>, key: &Bytes) {
     let Some(entry) = locks.get_mut(key) else {
         return;
     };
@@ -279,6 +277,7 @@ fn pass_on(locks: &mut HashMap<Bytes, LockEntry>, key: &Bytes) {
         Some(next) => entry.owner = next,
         None => {
             locks.remove(key);
+            shards.locked_keys.fetch_sub(1, Ordering::SeqCst);
         }
     }
 }
