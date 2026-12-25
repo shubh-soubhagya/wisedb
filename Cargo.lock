@@ -2349,6 +2349,7 @@ name = "wisedb-bench"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "serde_json",
  "tempfile",
  "tokio",
  "wisedb-exec",

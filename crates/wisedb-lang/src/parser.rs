@@ -6,13 +6,15 @@
 use std::collections::HashMap;
 
 use wisedb_model::{
-    ColType, ColumnDef, CompactionStrategy, ConflictMode, Datum, Durability, MergeKind,
+    ColType, ColumnDef, CompactionStrategy, ConflictMode, Datum, Durability, JsonPath, PathSeg,
 };
 
 use crate::error::{LangError, Result};
 use crate::language::{Command, Language, OpKind};
 use crate::lexer::{Spanned, Tok};
-use crate::op::{CmpOp, Consistency, Expr, IndexKind, KeySpec, Op, OrderKey, Projection};
+use crate::op::{
+    CmpOp, Consistency, Expr, IndexKind, KeySpec, Op, OrderKey, PathAssign, PathColumn, Projection,
+};
 use crate::pattern::{Node, SlotKind};
 use crate::prepared::{Prepared, PreparedStmt};
 
@@ -28,7 +30,7 @@ enum Value {
     Vector(Vec<f32>),
     Int(i64),
     Projection(Projection),
-    Assignments(Vec<(String, Option<MergeKind>, Datum)>),
+    Assignments(Vec<PathAssign>),
     Level(Consistency),
     Durability(Durability),
     Compaction(CompactionStrategy),
@@ -125,6 +127,108 @@ impl Language {
             Some(Tok::Word(w)) => cur.fail(format!("naam (`{w}` language ka reserved word hai)")),
             _ => cur.fail("naam"),
         }
+    }
+
+    // Path: `naam (<sep> naam | [int])*`. Path hamesha likha hua hota hai, param nahi: index chunna aur planning usi
+    // par tiki hai (aur user input se column / field chunna injection jaisa hota).
+    fn path(&self, cur: &mut Cur<'_>) -> M<JsonPath> {
+        self.no_param_in_path(cur)?;
+        let mut segs = vec![PathSeg::Key(self.ident(cur)?)];
+        loop {
+            if self
+                .path_sep
+                .as_ref()
+                .is_some_and(|sep| cur.peek().is_some_and(|t| self.tok_eq(t, sep)))
+            {
+                cur.pos += 1;
+                self.no_param_in_path(cur)?;
+                // separator ke baad koi bhi shabd key hai (reserved bhi): yahan keyword ka matlab ban hi nahi sakta
+                match cur.peek() {
+                    Some(Tok::Word(w)) => {
+                        cur.pos += 1;
+                        segs.push(PathSeg::Key(w.clone()));
+                    }
+                    _ => return cur.fail("path ka agla naam"),
+                }
+            } else if matches!(cur.peek(), Some(Tok::Sym(s)) if s == "[") {
+                cur.pos += 1;
+                self.no_param_in_path(cur)?;
+                let index = match cur.peek() {
+                    Some(Tok::Int(i)) => usize::try_from(*i).ok(),
+                    _ => None,
+                };
+                let Some(index) = index else {
+                    return cur.fail("array index (0 ya bada number)");
+                };
+                cur.pos += 1;
+                self.expect_seq(cur, &[Tok::Sym("]".into())])?;
+                segs.push(PathSeg::Index(index));
+            } else {
+                return Ok(JsonPath { segs });
+            }
+            if segs.len() > JsonPath::MAX_SEGMENTS {
+                return cur.fail(format!(
+                    "chhota path (adhiktam {} segment)",
+                    JsonPath::MAX_SEGMENTS
+                ));
+            }
+        }
+    }
+
+    fn no_param_in_path(&self, cur: &Cur<'_>) -> M<()> {
+        let at_param = self
+            .param
+            .as_ref()
+            .is_some_and(|m| cur.peek().is_some_and(|t| self.tok_eq(t, m)));
+        if at_param {
+            return cur.fail("likha hua path (path param nahi ho sakta, sirf value)");
+        }
+        Ok(())
+    }
+
+    // Ek assignment: `path (<eq> | merge op) value`.
+    fn assignment(&self, cur: &mut Cur<'_>) -> M<PathAssign> {
+        let path = self.path(cur)?;
+        let merge = if self.eat_seq(cur, &self.operators.eq) {
+            None
+        } else {
+            let found = self
+                .operators
+                .merges
+                .iter()
+                .find(|(toks, _)| self.eat_seq(cur, toks));
+            let Some((_, kind)) = found else {
+                return cur.fail(format!(
+                    "`{}` ke baad `{}` ya merge operator",
+                    path.text(&self.path_sep_text),
+                    describe(&self.operators.eq)
+                ));
+            };
+            Some(*kind)
+        };
+        let value = self.literal(cur)?;
+        Ok(PathAssign { path, merge, value })
+    }
+
+    // Projection ki list: sab seedhe naam hon to purana `Columns`, warna `Paths`.
+    fn projection(&self, cur: &mut Cur<'_>) -> M<Projection> {
+        let paths = self.list(cur, Self::path)?;
+        let plain: Option<Vec<String>> = paths
+            .iter()
+            .map(|p| p.as_column().map(str::to_string))
+            .collect();
+        Ok(match plain {
+            Some(cols) => Projection::Columns(cols),
+            None => Projection::Paths(
+                paths
+                    .into_iter()
+                    .map(|path| PathColumn {
+                        name: path.text(&self.path_sep_text),
+                        path,
+                    })
+                    .collect(),
+            ),
+        })
     }
 
     fn list<T>(
@@ -352,22 +456,38 @@ impl Language {
             self.expect_seq(cur, &[Tok::Sym(")".into())])?;
             return Ok(e);
         }
-        let col = self.ident(cur)?;
+        let path = self.path(cur)?;
         cur.depth = 1;
+        if self.eat_opt(cur, &self.operators.exists) {
+            return Ok(Expr::Exists { path });
+        }
+        if self.eat_opt(cur, &self.operators.contains) {
+            let value = self.literal(cur)?;
+            return Ok(Expr::Contains { path, value });
+        }
+        // Seedha column = purana `Cmp` (planner aur Raft encoding wahi); nested = `PathCmp`.
+        let side = |op, value| match path.as_column() {
+            Some(col) => Expr::Cmp {
+                col: col.to_string(),
+                op,
+                value,
+            },
+            None => Expr::PathCmp {
+                path: path.clone(),
+                op,
+                value,
+            },
+        };
         if self.eat_opt(cur, &self.operators.between) {
             // `col between a and b` = `col >= a and col <= b` (beech wala word language ka `and` hi hai)
             let low = self.literal(cur)?;
             self.expect_seq(cur, &self.operators.and)?;
             let high = self.literal(cur)?;
             cur.depth = 2;
-            let side = |op, value| {
-                Box::new(Expr::Cmp {
-                    col: col.clone(),
-                    op,
-                    value,
-                })
-            };
-            return Ok(Expr::And(side(CmpOp::Ge, low), side(CmpOp::Le, high)));
+            return Ok(Expr::And(
+                Box::new(side(CmpOp::Ge, low)),
+                Box::new(side(CmpOp::Le, high)),
+            ));
         }
         // le/ge pehle: agar `<=` wala word `<` se shuru hota ho to bhi lamba wala jeete
         let op = if self.eat_opt(cur, &self.operators.le) {
@@ -381,13 +501,11 @@ impl Language {
         } else if self.eat_seq(cur, &self.operators.gt) {
             CmpOp::Gt
         } else {
-            return cur.fail(format!("`{col}` ke baad tulna ka operator"));
+            let name = path.text(&self.path_sep_text);
+            return cur.fail(format!("`{name}` ke baad tulna ka operator"));
         };
-        Ok(Expr::Cmp {
-            col,
-            op,
-            value: self.literal(cur)?,
-        })
+        let value = self.literal(cur)?;
+        Ok(side(op, value))
     }
 
     // Optional word (language mein na ho to kabhi match nahi).
@@ -420,24 +538,9 @@ impl Language {
             SlotKind::OrderList => Value::Order(self.list(cur, Self::order_key)?),
             SlotKind::Projection => match &self.star {
                 Some(star) if self.eat_seq(cur, star) => Value::Projection(Projection::All),
-                _ => Value::Projection(Projection::Columns(self.list(cur, Self::ident)?)),
+                _ => Value::Projection(self.projection(cur)?),
             },
-            SlotKind::Assignments => Value::Assignments(self.list(cur, |s, c| {
-                let col = s.ident(c)?;
-                // Seedha set (`=`) ya koi merge operator.
-                if s.eat_seq(c, &s.operators.eq) {
-                    return Ok((col, None, s.literal(c)?));
-                }
-                for (toks, kind) in &s.operators.merges {
-                    if s.eat_seq(c, toks) {
-                        return Ok((col, Some(*kind), s.literal(c)?));
-                    }
-                }
-                c.fail(format!(
-                    "`{col}` ke baad `{}` ya merge operator",
-                    describe(&s.operators.eq)
-                ))
-            })?),
+            SlotKind::Assignments => Value::Assignments(self.list(cur, Self::assignment)?),
             SlotKind::Level if cmd.kind == OpKind::SetConflictMode => {
                 for (toks, mode) in &cmd.modes {
                     if self.eat_seq(cur, toks) {
@@ -810,15 +913,31 @@ impl Language {
                 };
                 let table = ident(c, "table")?;
                 let filter = expr(c, "filter").ok_or("slot `filter` nahi mila")?;
-                // Koi merge nahi to purana `Modify` hi (Raft log aur behaviour wahi).
-                if set.iter().all(|(_, kind, _)| kind.is_none()) {
-                    Op::Modify {
+                // Koi nested path nahi to purane `Modify` / `Merge` hi (Raft log aur behaviour wahi).
+                let plain: Option<Vec<String>> = set
+                    .iter()
+                    .map(|a| a.path.as_column().map(str::to_string))
+                    .collect();
+                match plain {
+                    None => Op::Update { table, set, filter },
+                    Some(cols) if set.iter().all(|a| a.merge.is_none()) => Op::Modify {
                         table,
-                        set: set.into_iter().map(|(col, _, v)| (col, v)).collect(),
+                        set: cols
+                            .into_iter()
+                            .zip(set)
+                            .map(|(c, a)| (c, a.value))
+                            .collect(),
                         filter,
-                    }
-                } else {
-                    Op::Merge { table, set, filter }
+                    },
+                    Some(cols) => Op::Merge {
+                        table,
+                        set: cols
+                            .into_iter()
+                            .zip(set)
+                            .map(|(c, a)| (c, a.merge, a.value))
+                            .collect(),
+                        filter,
+                    },
                 }
             }
             OpKind::Nearest => {
