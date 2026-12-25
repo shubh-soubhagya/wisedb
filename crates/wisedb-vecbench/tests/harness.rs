@@ -59,6 +59,8 @@ fn synthetic_sweep_end_to_end() {
         flat_queries: 20,
         recall100: true,
         out: dir.path().to_path_buf(),
+        build_threads: 2,
+        targets: vec![0.9],
     };
     sweep(&cfg, &base, &queries, &gt).expect("sweep");
     let read = |p: &str| std::fs::read_to_string(dir.path().join("syn").join(p)).expect(p);
@@ -78,6 +80,10 @@ fn synthetic_sweep_end_to_end() {
     assert!(num(1, 8) >= num(0, 8) && num(1, 8) > 0.9, "recall: {hnsw}");
     assert!(num(1, 15) > num(0, 15), "distance counter: {hnsw}");
     assert!(num(1, 15) < 10_000.0, "graph brute force se sasta: {hnsw}");
+    // Auto-tune ki report: chuna hua ef test queries par target ke aas-paas.
+    let tune = read("hnsw_flat/tune_M8_efc60.csv");
+    let line: Vec<&str> = tune.lines().nth(1).expect("row").split(',').collect();
+    assert!(line[2].parse::<f64>().expect("recall") > 0.8, "{tune}");
     // Jo variant bana nahi wo n/a, crash nahi.
     assert!(read("ivf_pq/na.csv").contains("n/a"));
     // Chart banta hai.
@@ -98,6 +104,7 @@ fn unknown_variant_is_none() {
         metric: Metric::L2,
         m: 8,
         ef_construction: 40,
+        threads: 1,
     };
     assert!(make("diskann", &p, 4).is_none());
     let mut idx = make("hnsw_flat", &p, 4).expect("hnsw");

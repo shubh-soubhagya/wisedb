@@ -261,12 +261,13 @@ impl Indexer {
             params.ef_construction = params.ef_construction.max(m);
         }
         let mut ix = AnnIndex::new(vc, params)?;
+        let mut rows = Vec::new();
         for item in snap.scan(&prefix, &end)? {
             let (key, value) = item?;
             let v = decode_vector(&value, usize::from(vc.dim))?;
-            ix.apply(&key[prefix.len()..], Some(&v), ts)?;
+            rows.push((key[prefix.len()..].to_vec(), v));
         }
-        ix.indexed_ts = ts;
+        ix.load(rows, ts)?;
         Ok(ix)
     }
 
@@ -486,6 +487,8 @@ impl Indexer {
             slot.bytes.store(g.memory_bytes(), Ordering::Relaxed);
         }
         slot.drain_backlog(indexed);
+        // Data do guna ho gaya ho to `ef` dobara (read lock: searches chalti rehti hain; likhne wala yahi thread).
+        rd(graph).retune_if_needed();
         maint.untrimmed += batch.len();
         if maint.untrimmed >= trim_every && self.trim(id, &slot, &mut maint, indexed + 1, 1)? {
             maint.untrimmed = 0;

@@ -13,7 +13,7 @@ use std::time::Instant;
 use wisedb_model::{Hnsw, HnswParams};
 
 use crate::data::Matrix;
-use crate::index::{parse_options, Prebuilt, VectorIndex};
+use crate::index::{parse_spec, Prebuilt, VectorIndex};
 use crate::run::{csv_line, measure, median_points, Config, Point, HEADER};
 
 /// `base_spec` se ek graph banao (`cfg.ms[0]`, `cfg.efcs[0]`), phir `specs` ko usi par naapo.
@@ -26,9 +26,9 @@ pub fn ab(
     gt: &[Vec<u32>],
 ) -> io::Result<()> {
     let other = |e: String| io::Error::other(e);
-    let options = |s: &str| parse_options(s).ok_or_else(|| other(format!("spec? {s}")));
+    let spec_of = |s: &str| parse_spec(s).ok_or_else(|| other(format!("spec? {s}")));
     for s in specs {
-        options(s)?; // galat spec lambi build se pehle pakdo
+        spec_of(s)?; // galat spec lambi build se pehle pakdo
     }
     let (m, efc) = (cfg.ms[0], cfg.efcs[0]);
     let params = HnswParams {
@@ -36,18 +36,20 @@ pub fn ab(
         ef_construction: efc,
         ..HnswParams::default()
     };
-    let mut graph = Hnsw::with_options(base.dim, cfg.metric, params, options(base_spec)?)
+    let mut graph = Hnsw::with_options(base.dim, cfg.metric, params, spec_of(base_spec)?.0)
         .map_err(|e| other(e.to_string()))?;
+    let items = (0..base.len())
+        .map(|i| (i as u64, base.row(i).to_vec()))
+        .collect();
     let t = Instant::now();
-    for i in 0..base.len() {
-        graph
-            .insert(i as u64, base.row(i).to_vec())
-            .map_err(|e| other(e.to_string()))?;
-    }
+    graph
+        .insert_bulk(items, cfg.build_threads)
+        .map_err(|e| other(e.to_string()))?;
     let build_s = t.elapsed().as_secs_f64();
     println!(
-        "base {base_spec}: {} vectors {build_s:.1}s mein",
-        base.len()
+        "base {base_spec}: {} vectors {build_s:.1}s mein ({} build threads)",
+        base.len(),
+        cfg.build_threads
     );
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(cfg.threads)
@@ -58,6 +60,26 @@ pub fn ab(
         recall100: false,
         ..cfg.clone()
     };
+    // Auto-tune: isi graph par target se `ef`, phir **test queries** par asli recall.
+    if !cfg.targets.is_empty() {
+        let (options, _) = spec_of("all")?;
+        let index = Prebuilt(graph.relayout(options).map_err(|e| other(e.to_string()))?);
+        let dir = cfg.out.join(&cfg.dataset);
+        fs::create_dir_all(&dir)?;
+        let mut text = String::from("target,tuned_ef,recall10,qps_1t,tune_s\n");
+        for &target in &cfg.targets {
+            let t = Instant::now();
+            let ef = index.tune_ef(target).unwrap_or_default();
+            let tune_s = t.elapsed().as_secs_f64();
+            let p = measure(&index, queries, gt, queries.len(), ef, &one, &pool);
+            text.push_str(&format!(
+                "{target},{ef},{:.4},{:.0},{tune_s:.1}\n",
+                p.recall10, p.qps_1t
+            ));
+            println!("  target={target} ef={ef} recall@10={:.4}", p.recall10);
+        }
+        fs::write(dir.join(format!("tune_M{m}_efc{efc}.csv")), text)?;
+    }
     // samples[spec][ef] = har run ka point.
     let mut samples: Vec<Vec<Vec<Point>>> = vec![vec![Vec::new(); cfg.efs.len()]; specs.len()];
     let mut bytes = vec![0usize; specs.len()];
@@ -67,11 +89,12 @@ pub fn ab(
             order.reverse();
         }
         for s in order {
-            let index = Prebuilt(
-                graph
-                    .relayout(options(&specs[s])?)
-                    .map_err(|e| other(e.to_string()))?,
-            );
+            let (options, reorder) = spec_of(&specs[s])?;
+            let mut copy = graph.relayout(options).map_err(|e| other(e.to_string()))?;
+            if let Some(kind) = reorder {
+                copy.reorder(kind);
+            }
+            let index = Prebuilt(copy);
             bytes[s] = index.memory_bytes() / base.len().max(1);
             for (e, &ef) in cfg.efs.iter().enumerate() {
                 let p = measure(&index, queries, gt, queries.len(), ef, &one, &pool);

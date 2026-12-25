@@ -41,6 +41,10 @@ pub struct Config {
     pub recall100: bool,
     /// Nateeje ki jagah.
     pub out: PathBuf,
+    /// Build ke threads.
+    pub build_threads: usize,
+    /// Auto-tune jaanchne ke recall targets (khaali = nahi). Nateeja `tune_<params>.csv` mein.
+    pub targets: Vec<f64>,
 }
 
 // Sorted list ka median.
@@ -220,6 +224,7 @@ pub fn sweep(cfg: &Config, base: &Matrix, queries: &Matrix, gt: &[Vec<u32>]) -> 
                     metric: cfg.metric,
                     m,
                     ef_construction: efc,
+                    threads: cfg.build_threads,
                 };
                 let Some(mut index) = make(variant, &params, base.dim) else {
                     // Abhi bana nahi: crash nahi, "n/a".
@@ -241,6 +246,24 @@ pub fn sweep(cfg: &Config, base: &Matrix, queries: &Matrix, gt: &[Vec<u32>]) -> 
                 };
                 let mut file = fs::File::create(dir.join(name))?;
                 writeln!(file, "{HEADER}")?;
+                // Auto-tune: target se `ef` chuno, phir **test queries** (tune set se alag) par asli recall.
+                if !cfg.targets.is_empty() {
+                    let mut text = String::from("target,tuned_ef,recall10,qps_1t,tune_s\n");
+                    for &target in &cfg.targets {
+                        let t = Instant::now();
+                        let Some(ef) = index.tune_ef(target) else {
+                            break;
+                        };
+                        let tune_s = t.elapsed().as_secs_f64();
+                        let p = measure(index.as_ref(), queries, gt, queries.len(), ef, cfg, &pool);
+                        text.push_str(&format!(
+                            "{target},{ef},{:.4},{:.0},{tune_s:.1}\n",
+                            p.recall10, p.qps_1t
+                        ));
+                        println!("  target={target} ef={ef} recall@10={:.4}", p.recall10);
+                    }
+                    fs::write(dir.join(format!("tune_M{m}_efc{efc}.csv")), text)?;
+                }
                 let efs: &[usize] = if index.uses_ef() { &cfg.efs } else { &[0] };
                 let nq = if graph {
                     queries.len()

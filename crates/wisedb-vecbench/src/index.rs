@@ -1,6 +1,6 @@
 //! `VectorIndex` trait aur variants ki registry. Aage ke din (Day 62-65) bas naya variant yahan register karenge.
 
-use wisedb_model::{FlatIndex, Hnsw, HnswOptions, HnswParams, Metric, SearchStats};
+use wisedb_model::{FlatIndex, Hnsw, HnswOptions, HnswParams, Metric, Reorder, SearchStats};
 
 use crate::data::Matrix;
 
@@ -32,6 +32,8 @@ pub struct BuildParams {
     pub m: usize,
     /// Build ke waqt beam.
     pub ef_construction: usize,
+    /// Build ke threads (1 = deterministic).
+    pub threads: usize,
 }
 
 /// Benchmark hone wala index. Ids = base matrix mein row number.
@@ -45,6 +47,10 @@ pub trait VectorIndex: Send + Sync {
     /// Kya `ef` se nateeja badalta hai? (nahi to sweep mein ek hi point)
     fn uses_ef(&self) -> bool {
         true
+    }
+    /// Recall target (0..=1) ke liye index ka chuna `ef`. `None` = ye index tune nahi karta.
+    fn tune_ef(&self, _target: f64) -> Option<usize> {
+        None
     }
 }
 
@@ -82,11 +88,13 @@ impl VectorIndex for Flat {
 struct HnswFlat {
     params: BuildParams,
     options: HnswOptions,
+    reorder: Option<Reorder>,
     graph: Option<Hnsw>,
 }
 
 /// `hnsw_flat@<spec>` ka spec: `all` (default flags) ya `legacy` (sab band), uske baad `+flag` / `-flag`.
-/// Flags: `vec`, `links`, `pool`, `simd`, `norm`, `prefetch`, `sorted`, `f16`. Jaise `legacy+simd`, `all-prefetch`.
+/// Flags: `vec`, `links`, `pool`, `simd`, `norm`, `prefetch`, `sorted`, `f16`, `patienceN`. Jaise `legacy+simd`,
+/// `all-prefetch`, `all+patience16`. (`+bfs` / `+rcm` [`parse_spec`] sambhalta hai.)
 pub fn parse_options(spec: &str) -> Option<HnswOptions> {
     let end = spec.find(['+', '-']).unwrap_or(spec.len());
     let mut o = match &spec[..end] {
@@ -107,12 +115,29 @@ pub fn parse_options(spec: &str) -> Option<HnswOptions> {
             "prefetch" => &mut o.prefetch,
             "sorted" => &mut o.sorted_queue,
             "f16" => &mut o.f16,
-            _ => return None,
+            other => {
+                let n = other.strip_prefix("patience")?.parse().ok()?;
+                o.patience = if on { n } else { 0 };
+                rest = &rest[end..];
+                continue;
+            }
         };
         *flag = on;
         rest = &rest[end..];
     }
     Some(o)
+}
+
+/// [`parse_options`] + build ke baad wala reorder (`+bfs` / `+rcm`, spec ke aakhir mein).
+pub fn parse_spec(spec: &str) -> Option<(HnswOptions, Option<Reorder>)> {
+    let (rest, reorder) = if let Some(rest) = spec.strip_suffix("+bfs") {
+        (rest, Some(Reorder::Bfs))
+    } else if let Some(rest) = spec.strip_suffix("+rcm") {
+        (rest, Some(Reorder::Rcm))
+    } else {
+        (spec, None)
+    };
+    Some((parse_options(rest)?, reorder))
 }
 
 impl VectorIndex for HnswFlat {
@@ -124,9 +149,13 @@ impl VectorIndex for HnswFlat {
         };
         let mut g = Hnsw::with_options(base.dim, self.params.metric, params, self.options)
             .map_err(|e| e.to_string())?;
-        for i in 0..base.len() {
-            g.insert(i as u64, base.row(i).to_vec())
-                .map_err(|e| e.to_string())?;
+        let items = (0..base.len())
+            .map(|i| (i as u64, base.row(i).to_vec()))
+            .collect();
+        g.insert_bulk(items, self.params.threads)
+            .map_err(|e| e.to_string())?;
+        if let Some(kind) = self.reorder {
+            g.reorder(kind);
         }
         self.graph = Some(g);
         Ok(())
@@ -143,6 +172,9 @@ impl VectorIndex for HnswFlat {
     }
     fn memory_bytes(&self) -> usize {
         self.graph.as_ref().map_or(0, Hnsw::memory_bytes)
+    }
+    fn tune_ef(&self, target: f64) -> Option<usize> {
+        self.graph.as_ref().map(|g| g.tune_ef(target, 10, 200))
     }
 }
 
@@ -164,6 +196,9 @@ impl VectorIndex for Prebuilt {
     fn memory_bytes(&self) -> usize {
         self.0.memory_bytes()
     }
+    fn tune_ef(&self, target: f64) -> Option<usize> {
+        Some(self.0.tune_ef(target, 10, 200))
+    }
 }
 
 /// Variant banao. `None` = abhi implement nahi hua (report mein "n/a"). `hnsw_flat@<spec>` = [`parse_options`].
@@ -171,11 +206,15 @@ pub fn make(variant: &str, params: &BuildParams, dim: usize) -> Option<Box<dyn V
     let (name, spec) = variant.split_once('@').unwrap_or((variant, "all"));
     match name {
         "flat" => Some(Box::new(Flat(FlatIndex::new(dim, params.metric), 0))),
-        "hnsw_flat" => Some(Box::new(HnswFlat {
-            params: params.clone(),
-            options: parse_options(spec)?,
-            graph: None,
-        })),
+        "hnsw_flat" => {
+            let (options, reorder) = parse_spec(spec)?;
+            Some(Box::new(HnswFlat {
+                params: params.clone(),
+                options,
+                reorder,
+                graph: None,
+            }))
+        }
         _ => None,
     }
 }
