@@ -430,3 +430,27 @@ fn tuned_ef_grows_with_k() {
     assert_eq!(t.tuned_ef(&s, "emb", 40).unwrap(), Some(64));
     assert_eq!(t.tuned_ef(&s, "emb", 100).unwrap(), Some(100));
 }
+
+// Khaali table par bana index: pehle inserts ke baad indexer `ef` background mein chunta hai.
+#[test]
+fn indexer_tunes_ef_after_inserts() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    create(&db);
+    let mut t = db.begin();
+    let settings = HnswSettings {
+        m: None,
+        ef: None,
+        recall: Some(1),
+    };
+    let s = t.enable_ann("items", "emb", settings).unwrap();
+    t.commit().unwrap();
+    let t = db.begin();
+    assert_eq!(t.tuned_ef(&s, "emb", 10).unwrap(), None); // khaali graph banta hai
+    drop(t);
+    insert(&db, &s, 0..100);
+    db.wait_ann_indexed();
+    db.wait_ann_tuned(s.vector_cols[0].index_id);
+    let t = db.begin();
+    assert_eq!(t.tuned_ef(&s, "emb", 10).unwrap(), Some(10));
+}

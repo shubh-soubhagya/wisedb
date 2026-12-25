@@ -15,6 +15,11 @@
   restart par waise bhi dobara banta hai.
 - `ef` recall@10 par chunta hai. `k > 10` par `Hnsw::ef_for_k`: `tuned * k / 10`, 64 se 4096 ke beech. Bade `k` ka
   target naapa nahi jaata, ye udaar andaaza hai.
+- Dobara tune (data double) **indexer thread par nahi**, alag `wisedb-ann-tune` thread par: naapa gaya tune 0.6 s
+  (SIFT 200k, 128d), 4-6 s (DBpedia 100k, 1536d), 1.5-14 s (GloVe 200k, target 0.90-0.99). Thread graph ka read lock
+  chhote tukdon mein leta hai (ground truth ke 2048 nodes ya ek search) aur har ~2 ms kaam ke baad utna hi sota hai,
+  taaki indexer likhta rahe; isliye background tune lamba chalta hai aur tab tak purana `ef` lagta hai. Pehla tune
+  (graph banate waqt) seedha usi thread par.
 - Schema format version 4 sirf tab jab kisi vector column mein `recall` ho; purana data waise hi padha jaata hai.
 - Early termination (`patience`) aur reorder (BFS / RCM) sirf `HnswOptions` / harness flags, default off. Numbers
   `docs/vector-research.md` "Day 60" mein.

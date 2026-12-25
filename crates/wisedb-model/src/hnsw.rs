@@ -32,6 +32,7 @@ use crate::vector::{distance, is_finite, score_cosine};
 mod build;
 mod tune;
 pub use tune::Reorder;
+pub(crate) use tune::{tune_on, Lend};
 /// Graph ke parameters.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HnswParams {
