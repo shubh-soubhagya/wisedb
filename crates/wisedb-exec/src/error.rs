@@ -43,6 +43,10 @@ pub enum ExecError {
     /// Ye abhi supported nahi.
     #[error("abhi supported nahi: {0}")]
     Unsupported(String),
+    /// Transaction ne jo padha tha wo commit se pehle badal gaya (cluster transaction, decision 0057): dobara chalao.
+    /// Ye command ki deterministic "fail" hai (har replica par wahi), node-local conflict nahi.
+    #[error("transaction ka padha data commit se pehle badal gaya: dobara try karo")]
+    StaleRead,
     /// Commit / rollback par koi transaction khuli nahi.
     #[error("koi transaction khuli nahi hai")]
     NoTransaction,
@@ -139,6 +143,7 @@ impl ExecError {
                 _ => ErrKind::Internal,
             },
             Self::Txn(t) => txn(t),
+            Self::StaleRead => ErrKind::Conflict,
             Self::Lang(_)
             | Self::NoSuchColumn { .. }
             | Self::BadValue(_)

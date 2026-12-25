@@ -35,6 +35,21 @@ impl ModelTxn {
         Ok(self.txn.lock_key(key)?)
     }
 
+    /// Ab tak ke reads (dekho [`wisedb_txn::Txn::read_set`]).
+    pub fn read_set(&self) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+        self.txn.read_set()
+    }
+
+    /// Key / range ke content ka hash (dekho [`wisedb_txn::Txn::digest`]).
+    pub fn digest(
+        &self,
+        start: &[u8],
+        end: Option<&[u8]>,
+        max: usize,
+    ) -> Result<([u8; 16], usize)> {
+        Ok(self.txn.digest(start, end, max)?)
+    }
+
     /// Lock ke waqt fsync ka intezaar talo (dekho [`wisedb_txn::Txn::defer_lock_durability`], shart wahi).
     pub fn defer_lock_durability(&mut self, barrier: Option<Arc<AtomicU64>>) {
         self.txn.defer_lock_durability(barrier);

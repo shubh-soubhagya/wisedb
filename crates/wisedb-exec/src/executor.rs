@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use serde_json::Value;
-use wisedb_lang::{Expr, IndexKind, KeySpec, Op, OrderKey, PathAssign, Projection};
+use wisedb_lang::{Expr, IndexKind, KeySpec, Op, OrderKey, PathAssign, Projection, ReadCheck};
 use wisedb_model::{
     ColType, ColumnDef, ConflictMode, DataModel, Datum, Filter, HnswSettings, HybridOptions,
     HybridStrategy, JsonPath, MergeKind, Metric, ModelDb, ModelTxn, PathSeg, TableSchema,
@@ -22,7 +22,7 @@ use crate::applier::{Applier, LocalApplier, PendingCommit};
 use crate::error::{ExecError, Result};
 use crate::eval::{compare, eval, json_to_datum, RowView};
 use crate::plan::{sorted, Plan};
-use crate::session::{QueryResult, Session};
+use crate::session::{ExecLimits, QueryResult, Session};
 
 /// Jab index par `ef` nahi diya: search ka default beam.
 const DEFAULT_EF: usize = 64;
@@ -427,6 +427,43 @@ impl Executor {
         &self.db
     }
 
+    /// Cluster transaction ka ek read (leader par, apne snapshot mein): nateeja, aur uske [`ReadCheck`] jo commit par
+    /// jaanche jaayenge. Sirf `Fetch`, `Aggregate`, `GetKv`: ANN search har node ke apne graph se chalti hai, to uska
+    /// nateeja replicas par dobara jaanchne layak nahi. `max_bytes` = hash hone wale data ki seema.
+    pub fn read_checked(
+        &self,
+        limits: ExecLimits,
+        op: Op,
+        max_bytes: usize,
+    ) -> Result<(QueryResult, Vec<ReadCheck>, usize)> {
+        if !matches!(op, Op::Fetch { .. } | Op::Aggregate(_) | Op::GetKv { .. }) {
+            return Err(ExecError::Unsupported(
+                "cluster transaction mein sirf fetch, aggregate aur kv get padh sakte hain".into(),
+            ));
+        }
+        let mut txn = self.db.begin();
+        txn.set_deadline(limits.deadline);
+        let mut work = self.work_mem(limits.work_mem);
+        let out = self.run(&mut txn, op, &mut work)?;
+        check_rows(&out, limits.max_rows)?;
+        let mut checks = Vec::new();
+        let mut used = 0usize;
+        // Read set pehle nikalo: `digest` khud bhi padhta hai.
+        for (start, end) in txn.read_set() {
+            let (digest, bytes) =
+                txn.digest(&start, end.as_deref(), max_bytes.saturating_sub(used))?;
+            used += bytes + start.len() + end.as_ref().map_or(0, Vec::len);
+            checks.push(ReadCheck { start, end, digest });
+        }
+        Ok((out, checks, used))
+    }
+
+    /// Kya `checks` ka data abhi bhi wahi hai? Badla ho to [`ExecError::StaleRead`]. Read-only cluster transaction ka
+    /// commit (likhne ko kuch nahi, to Raft log ki zaroorat nahi) isse ek hi snapshot par sab jaanchta hai.
+    pub fn validate_reads(&self, checks: &[ReadCheck]) -> Result<()> {
+        verify_reads(&self.db.begin(), checks)
+    }
+
     /// `ops` ko **ek hi transaction** mein chalao: sab hon ya kuch nahi. `meta` keys usi commit mein likhi jaati hain
     /// (Raft ka "ye entry apply ho gayi" marker data ke saath atomic rahe, warna crash par double-apply ho sakta hai).
     /// Control ops (`Begin` wagairah) yahan nahi chalte. Koi op fail ho to transaction drop = kuch nahi likha.
@@ -650,6 +687,10 @@ impl Executor {
             // Atomic batch ke andar bhi chal sakta hai (sirf padhta hai).
             Op::ShowMemory => Ok(self.memory_rows()),
             Op::ShowConflicts => self.conflict_rows(),
+            Op::CheckReads { checks } => {
+                verify_reads(txn, &checks)?;
+                Ok(QueryResult::Ok)
+            }
             Op::LockRows {
                 table,
                 cols,
@@ -1922,4 +1963,16 @@ pub(crate) fn project(
             Ok((items.iter().map(|c| c.name.clone()).collect(), out))
         }
     }
+}
+
+// Har check ka content dobara hash karke milao (decision 0057).
+fn verify_reads(txn: &ModelTxn, checks: &[ReadCheck]) -> Result<()> {
+    for check in checks {
+        // Seema nahi: apply mein node-local seema nodes ko alag kar deti (leader pehle hi laga chuka hai).
+        let (digest, _) = txn.digest(&check.start, check.end.as_deref(), usize::MAX)?;
+        if digest != check.digest {
+            return Err(ExecError::StaleRead);
+        }
+    }
+    Ok(())
 }

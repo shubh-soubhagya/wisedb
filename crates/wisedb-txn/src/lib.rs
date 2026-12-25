@@ -50,6 +50,7 @@ use std::time::Instant;
 
 use bytes::Bytes;
 use wisedb_storage::{CompactionStrategy, MvccDb, MvccEngine, StorageError, Ts, WriteBatch};
+use xxhash_rust::xxh3::Xxh3;
 
 /// Commit ka durability level (storage ka type; Day 40).
 pub use wisedb_storage::Durability;
@@ -1179,6 +1180,57 @@ impl Txn {
                 done: false,
             })),
         }
+    }
+
+    /// Is transaction ne ab tak jo padha: akeli keys `(key, None)` aur ranges `(start, Some(end))`.
+    pub fn read_set(&self) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+        let reads = lock(&self.reads);
+        let points = reads.keys.iter().map(|k| (k.to_vec(), None));
+        let ranges = reads
+            .ranges
+            .iter()
+            .map(|(s, e)| (s.to_vec(), Some(e.to_vec())));
+        points.chain(ranges).collect()
+    }
+
+    /// `start` key (`end = None`) ya `[start, end)` range ke content ka 128-bit hash, aur kitne bytes hash hue. Do
+    /// replicas jinke paas wahi data hai wahi hash nikaalte hain (commit ts hash mein nahi). `max` bytes se zyada ho to
+    /// [`TxnError::TooLarge`].
+    pub fn digest(
+        &self,
+        start: &[u8],
+        end: Option<&[u8]>,
+        max: usize,
+    ) -> TxnResult<([u8; 16], usize)> {
+        let mut hasher = Xxh3::new();
+        let mut used = 0usize;
+        // Length pehle: ("ab","c") aur ("a","bc") ka hash alag rahe.
+        let mut feed = |key: &[u8], value: &[u8]| {
+            for part in [key, value] {
+                hasher.update(&(part.len() as u64).to_le_bytes());
+                hasher.update(part);
+            }
+            used = used.saturating_add(key.len() + value.len());
+            if used > max {
+                return Err(TxnError::TooLarge { used, limit: max });
+            }
+            Ok(())
+        };
+        match end {
+            // Khaali hash = key thi hi nahi.
+            None => {
+                if let Some(value) = self.get(start)? {
+                    feed(start, &value)?;
+                }
+            }
+            Some(end) => {
+                for item in self.scan(start, end)? {
+                    let (key, value) = item?;
+                    feed(&key, &value)?;
+                }
+            }
+        }
+        Ok((hasher.digest128().to_le_bytes(), used))
     }
 
     /// `key` ko `value` par set karta hai (commit tak sirf local).

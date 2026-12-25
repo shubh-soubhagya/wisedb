@@ -2,18 +2,20 @@
 //!
 //! - **Write ops** (`CreateTable`, `DropTable`, `CreateIndex`, `Insert`, `Remove`, `Modify`, `PutKv`): har ek ek
 //!   `Command` (ek atomic transaction) ban kar leader ke through majority ko jaata hai.
-//! - **`Begin` .. `Commit`**: beech ke writes session mein jama hote hain, `Commit` par **ek** Command (atomic). Cluster
-//!   mode mein transaction ke andar read nahi (reads ko replicated state ke ek maane hue point par chalana hoga).
+//! - **`Begin` .. `Commit`**: beech ke writes session mein jama hote hain, `Commit` par **ek** Command (atomic).
+//!   Transaction ke andar read (writes se pehle) leader par STRONG chalta hai aur uski padhi keys ke hash command ke
+//!   saath jaate hain: apply par kuch badla ho to poori command `CONFLICT` (decision 0057). Row locks nahi.
 //! - **Reads** (`Fetch`, `Nearest`, `GetKv`), level ke hisaab se:
 //!   - `STRONG` (default): sirf leader par, aur pehle `read_barrier` (majority se leadership confirm + apply) =
 //!     linearizable. Follower par leader ka pata de kar mana (client wahan dobara bheje).
 //!   - `EVENTUAL`: kisi bhi node ki local state, bina barrier (sasta, par purana data ho sakta hai).
 //! - Follower ko write mila to `leader_addr` ke saath error (forwarding v2 mein).
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use wisedb_exec::{ExecLimits, Executor, QueryResult, Session};
-use wisedb_lang::{Consistency, Language, Op, Prepared, PreparedCache};
+use wisedb_lang::{Consistency, Language, Op, Prepared, PreparedCache, ReadCheck};
 use wisedb_model::{Datum, PathSeg};
 use wisedb_raft::addr::client_of;
 use wisedb_raft::{ProposeError, RaftNode};
@@ -30,6 +32,8 @@ use crate::stream::{cursor_fetch, cursor_open, cursor_response, ChunkTx, Emitter
 struct ClusterSession {
     /// `Some` = `Begin` ho chuka, ops jama ho rahe hain.
     buffer: Option<Vec<Op>>,
+    // Is transaction ke reads ke check (decision 0057): commit par jaanche jaate hain.
+    checks: HashSet<ReadCheck>,
     /// `Begin` kab hua (buffer ki umar).
     buffer_started: Option<std::time::Instant>,
     // Buffer ke ops ke bytes (andaaza) aur unki memory ginti (Day 44).
@@ -43,14 +47,23 @@ struct ClusterSession {
     prepared: PreparedCache,
 }
 
+impl ClusterSession {
+    // Transaction khatam: buffer, read checks aur unki memory ginti chhodo.
+    fn end_txn(&mut self) -> (Option<Vec<Op>>, Vec<ReadCheck>, Option<Reservation>) {
+        let ops = self.buffer.take();
+        let checks = self.checks.drain().collect();
+        self.buffer_bytes = 0;
+        self.buffer_started = None;
+        (ops, checks, self.buffer_mem.take())
+    }
+}
+
 // Cluster mode mein buffer engine ki txn nahi pakadta (GC nahi rokta), par memory mein jama rehta hai: wahi seemayein.
 impl Reapable for tokio::sync::Mutex<ClusterSession> {
     fn enforce_txn_age(&self, max: std::time::Duration) {
         if let Ok(mut s) = self.try_lock() {
             if s.buffer.is_some() && s.buffer_started.is_some_and(|t| t.elapsed() > max) {
-                s.buffer = None;
-                s.buffer_started = None;
-                s.buffer_mem = None;
+                drop(s.end_txn());
             }
         }
     }
@@ -656,6 +669,56 @@ impl ClusterBackend {
         }
     }
 
+    // Transaction ke buffer + read checks ki memory ginti.
+    fn account(&self, s: &mut ClusterSession, used: usize) {
+        s.buffer_mem
+            .get_or_insert_with(|| Reservation::new(self.exec.memory(), Component::TxnBuffers))
+            .resize(used);
+    }
+
+    // Executor ka blocking kaam alag thread par, error wire code ke saath.
+    async fn blocking<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Executor) -> wisedb_exec::Result<R> + Send + 'static,
+    ) -> Result<R, Stop> {
+        let exec = Arc::clone(&self.exec);
+        tokio::task::spawn_blocking(move || f(&exec))
+            .await
+            .map_err(|e| Stop::Error(e.to_string(), ErrorCode::Internal))?
+            .map_err(|e| Stop::Error(e.to_string(), code_of(e.kind())))
+    }
+
+    // Transaction ke andar read (decision 0057): hamesha STRONG (leader + barrier), aur padhi cheez ka check jama.
+    async fn txn_read(&self, s: &mut ClusterSession, op: Op) -> Result<QueryResult, Stop> {
+        // Buffered writes apply se pehle kahin nahi hain: unke baad ka read purana data dikhata. Saaf mana.
+        if s.buffer.as_ref().is_some_and(|b| !b.is_empty()) {
+            return Err(Stop::Error(
+                "cluster transaction mein saare reads writes se pehle karo (apne writes commit tak nahi dikhte)".into(),
+                ErrorCode::Invalid,
+            ));
+        }
+        self.read_gate(Some(Consistency::Strong)).await?;
+        let limits = self.read_limits();
+        let room = self.max_txn_bytes.saturating_sub(s.buffer_bytes);
+        let (out, checks, bytes) = self
+            .blocking(move |exec| exec.read_checked(limits, op, room))
+            .await?;
+        s.checks.extend(checks);
+        s.buffer_bytes = s.buffer_bytes.saturating_add(bytes);
+        self.account(s, s.buffer_bytes);
+        Ok(out)
+    }
+
+    // Har read ki apni deadline aur row-seema (writes yahan nahi: wo Raft apply mein, deterministic).
+    fn read_limits(&self) -> ExecLimits {
+        ExecLimits {
+            deadline: Some(std::time::Instant::now() + self.request_timeout),
+            max_rows: Some(self.max_rows),
+            work_mem: Some(self.work_mem),
+            max_txn_bytes: None,
+        }
+    }
+
     async fn run_op(
         &self,
         s: &mut ClusterSession,
@@ -675,30 +738,39 @@ impl ClusterBackend {
                 if s.buffer.is_some() {
                     return Err(err("transaction pehle se khuli hai"));
                 }
+                s.end_txn();
                 s.buffer = Some(Vec::new());
-                s.buffer_bytes = 0;
-                s.buffer_mem = None;
                 s.buffer_started = Some(std::time::Instant::now());
                 Ok(vec![QueryResult::Ok])
             }
             Op::Rollback => {
-                s.buffer
-                    .take()
-                    .ok_or_else(|| err("koi transaction khuli nahi hai"))?;
-                s.buffer_mem = None;
+                let (ops, _, _) = s.end_txn();
+                ops.ok_or_else(|| err("koi transaction khuli nahi hai"))?;
                 Ok(vec![QueryResult::Ok])
             }
             Op::Commit => {
-                let ops = s
-                    .buffer
-                    .take()
-                    .ok_or_else(|| err("koi transaction khuli nahi hai"))?;
-                // Propose ke poora hone tak ops RAM mein hain: ginti uske baad chhoote.
-                let _held = s.buffer_mem.take();
+                // Propose ke poora hone tak ops RAM mein hain: ginti (`_held`) uske baad chhoote.
+                let (ops, checks, _held) = s.end_txn();
+                let mut ops = ops.ok_or_else(|| err("koi transaction khuli nahi hai"))?;
                 if ops.is_empty() {
+                    // Sirf padhne wali: log mein likhne ko kuch nahi. Barrier ke baad ek snapshot par saare reads jaancho.
+                    if !checks.is_empty() {
+                        self.read_gate(Some(Consistency::Strong)).await?;
+                        self.blocking(move |exec| exec.validate_reads(&checks))
+                            .await?;
+                    }
                     return Ok(vec![QueryResult::Ok]);
                 }
+                let checked = !checks.is_empty();
+                if checked {
+                    // Writes se PEHLE, usi atomic command mein: har replica apply par wahi faisla leta hai.
+                    ops.insert(0, Op::CheckReads { checks });
+                }
                 let mut r = self.propose(ops).await?;
+                // Andar wale check ka `Ok` client ke statements mein se koi nahi.
+                if checked && !r.is_empty() {
+                    r.remove(0);
+                }
                 // Jama kiye gaye ops ke nateeje + Commit ka apna `Ok`.
                 r.push(QueryResult::Ok);
                 Ok(r)
@@ -734,8 +806,7 @@ impl ClusterBackend {
                     };
                 if used > self.max_txn_bytes {
                     // Poori transaction rollback.
-                    s.buffer = None;
-                    s.buffer_mem = None;
+                    s.end_txn();
                     return Err(too_large(used, self.max_txn_bytes));
                 }
                 match s.buffer.as_mut() {
@@ -743,43 +814,25 @@ impl ClusterBackend {
                     Some(buf) => {
                         buf.push(op);
                         s.buffer_bytes = used;
-                        s.buffer_mem
-                            .get_or_insert_with(|| {
-                                Reservation::new(self.exec.memory(), Component::TxnBuffers)
-                            })
-                            .resize(used);
+                        self.account(s, used);
                         Ok(vec![QueryResult::Ok])
                     }
                     None => self.propose(vec![op]).await,
                 }
             }
+            op if s.buffer.is_some() => self.txn_read(s, op).await.map(|r| vec![r]),
             op => {
-                if s.buffer.is_some() {
-                    return Err(err(
-                        "cluster mode mein transaction ke andar read nahi chalta (Commit ke baad padho)",
-                    ));
-                }
                 self.read_gate(s.consistency).await?;
                 // EVENTUAL: kisi bhi node par local read, bina barrier ke (purana data ho sakta hai).
                 // Local, blocking executor: tokio worker ko rokne se bachane ke liye alag thread.
-                let exec = Arc::clone(&self.exec);
-                let (timeout, max_rows) = (self.request_timeout, self.max_rows);
-                let work_mem = self.work_mem;
-                tokio::task::spawn_blocking(move || {
-                    // Har read ki apni deadline aur row-seema (writes yahan nahi: wo Raft apply mein, deterministic).
+                let limits = self.read_limits();
+                self.blocking(move |exec| {
                     let mut session = Session::new();
-                    session.limits = ExecLimits {
-                        deadline: Some(std::time::Instant::now() + timeout),
-                        max_rows: Some(max_rows),
-                        work_mem: Some(work_mem),
-                        max_txn_bytes: None,
-                    };
+                    session.limits = limits;
                     exec.execute(&mut session, op)
                 })
                 .await
-                .map_err(|e| Stop::Error(e.to_string(), ErrorCode::Internal))?
                 .map(|r| vec![r])
-                .map_err(|e| Stop::Error(e.to_string(), code_of(e.kind())))
             }
         }
     }

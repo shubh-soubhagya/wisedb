@@ -7,7 +7,7 @@ Log ki entry = `Command { ops: Vec<Op> }` (ek **atomic transaction**). Har node 
 
 Plan mein serialized `WriteBatch` tha (write-set + `ts = log index`). Hum ne nahi kiya, kyunki commit ka conflict-check (`recent` map, GC watermark) har node ki **local** halat par nirbhar hai: leader ka koi purana reader watermark rokta hai, follower ka nahi, to ek hi write-set par leader abort aur follower commit ho sakta tha. Serial statement apply mein conflict ka sawaal hi nahi, aur sab nodes par nateeja (galti bhi) wahi.
 
-Keemat: har node par statement dobara plan/execute hota hai (write-set apply se zyada kaam), aur Begin..Commit ke beech reads cluster mode mein nahi chalte.
+Keemat: har node par statement dobara plan/execute hota hai (write-set apply se zyada kaam), aur Begin..Commit ke beech reads sirf writes se pehle chalte hain, commit par unki jaanch ke saath (decision 0057).
 
 ## Hisse
 | File | Kaam |

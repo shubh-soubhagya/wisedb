@@ -452,6 +452,109 @@ mod tests {
         assert_eq!((snap.version, snap.now, snap.expiries.len()), (0, 0, 0));
     }
 
+    // Ek command jo pehle `kw_get id kw_from t` ka read jaanchti hai, phir `write` chalati hai.
+    fn apply_checked(
+        exec: &Executor,
+        now: u64,
+        checks: &[wisedb_lang::ReadCheck],
+        write: &str,
+    ) -> CommandResult {
+        let applied = Applied {
+            log_id: None,
+            membership: StoredMembership::default(),
+            now,
+        };
+        let check = Op::CheckReads {
+            checks: checks.to_vec(),
+        };
+        let cmd = Command {
+            ops: vec![check, op(write)],
+            now,
+        };
+        StateMachine::apply_one(exec, &applied, Some(cmd)).unwrap()
+    }
+
+    // Decision 0057: faisla sirf replicated data par, to har replica (alag ghadi, alag stats) ka ek hi. Aur stale read
+    // command ki apni "fail" hai: `apply_one` `Ok` deta hai, node fail-stop nahi hota.
+    #[test]
+    fn read_checks_give_the_same_verdict_on_every_replica() {
+        let (_d1, leader, _) = replica(1000);
+        let (_d2, follower, _) = replica(1_000_000_000);
+        for exec in [&leader, &follower] {
+            apply(exec, 1000, TABLE);
+            apply(exec, 1000, INSERT);
+        }
+        // Follower ke paas apne (local) stats: planner alag ho sakta hai, faisla nahi.
+        follower
+            .execute(&mut Session::new(), op("kw_analyze t"))
+            .unwrap();
+        let limits = wisedb_exec::ExecLimits::default();
+        let (_, checks, _) = leader
+            .read_checked(limits, op("kw_get id kw_from t"), usize::MAX)
+            .unwrap();
+        for exec in [&leader, &follower] {
+            let r = apply_checked(exec, 1001, &checks, "kw_put t ( id ) kw_rows ( 2 )");
+            assert_eq!(r.error, None);
+            assert_eq!(count(exec), 2);
+        }
+        for exec in [&leader, &follower] {
+            // Wahi check ab purana (row 2 aa chuki): kuch nahi likha jaata.
+            let r = apply_checked(exec, 1002, &checks, "kw_put t ( id ) kw_rows ( 3 )");
+            assert_eq!(r.kind, Some(wisedb_exec::ErrKind::Conflict), "{r:?}");
+            assert_eq!(count(exec), 2);
+        }
+    }
+
+    // TTL: read ke baad aur apply se pehle row expire ho gayi to wo bhi badlaav hai, command ki ghadi se.
+    #[test]
+    fn a_row_that_expires_before_apply_fails_the_read_check() {
+        let (_d, exec, _) = replica(1000);
+        apply(&exec, 1000, TABLE);
+        apply(&exec, 1000, INSERT_TTL);
+        let (_, checks, _) = exec
+            .read_checked(
+                wisedb_exec::ExecLimits::default(),
+                op("kw_get id kw_from t"),
+                usize::MAX,
+            )
+            .unwrap();
+        let r = apply_checked(&exec, 1010, &checks, "kw_put t ( id ) kw_rows ( 2 )");
+        assert_eq!(r.kind, Some(wisedb_exec::ErrKind::Conflict), "{r:?}");
+    }
+
+    // Akeli key ka read (kv get): wo bhi check mein jaata hai, "key thi hi nahi" samet.
+    #[test]
+    fn a_point_read_is_checked_including_a_missing_key() {
+        let (_d, exec, _) = replica(1000);
+        let kv = |value: &[u8]| Op::PutKv {
+            key: b"k".to_vec(),
+            value: value.to_vec(),
+        };
+        let get = || Op::GetKv { key: b"k".to_vec() };
+        let limits = wisedb_exec::ExecLimits::default();
+        for value in [b"one", b"two"] {
+            // Pehle round mein key hai hi nahi, doosre mein purani value hai.
+            let (_, checks, _) = exec.read_checked(limits, get(), usize::MAX).unwrap();
+            assert!(exec.validate_reads(&checks).is_ok());
+            exec.execute(&mut Session::new(), kv(value)).unwrap();
+            assert!(matches!(
+                exec.validate_reads(&checks),
+                Err(wisedb_exec::ExecError::StaleRead)
+            ));
+        }
+    }
+
+    // Purani (check wali nahi) aur nayi log entry dono decode hoti hain; naya variant purani entries ko nahi chhoota.
+    #[test]
+    fn log_entries_with_and_without_read_checks_decode() {
+        let old = r#"{"ops":[{"PutKv":{"key":[1],"value":[2]}}],"now":5}"#;
+        let cmd: Command = serde_json::from_str(old).unwrap();
+        assert_eq!(cmd.ops.len(), 1);
+        let new = r#"{"ops":[{"CheckReads":{"checks":[{"start":[1],"end":null,"digest":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}]}}],"now":5}"#;
+        let cmd: Command = serde_json::from_str(new).unwrap();
+        assert!(matches!(&cmd.ops[0], Op::CheckReads { checks } if checks[0].end.is_none()));
+    }
+
     #[tokio::test]
     async fn snapshot_carries_expiry_and_cluster_clock() {
         let (_d1, source, _) = replica(5);
