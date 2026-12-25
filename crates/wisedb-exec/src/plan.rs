@@ -435,6 +435,14 @@ impl Plan {
         }
     }
 
+    // `describe`, par sort ke upar limit ho to `TopN` (Day 57).
+    pub(crate) fn describe_limited(&self, limit: Option<usize>) -> String {
+        match (self, limit) {
+            (Plan::Sorted { source, .. }, Some(_)) => format!("TopN({})", source.describe()),
+            _ => self.describe(),
+        }
+    }
+
     // Is plan se zyada se zyada ek hi row aa sakti hai?
     pub(crate) fn is_point(&self) -> bool {
         match self {

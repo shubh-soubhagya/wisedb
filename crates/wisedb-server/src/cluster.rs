@@ -471,7 +471,7 @@ impl ClusterBackend {
         }
         for (n, op) in ops.into_iter().enumerate() {
             let stop = match op {
-                Op::Fetch { .. } if s.buffer.is_none() => {
+                Op::Fetch { .. } | Op::Aggregate(_) if s.buffer.is_none() => {
                     if let Err(stop) = self.read_gate(s.consistency).await {
                         Some(stop)
                     } else {
@@ -795,5 +795,17 @@ mod tests {
         let analyze = Op::Analyze { table: "t".into() };
         assert!(is_write(&analyze));
         assert!(!is_write(&Op::Explain(Box::new(analyze))));
+        // Day 57: aggregate sirf read hai, Raft log mein nahi jaata.
+        assert!(!is_write(&Op::Aggregate(Box::new(wisedb_lang::AggQuery {
+            table: "t".into(),
+            items: Vec::new(),
+            filter: None,
+            group: Vec::new(),
+            having: None,
+            having_calls: Vec::new(),
+            order: Vec::new(),
+            limit: None,
+            offset: 1,
+        }))));
     }
 }

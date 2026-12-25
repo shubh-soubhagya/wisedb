@@ -37,6 +37,15 @@ ge = "{{OP_GE}}"                    # bada ya barabar
 between = "{{KW_BETWEEN}}"          # use: <col> {{KW_BETWEEN}} a {{OP_AND}} b
 contains = "{{OP_CONTAINS}}"        # use: <path> {{OP_CONTAINS}} value   (JSON array mein value hai)
 exists = "{{OP_EXISTS}}"            # use: <path> {{OP_EXISTS}}           (path maujood hai)
+alias = "{{KW_AS}}"                 # use: <term> {{KW_AS}} <naam>          (result column ka naam)
+
+# Day 57: aggregate functions. use: {{FN_COUNT}}({{STAR}}), {{FN_SUM}}(likes). Har ek ek hi shabd.
+[functions]
+count = "{{FN_COUNT}}"
+sum = "{{FN_SUM}}"
+avg = "{{FN_AVG}}"
+min = "{{FN_MIN}}"
+max = "{{FN_MAX}}"
 
 # ORDER BY aur index columns ki disha: <col> {{KW_ASC}} / <col> {{KW_DESC}} (kuch na likho to ascending)
 [ordering]
@@ -110,7 +119,7 @@ pattern = "{{KW_INSERT}} <table:ident> ( <cols:ident_list> ) {{KW_VALUES}} <rows
 
 [commands.fetch]
 op = "Fetch"
-pattern = "{{KW_FETCH}} <cols:projection> {{KW_FROM}} <table:ident> [ {{KW_FILTER}} <filter:expr> ] [ {{KW_ORDER_BY}} <order:order_list> ] [ {{KW_LIMIT}} <limit:int> ]"
+pattern = "{{KW_FETCH}} <cols:agg_projection> {{KW_FROM}} <table:ident> [ {{KW_FILTER}} <filter:expr> ] [ {{KW_GROUP_BY}} <group:path_list> ] [ {{KW_HAVING}} <having:having> ] [ {{KW_ORDER_BY}} <order:agg_order> ] [ {{KW_LIMIT}} <limit:int> ] [ {{KW_OFFSET}} <offset:int> ]"
 
 [commands.remove]
 op = "Remove"

@@ -13,7 +13,8 @@ use crate::error::{LangError, Result};
 use crate::language::{Command, Language, OpKind};
 use crate::lexer::{Spanned, Tok};
 use crate::op::{
-    CmpOp, Consistency, Expr, IndexKind, KeySpec, Op, OrderKey, PathAssign, PathColumn, Projection,
+    AggExpr, AggFn, AggItem, AggOrder, AggQuery, CmpOp, Consistency, Expr, IndexKind, KeySpec, Op,
+    OrderKey, PathAssign, PathColumn, Projection,
 };
 use crate::pattern::{Node, SlotKind};
 use crate::prepared::{Prepared, PreparedStmt};
@@ -38,6 +39,11 @@ enum Value {
     Order(Vec<OrderKey>),
     Mode(ConflictMode),
     Statement(Box<Op>),
+    // Day 57: aggregate projection (khaali = star), group keys, sort keys, having (expr, uske calls).
+    Items(Vec<AggItem>),
+    Group(Vec<PathColumn>),
+    AggOrder(Vec<AggOrder>),
+    Having(Expr, Vec<AggItem>),
 }
 
 // Match fail: kahan (token index) aur kya chahiye tha.
@@ -69,6 +75,8 @@ struct Cur<'a> {
     depth: usize,
     // Param marker ka matlab.
     binding: Binding<'a>,
+    // `Some` = abhi having parse ho raha hai; usme mile aggregate calls yahan jama.
+    calls: Option<Vec<AggItem>>,
 }
 
 impl<'a> Cur<'a> {
@@ -80,6 +88,44 @@ impl<'a> Cur<'a> {
             pos: self.pos,
             expected: expected.into(),
         })
+    }
+}
+
+// Seedhe column wali sort key = purana `OrderKey`; nested path ya function ho to `None`.
+fn plain_order_key(o: &AggOrder) -> Option<OrderKey> {
+    match &o.item.expr {
+        AggExpr::Path(p) => p.as_column().map(|c| OrderKey {
+            col: c.to_string(),
+            desc: o.desc,
+        }),
+        AggExpr::Call { .. } => None,
+    }
+}
+
+// Purana `OrderKey` naye roop mein.
+fn order_of(k: OrderKey) -> AggOrder {
+    AggOrder {
+        item: AggItem {
+            expr: AggExpr::Path(JsonPath::key(k.col.clone())),
+            name: k.col,
+        },
+        desc: k.desc,
+    }
+}
+
+// Purana `Projection` naye roop mein (`All` / `None` = khaali list).
+fn items_of(p: Option<Projection>) -> Vec<AggItem> {
+    let item = |name: String, path: JsonPath| AggItem {
+        name,
+        expr: AggExpr::Path(path),
+    };
+    match p {
+        Some(Projection::Columns(cols)) => cols
+            .into_iter()
+            .map(|c| item(c.clone(), JsonPath::key(c)))
+            .collect(),
+        Some(Projection::Paths(paths)) => paths.into_iter().map(|c| item(c.name, c.path)).collect(),
+        Some(Projection::All) | None => Vec::new(),
     }
 }
 
@@ -458,6 +504,22 @@ impl Language {
             self.expect_seq(cur, &[Tok::Sym(")".into())])?;
             return Ok(e);
         }
+        // Day 57: having mein term = aggregate call ya group key / alias ka naam, hamesha `Cmp`.
+        if cur.calls.is_some() {
+            let item = self.agg_term(cur)?;
+            cur.depth = 1;
+            let name = item.name.clone();
+            if let (AggExpr::Call { .. }, Some(calls)) = (&item.expr, cur.calls.as_mut()) {
+                if !calls.contains(&item) {
+                    calls.push(item);
+                }
+            }
+            return self.comparison(cur, &name, |op, value| Expr::Cmp {
+                col: name.clone(),
+                op,
+                value,
+            });
+        }
         let path = self.path(cur)?;
         cur.depth = 1;
         if self.eat_opt(cur, &self.operators.exists) {
@@ -480,6 +542,16 @@ impl Language {
                 value,
             },
         };
+        self.comparison(cur, &path.text(&self.path_sep_text), side)
+    }
+
+    // Term ke baad ka hissa: `between a and b` ya `<op> value`.
+    fn comparison(
+        &self,
+        cur: &mut Cur<'_>,
+        name: &str,
+        side: impl Fn(CmpOp, Datum) -> Expr,
+    ) -> M<Expr> {
         if self.eat_opt(cur, &self.operators.between) {
             // `col between a and b` = `col >= a and col <= b` (beech wala word language ka `and` hi hai)
             let low = self.literal(cur)?;
@@ -503,7 +575,6 @@ impl Language {
         } else if self.eat_seq(cur, &self.operators.gt) {
             CmpOp::Gt
         } else {
-            let name = path.text(&self.path_sep_text);
             return cur.fail(format!("`{name}` ke baad tulna ka operator"));
         };
         let value = self.literal(cur)?;
@@ -513,6 +584,66 @@ impl Language {
     // Optional word (language mein na ho to kabhi match nahi).
     fn eat_opt(&self, cur: &mut Cur<'_>, seq: &Option<Vec<Tok>>) -> bool {
         seq.as_ref().is_some_and(|s| self.eat_seq(cur, s))
+    }
+
+    // `fn ( path | * )`, warna seedha path. Function word tabhi function jab uske turant baad `(` ho, isliye
+    // usi naam ka column bhi chalta hai.
+    fn agg_term(&self, cur: &mut Cur<'_>) -> M<AggItem> {
+        let paren = matches!(cur.toks.get(cur.pos + 1), Some(t) if t.tok == Tok::Sym("(".into()));
+        let found = self.functions.iter().find(|(word, _)| {
+            paren
+                && cur
+                    .peek()
+                    .is_some_and(|t| word.first().is_some_and(|w| self.tok_eq(t, w)))
+        });
+        let Some((word, func)) = found else {
+            let path = self.path(cur)?;
+            return Ok(AggItem {
+                name: path.text(&self.path_sep_text),
+                expr: AggExpr::Path(path),
+            });
+        };
+        // word aur `(` dono khao
+        cur.pos += 2;
+        let star = self.star.as_ref().filter(|s| self.eat_seq(cur, s));
+        let (path, arg) = match star {
+            Some(star) if *func == AggFn::Count => (None, describe(star)),
+            Some(_) => return cur.fail("column / path (star sirf count mein)"),
+            None => {
+                let path = self.path(cur)?;
+                let text = path.text(&self.path_sep_text);
+                (Some(path), text)
+            }
+        };
+        self.expect_seq(cur, &[Tok::Sym(")".into())])?;
+        Ok(AggItem {
+            name: format!("{}({arg})", describe(word)),
+            expr: AggExpr::Call { func: *func, path },
+        })
+    }
+
+    // Projection ka ek term, chahe to alias ke saath.
+    fn agg_item(&self, cur: &mut Cur<'_>) -> M<AggItem> {
+        let mut item = self.agg_term(cur)?;
+        if self.eat_opt(cur, &self.operators.alias) {
+            item.name = self.ident(cur)?;
+        }
+        Ok(item)
+    }
+
+    fn agg_order(&self, cur: &mut Cur<'_>) -> M<AggOrder> {
+        let item = self.agg_term(cur)?;
+        let desc = !self.eat_opt(cur, &self.asc) && self.eat_opt(cur, &self.desc);
+        Ok(AggOrder { item, desc })
+    }
+
+    // Group key: path (param nahi).
+    fn group_key(&self, cur: &mut Cur<'_>) -> M<PathColumn> {
+        let path = self.path(cur)?;
+        Ok(PathColumn {
+            name: path.text(&self.path_sep_text),
+            path,
+        })
     }
 
     // `naam [asc|desc]`: order by aur index columns ke liye.
@@ -540,6 +671,19 @@ impl Language {
             SlotKind::OrderList => Value::Order(self.list(cur, Self::order_key)?),
             SlotKind::Path => Value::Path(self.path(cur)?),
             SlotKind::Statement => Value::Statement(Box::new(self.statement(cur)?)),
+            SlotKind::AggProjection => match &self.star {
+                Some(star) if self.eat_seq(cur, star) => Value::Items(Vec::new()),
+                _ => Value::Items(self.list(cur, Self::agg_item)?),
+            },
+            SlotKind::PathList => Value::Group(self.list(cur, Self::group_key)?),
+            SlotKind::AggOrder => Value::AggOrder(self.list(cur, Self::agg_order)?),
+            SlotKind::Having => {
+                cur.calls = Some(Vec::new());
+                let expr = self.expr(cur);
+                // fail ho ya pass, having mode yahin band
+                let calls = cur.calls.take().unwrap_or_default();
+                Value::Having(expr?, calls)
+            }
             SlotKind::Projection => match &self.star {
                 Some(star) if self.eat_seq(cur, star) => Value::Projection(Projection::All),
                 _ => Value::Projection(self.projection(cur)?),
@@ -697,6 +841,7 @@ impl Language {
             nest: 0,
             depth: 0,
             binding,
+            calls: None,
         };
         let mut caps = HashMap::new();
         self.match_nodes(cmd, &cmd.nodes, &mut cur, &mut caps)?;
@@ -948,19 +1093,59 @@ impl Language {
                 }
             }
             OpKind::Fetch => {
-                let cols = match c.remove("cols") {
-                    Some(Value::Projection(p)) => p,
+                let table = ident(c, "table")?;
+                let filter = expr(c, "filter");
+                let limit = uint(c, "limit")?;
+                let offset = uint(c, "offset")?;
+                let group = match c.remove("group") {
+                    Some(Value::Group(g)) => g,
+                    _ => Vec::new(),
+                };
+                let (having, having_calls) = match c.remove("having") {
+                    Some(Value::Having(e, calls)) => (Some(e), calls),
+                    _ => (None, Vec::new()),
+                };
+                let (cols, order) = (c.remove("cols"), c.remove("order"));
+                let simple = group.is_empty() && having.is_none() && offset.is_none();
+                // Aggregate kuch nahi to purana `Fetch` hi (planner, cursor, streaming waise ke waise).
+                let plain_cols = match &cols {
+                    Some(Value::Projection(p)) => Some(p.clone()),
+                    Some(Value::Items(items)) => self.plain_projection(items),
                     _ => return Err("slot `cols` nahi mila".into()),
                 };
-                Op::Fetch {
-                    table: ident(c, "table")?,
-                    cols,
-                    filter: expr(c, "filter"),
-                    limit: uint(c, "limit")?,
-                    order: match c.remove("order") {
-                        Some(Value::Order(v)) => v,
-                        _ => Vec::new(),
+                let plain_order = match &order {
+                    None => Some(Vec::new()),
+                    Some(Value::Order(v)) => Some(v.clone()),
+                    Some(Value::AggOrder(v)) => v.iter().map(plain_order_key).collect(),
+                    _ => return Err("slot `order` galat".into()),
+                };
+                match (simple, plain_cols, plain_order) {
+                    (true, Some(cols), Some(order)) => Op::Fetch {
+                        table,
+                        cols,
+                        filter,
+                        limit,
+                        order,
                     },
+                    (_, plain_cols, _) => Op::Aggregate(Box::new(AggQuery {
+                        table,
+                        items: match cols {
+                            Some(Value::Items(v)) => v,
+                            // purane `projection` slot wali language mein bhi offset / group chale
+                            _ => items_of(plain_cols),
+                        },
+                        filter,
+                        group,
+                        having,
+                        having_calls,
+                        order: match order {
+                            Some(Value::AggOrder(v)) => v,
+                            Some(Value::Order(v)) => v.into_iter().map(order_of).collect(),
+                            _ => Vec::new(),
+                        },
+                        limit,
+                        offset: offset.unwrap_or(0),
+                    })),
                 }
             }
             OpKind::Remove => Op::Remove {
@@ -1065,6 +1250,37 @@ impl Language {
                     limit: uint(c, "limit")?,
                 }
             }
+        })
+    }
+
+    // Aggregate / alias ke bina items = purana `Projection`; warna `None`.
+    fn plain_projection(&self, items: &[AggItem]) -> Option<Projection> {
+        if items.is_empty() {
+            return Some(Projection::All);
+        }
+        let paths: Vec<&JsonPath> = items
+            .iter()
+            .map(|i| match &i.expr {
+                AggExpr::Path(p) if p.text(&self.path_sep_text) == i.name => Some(p),
+                _ => None,
+            })
+            .collect::<Option<_>>()?;
+        let plain: Option<Vec<String>> = paths
+            .iter()
+            .map(|p| p.as_column().map(str::to_string))
+            .collect();
+        Some(match plain {
+            Some(cols) => Projection::Columns(cols),
+            None => Projection::Paths(
+                items
+                    .iter()
+                    .zip(paths)
+                    .map(|(i, p)| PathColumn {
+                        name: i.name.clone(),
+                        path: p.clone(),
+                    })
+                    .collect(),
+            ),
         })
     }
 

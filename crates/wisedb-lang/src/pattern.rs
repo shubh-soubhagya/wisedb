@@ -41,6 +41,14 @@ pub enum SlotKind {
     Path,
     /// Poora read statement (Day 56: explain ke andar).
     Statement,
+    /// Path / `fn(path)` list, alias ke saath, ya star (Day 57).
+    AggProjection,
+    /// Group keys: path list (Day 57).
+    PathList,
+    /// Group filter: expression jisme aggregate calls bhi (Day 57).
+    Having,
+    /// `term [asc|desc]`, ...: term = path / alias / function (Day 57).
+    AggOrder,
 }
 
 impl SlotKind {
@@ -62,6 +70,10 @@ impl SlotKind {
             "order_list" => Self::OrderList,
             "path" => Self::Path,
             "statement" => Self::Statement,
+            "agg_projection" => Self::AggProjection,
+            "path_list" => Self::PathList,
+            "having" => Self::Having,
+            "agg_order" => Self::AggOrder,
             _ => return None,
         })
     }
