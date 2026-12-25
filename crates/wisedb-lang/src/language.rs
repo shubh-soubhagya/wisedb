@@ -141,6 +141,8 @@ pub enum OpKind {
     SetConflictMode,
     /// `Op::ShowConflicts`.
     ShowConflicts,
+    /// `Op::LockRows`.
+    LockRows,
 }
 
 impl OpKind {
@@ -167,6 +169,7 @@ impl OpKind {
             "ShowMemory" => Self::ShowMemory,
             "SetConflictMode" => Self::SetConflictMode,
             "ShowConflicts" => Self::ShowConflicts,
+            "LockRows" => Self::LockRows,
             _ => return None,
         })
     }
@@ -205,6 +208,12 @@ impl OpKind {
                 ("limit", Int, false),
             ],
             Self::Remove => &[("table", Ident, true), ("filter", Expr, true)],
+            Self::LockRows => &[
+                ("table", Ident, true),
+                ("cols", Projection, true),
+                ("filter", Expr, false),
+                ("limit", Int, false),
+            ],
             Self::Modify => &[
                 ("table", Ident, true),
                 ("set", Assignments, true),

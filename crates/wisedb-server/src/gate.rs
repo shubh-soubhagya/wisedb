@@ -184,7 +184,8 @@ pub type Pressure = Box<dyn Fn() -> Option<String> + Send + Sync>;
 /// Request ke zinda rehne tak ka haq: semaphore permit + inflight ginti. Drop par dono wapas.
 /// Blocking kaam ke closure mein move karo, taaki timeout ke baad bhi kaam khatam hone tak ginti rahe.
 pub struct Admission {
-    _permit: OwnedSemaphorePermit,
+    // `None` = lock holder (`admit_holder`): wo lane ki jagah nahi leta.
+    _permit: Option<OwnedSemaphorePermit>,
     _inflight: InflightGuard,
 }
 
@@ -245,6 +246,20 @@ impl Gate {
         self.enter(class, false).await
     }
 
+    /// Row lock pakde hue session ki request (Day 42): lane ki seema aur queue se bahar. Warna saari jagah usi lock ke
+    /// waiters ghere hote aur holder ka Commit kabhi andar nahi aata (sab lock timeout tak atke). Drain mein ginti wahi.
+    pub fn admit_holder(self: &Arc<Self>) -> Result<Admission, Status> {
+        self.inflight.fetch_add(1, Ordering::SeqCst);
+        let guard = InflightGuard(Arc::clone(self));
+        if self.draining.load(Ordering::SeqCst) {
+            return Err(Status::unavailable("server band ho raha hai (drain)"));
+        }
+        Ok(Admission {
+            _permit: None,
+            _inflight: guard,
+        })
+    }
+
     async fn enter(self: &Arc<Self>, class: Class, shed: bool) -> Result<Admission, Status> {
         // Pehle ginti badhao, PHIR drain dekho: warna `start_drain` + `wait_idle` ke beech ek request ginti se bahar
         // phisal kar andar aa sakti thi.
@@ -280,7 +295,7 @@ impl Gate {
         };
         self.record_wait(asked.elapsed());
         Ok(Admission {
-            _permit: permit,
+            _permit: Some(permit),
             _inflight: guard,
         })
     }

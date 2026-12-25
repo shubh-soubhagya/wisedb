@@ -152,3 +152,7 @@ levels = { strict = "md_strict", last_writer_wins = "md_lww" }
 [commands.show_conflicts]
 op = "ShowConflicts"
 pattern = "kw_conflicts"
+
+[commands.lock_rows]
+op = "LockRows"
+pattern = "kw_hold <cols:projection> kw_from <table:ident> [ kw_when <filter:expr> ] [ kw_cap <limit:int> ]"
