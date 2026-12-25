@@ -211,3 +211,13 @@ Index build 4.6 s. Bahut common value par `limit` ke saath scan tez hai; Day 56 
 | group by, 100 groups | HashAgg(SeqScan) | 2.4 s | 33 KiB |
 | order by + limit 10 | TopN(SeqScan) | 2.3 s | 2 KiB |
 | order by (poora sort) | Sort(SeqScan) | 4.8 s | 132 MiB |
+
+## Async lag (decision 0056, `bench_durability`)
+Windows laptop, NTFS. `async_lag_max_ms` = sabse purani bina-fsync Async write ki umar.
+| haalat | lag max (ms), 1 / 16 / 64 threads |
+|---|---|
+| khaali machine (8+ runs) | 22-64 / 21-58 / 26-31 |
+| disk par bahari load, backpressure band | 172-703 / 48-973 / 31-1132 |
+| disk par bahari load, `--async-max-late-ms 100` | 36-429 / 29-424 / 96-1401 |
+
+Load ke saath lag fsync latency hi hai (dono taraf); backpressure sirf ye pakka karta hai ki us dauran naye acks purani bina-fsync writes ke peeche na jamte jaayein. `ASYNC_MAX_LATE_MS=0` se band karke tulna.

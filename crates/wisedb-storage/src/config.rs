@@ -18,6 +18,7 @@
 //! compaction_rate_bytes = 0        # bytes/sec, 0 = koi limit nahi
 //! max_manifest_bytes = 4194304     # 0 = rewrite band
 //! async_sync_ms = 10               # Async writes kitni der mein fsync hon
+//! async_max_late_ms = 100          # fsync itna late ho to Async writers rukein (0 = kabhi nahi)
 //! max_levels = 7                   # L0..L6
 //! l1_bytes = 67108864              # L1 ka lakshya size
 //! level_multiplier = 10            # har agla level itne guna
@@ -104,6 +105,10 @@ impl DbOptions {
         // 0 = syncer bina ruke ghoomta; ek ghante se bada = "Async" ka matlab hi nahi bachta.
         if !(1..=3_600_000).contains(&self.async_sync_ms) {
             return Err(invalid("async_sync_ms 1 se 3600000 ke beech hona chahiye"));
+        }
+        // 0 = backpressure band. Ek ghante se badi seema ka koi matlab nahi.
+        if self.async_max_late_ms > 3_600_000 {
+            return Err(invalid("async_max_late_ms 3600000 se bada nahi ho sakta"));
         }
         // Bahut chhota block har entry ko apna block bana deta hai; bahut bada ek lookup mein MBs padhwata hai.
         if !(64..=16 * 1024 * 1024).contains(&self.sstable.block_size) {

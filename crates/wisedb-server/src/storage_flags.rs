@@ -5,7 +5,7 @@
 use wisedb_storage::DbOptions;
 
 /// Usage line mein jodne ke liye.
-pub const STORAGE_USAGE: &str = "[--max-wal-age-secs 300] [--max-wal-bytes 67108864] [--compaction-threads 1] [--l0-compaction-trigger 4] [--l0-slowdown-trigger 12] [--l0-stop-trigger 20] [--compaction-rate-mb 0] [--max-manifest-mb 4] [--async-sync-ms 10] [--max-levels 7] [--l1-bytes 67108864] [--level-multiplier 10] [--twcs-window 86400] [--tombstone-ratio 0.2] [--tombstone-min-age-secs 600]";
+pub const STORAGE_USAGE: &str = "[--max-wal-age-secs 300] [--max-wal-bytes 67108864] [--compaction-threads 1] [--l0-compaction-trigger 4] [--l0-slowdown-trigger 12] [--l0-stop-trigger 20] [--compaction-rate-mb 0] [--max-manifest-mb 4] [--async-sync-ms 10] [--async-max-late-ms 100] [--max-levels 7] [--l1-bytes 67108864] [--level-multiplier 10] [--twcs-window 86400] [--tombstone-ratio 0.2] [--tombstone-min-age-secs 600]";
 
 // `--naam value` ka number; flag na ho to `None`, value na ho ya number na ho to error.
 fn number(args: &[String], name: &str) -> Result<Option<u64>, String> {
@@ -53,6 +53,9 @@ pub fn storage_options(args: &[String], base: DbOptions) -> Result<DbOptions, St
     if let Some(v) = number(args, "--async-sync-ms")? {
         options.async_sync_ms = v;
     }
+    if let Some(v) = number(args, "--async-max-late-ms")? {
+        options.async_max_late_ms = v;
+    }
     if let Some(v) = number(args, "--max-levels")? {
         options.max_levels = as_count(v);
     }
@@ -97,7 +100,7 @@ mod tests {
         let o = parse(
             "--max-wal-age-secs 7 --max-wal-bytes 8000 --compaction-threads 3 --l0-compaction-trigger 5 \
              --l0-slowdown-trigger 9 --l0-stop-trigger 11 --compaction-rate-mb 2 --max-manifest-mb 6 \
-             --async-sync-ms 25 --max-levels 4 --l1-bytes 9000 --level-multiplier 3 --twcs-window 60 \
+             --async-sync-ms 25 --async-max-late-ms 40 --max-levels 4 --l1-bytes 9000 --level-multiplier 3 --twcs-window 60 \
              --tombstone-ratio 0.35 --tombstone-min-age-secs 90",
         );
         assert_eq!(
@@ -112,6 +115,7 @@ mod tests {
                 compaction_rate_bytes: 2 * 1024 * 1024,
                 max_manifest_bytes: 6 * 1024 * 1024,
                 async_sync_ms: 25,
+                async_max_late_ms: 40,
                 max_levels: 4,
                 l1_bytes: 9000,
                 level_multiplier: 3,

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
-use wisedb_storage::MvccDb;
+use wisedb_storage::{Db, DbOptions, MvccDb};
 use wisedb_txn::{Durability, TxnManager};
 
 // Har config itni der chalta hai (kul commits ki jagah waqt: Strict aur Async ki raftaar bahut alag hai).
@@ -15,7 +15,16 @@ const RUN: Duration = Duration::from_secs(3);
 // `threads` writers, har ek lagataar single-key commits `level` par.
 fn run(threads: usize, level: Durability) {
     let dir = TempDir::new().expect("dir");
-    let db = Arc::new(MvccDb::open(dir.path()).expect("open"));
+    // `ASYNC_MAX_LATE_MS` se backpressure ki seema badlo (0 = band), tulna ke liye.
+    let mut options = DbOptions::default();
+    if let Some(v) = std::env::var("ASYNC_MAX_LATE_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        options.async_max_late_ms = v;
+    }
+    let db = Db::open_with_options(dir.path(), options).expect("open");
+    let db = Arc::new(MvccDb::new(db));
     let mgr = TxnManager::open(db).expect("txn");
     let started = Instant::now();
     let writers: Vec<_> = (0..threads)
@@ -40,10 +49,11 @@ fn run(threads: usize, level: Durability) {
     let secs = started.elapsed().as_secs_f64();
     let m = mgr.engine().inner().metrics();
     println!(
-        "{level:?} threads={threads:>2}: {:>9.0} writes/s, {:>6.0} fsyncs/s, async_lag_max_ms={}",
+        "{level:?} threads={threads:>2}: {:>9.0} writes/s, {:>6.0} fsyncs/s, async_lag_max_ms={}, backpressured={}",
         commits as f64 / secs,
         m.group_syncs as f64 / secs,
-        m.async_lag_max_ms
+        m.async_lag_max_ms,
+        m.async_backpressure
     );
 }
 

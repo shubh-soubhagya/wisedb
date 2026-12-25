@@ -136,6 +136,10 @@ pub struct DbOptions {
     /// `Durability::Async` writes ko background thread itne milliseconds ke andar fsync karta hai. Default 10. Crash mein
     /// lagbhag itni der ke Async writes ja sakte hain. Sirf `SyncMode::EveryWrite` mein maayne rakhta hai.
     pub async_sync_ms: u64,
+    /// Async fsync `async_sync_ms` se itne milliseconds se zyada late ho (disk atki ho) to naye `Async` writers khud
+    /// durable hone tak rukte hain (backpressure). Isse crash mein ja sakne wale saare acked writes ek dusre ke
+    /// `async_sync_ms + async_max_late_ms` ke andar ke hote hain, fsync kitna bhi dheema ho. Default 100; 0 = band.
+    pub async_max_late_ms: u64,
     /// Kul levels, L0 samet (7 = L0..L6). Default 7. Pehle se isse gehra data ho to wo waise hi padha jaata hai.
     pub max_levels: usize,
     /// L1 ka lakshya size (bytes); isse bada ho to compaction data L2 mein bhejti hai. Default 64 MiB.
@@ -180,6 +184,7 @@ impl Default for DbOptions {
             compaction_rate_bytes: 0,
             max_manifest_bytes: 4 * 1024 * 1024,
             async_sync_ms: 10,
+            async_max_late_ms: 100,
             max_levels: 7,
             l1_bytes: 64 * 1024 * 1024,
             level_multiplier: 10,
@@ -408,8 +413,17 @@ struct Group {
     // `pending` mein abhi padi sabse purani Async write ka waqt (`None` = koi Async write fsync ka intezaar nahi kar rahi).
     // Background syncer isi se apni deadline nikalta hai, aur lag metric bhi.
     async_since: Option<Instant>,
+    // Chal rahe fsync wale batch ki sabse purani Async write ka waqt: wo bhi abhi durable nahi.
+    inflight_since: Option<Instant>,
     // Ab tak ka sabse bada "Async append -> fsync poora" antar, milliseconds.
     async_lag_max_ms: u64,
+}
+
+impl Group {
+    // Sabse purani Async write jo abhi disk par pakki nahi (chal rahe batch ki pehle, warna pending wali).
+    fn oldest_unsynced(&self) -> Option<Instant> {
+        self.inflight_since.or(self.async_since)
+    }
 }
 
 // Saare threads (writers, readers, flusher) ki saanjhi cheezein.
@@ -454,6 +468,9 @@ struct Inner {
     // Sirf tests: flush ke state swap ke TURANT baad flusher ko yahan rok kar race ko deterministic banane ke liye.
     #[cfg(test)]
     after_swap_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    // Sirf tests: leader ke fsync se theek pehle chalta hai (atki hui disk banane ke liye).
+    #[cfg(test)]
+    before_sync_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 fn wal_path(dir: &Path, id: u64) -> PathBuf {
@@ -613,6 +630,19 @@ fn any_overlap(levels: &[Vec<Arc<TableHandle>>], lo: &[u8], hi: &[u8]) -> bool {
 }
 
 impl Inner {
+    // Sirf tests: fsync se pehle wala hook (group lock chhoota hua hai).
+    #[cfg(test)]
+    fn run_before_sync_hook(&self) {
+        let hook = self
+            .before_sync_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(h) = hook {
+            h();
+        }
+    }
+
     // Sirf tests: hook ho to chalao (flusher thread isi mein ruk sakta hai).
     #[cfg(test)]
     fn run_after_swap_hook(&self) {
@@ -898,8 +928,8 @@ impl Inner {
         // EveryWrite mein sync yahan nahi: lock chhodne ke baad group commit mein (kai writers ek sync baantte hain).
         let group_commit = self.options.sync_mode == SyncMode::EveryWrite;
         let seq = ws.next_seq + 1;
-        // Async write ne buffer seema paar kar di: lock chhodne ke baad khud sync karwana hai.
-        let mut buffer_full = false;
+        // Async write ko khud sync karwana hai (buffer bhar gaya, ya fsync bahut late hai): lock chhodne ke baad.
+        let mut must_wait = false;
         if group_commit {
             // Sirf encode + buffer mein; file mein likhna aur sync leader ka kaam hai. Pehle ka koi sticky error ho
             // to yahin (MemTable chhue bina) Err.
@@ -916,7 +946,17 @@ impl Inner {
                     g.async_since = Some(Instant::now());
                     self.group_cv.notify_all();
                 }
-                buffer_full = g.pending.len() >= ASYNC_BUFFER_LIMIT;
+                let buffer_full = g.pending.len() >= ASYNC_BUFFER_LIMIT;
+                // Sabse purani bina-fsync write apni deadline se bahut aage: is write ka ack uske peeche mat jodo,
+                // warna disk atke rehne tak loss window badhti hi rehti.
+                let late = self.options.async_max_late_ms;
+                let limit = Duration::from_millis(self.options.async_sync_ms.saturating_add(late));
+                let too_late =
+                    late > 0 && g.oldest_unsynced().is_some_and(|t| t.elapsed() >= limit);
+                if too_late {
+                    Metrics::inc(&self.ctx.metrics.async_backpressure);
+                }
+                must_wait = buffer_full || too_late;
             }
             drop(g);
             ws.group_bytes += bytes.len() as u64;
@@ -958,8 +998,8 @@ impl Inner {
         }
         // Lock chhodo (doosre writers likh sakein); durable hone ka intezaar caller ka kaam hai.
         drop(ws);
-        // Backpressure: disk se tez Async writers RAM ko bina seema na bharein.
-        if buffer_full {
+        // Backpressure: disk se tez Async writers RAM (ya loss window) ko bina seema na badhayein.
+        if must_wait {
             self.wait_durable(seq)?;
         }
         Ok(seq)
@@ -1001,10 +1041,13 @@ impl Inner {
         g.syncing = true;
         // Is batch ki Async writes ab leader ke zimme; aage aane wali nayi `async_since` banayengi.
         let async_since = g.async_since.take();
+        g.inflight_since = async_since;
         let batch = std::mem::take(&mut g.pending);
         let target = g.appended;
         let handle = Arc::clone(&g.handle);
         drop(g);
+        #[cfg(test)]
+        self.run_before_sync_hook();
         let result = (|| -> io::Result<()> {
             // `&File` par Write: handle append mode mein khula hai, to ye hamesha file ke aakhir par likhta hai.
             (&*handle).write_all(&batch)?;
@@ -1012,6 +1055,7 @@ impl Inner {
         })();
         let mut g = self.lock_group();
         g.syncing = false;
+        g.inflight_since = None;
         g.sync_calls += 1;
         match result {
             Ok(()) => {
@@ -2426,6 +2470,7 @@ impl Db {
                 handle: Arc::new(wal.clone_file()?),
                 err: None,
                 async_since: None,
+                inflight_since: None,
                 async_lag_max_ms: 0,
             }),
             group_cv: Condvar::new(),
@@ -2455,6 +2500,8 @@ impl Db {
             _lock: lock,
             #[cfg(test)]
             after_swap_hook: Mutex::new(None),
+            #[cfg(test)]
+            before_sync_hook: Mutex::new(None),
         });
         // `Db` pehle: beech mein koi spawn fail ho to Drop baaki threads band kar de.
         let mut db = Self {
@@ -2645,6 +2692,16 @@ impl Db {
             .crash_next_rewrite(point);
     }
 
+    // Sirf tests: har fsync se pehle `hook` chalega.
+    #[cfg(test)]
+    pub(crate) fn set_before_sync_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        *self
+            .inner
+            .before_sync_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(hook);
+    }
+
     // Sirf tests: flusher state swap ke baad `hook` chalayega (use rok kar race ko deterministic banate hain).
     #[cfg(test)]
     pub(crate) fn set_after_swap_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
@@ -2666,9 +2723,9 @@ impl Db {
         }
         let g = self.inner.lock_group();
         snapshot.group_syncs = g.sync_calls;
-        // Abhi ka lag: sabse purani bina-fsync Async write ki umar.
+        // Abhi ka lag: sabse purani bina-fsync Async write ki umar (chal rahe fsync wali bhi ginti mein).
         snapshot.async_lag_ms = g
-            .async_since
+            .oldest_unsynced()
             .map_or(0, |since| since.elapsed().as_millis() as u64);
         snapshot.async_lag_max_ms = g.async_lag_max_ms;
         snapshot
