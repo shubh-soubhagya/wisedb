@@ -22,6 +22,8 @@
 //! l1_bytes = 67108864              # L1 ka lakshya size
 //! level_multiplier = 10            # har agla level itne guna
 //! twcs_window_secs = 86400         # time-window family ka default window
+//! tombstone_ratio_percent = 20     # itne % se zyada tombstone / expired wali file compact ho (0 = band)
+//! tombstone_min_age_secs = 600     # ... par sirf itni purani file
 //! sync_mode = "every_write"        # ya "os_decides", ya { every_n = 1000 }
 //!
 //! [sstable]
@@ -87,6 +89,11 @@ impl DbOptions {
         if self.twcs_window_secs == 0 {
             return Err(invalid("twcs_window_secs 0 nahi ho sakta"));
         }
+        if self.tombstone_ratio_percent > 100 {
+            return Err(invalid(
+                "tombstone_ratio_percent 100 se zyada nahi ho sakta",
+            ));
+        }
         if self.l1_bytes == 0 {
             return Err(invalid("l1_bytes 0 nahi ho sakta"));
         }
@@ -147,6 +154,8 @@ mod tests {
             l1_bytes = 7000000
             level_multiplier = 8
             twcs_window_secs = 3600
+            tombstone_ratio_percent = 35
+            tombstone_min_age_secs = 90
 
             [sstable]
             block_size = 8192
@@ -186,6 +195,13 @@ mod tests {
             (5, 7_000_000, 8)
         );
         assert_eq!(options.twcs_window_secs, 3600);
+        assert_eq!(
+            (
+                options.tombstone_ratio_percent,
+                options.tombstone_min_age_secs
+            ),
+            (35, 90)
+        );
         assert_eq!(options.sstable.block_size, 8192);
         assert_eq!(options.sstable.bloom_bits_per_key, 12);
     }
@@ -253,6 +269,7 @@ mod tests {
             "l1_bytes = 0",
             "level_multiplier = 1",
             "twcs_window_secs = 0",
+            "tombstone_ratio_percent = 101",
             "[sstable]\nblock_size = 8",
             "[sstable]\nblock_size = 1073741824",
             "[sstable]\nbloom_bits_per_key = 65",

@@ -40,6 +40,7 @@ fn table() -> TableSchema {
         clustering_key: vec![],
         durability: None,
         conflict_mode: Default::default(),
+        default_ttl_secs: None,
         vector_cols: vec![],
         indexes: vec![],
         inverted: vec![],

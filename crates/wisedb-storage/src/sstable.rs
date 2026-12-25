@@ -21,6 +21,11 @@
 //! - **Footer**: `index_offset (8B) | bloom_offset (8B) | entries (8B) | footer_crc (4B) | magic (8B)`.
 //!   `footer_crc` pehle 24 bytes par. Reader sabse pehle yahi padhta hai, isliye iski jagah fixed hai.
 //!
+//! # v3 (Day 51): properties block
+//! File mein tombstone ya TTL entry ho tabhi: bloom ke baad `version (1B) | tombstones | expiring | min_expire |
+//! max_expire` (har ek 8B) `| crc32`, aur footer 44 bytes ka: `index_offset | bloom_offset | entries | props_offset |
+//! footer_crc (pehle 32 bytes) | magic "WISEDBS3"`. Aisi entries na hon to file byte-ba-byte v2 hi rehti hai.
+//!
 //! Saare numbers little-endian. Har hissa apne crc se bandha hai, isliye disk ki kharabi
 //! (bit rot, adhoori likhai) padhte waqt pakdi jaati hai, chupchaap galat data nahi milta.
 //!
@@ -35,6 +40,7 @@ use bytes::Bytes;
 
 use crate::bloom::{key_hash, Bloom};
 use crate::error::{Result, StorageError};
+use crate::filter::{CompactionFilter, EntryClass};
 use crate::fsutil::sync_dir;
 use crate::memtable::{Entry, MemTable};
 
@@ -46,6 +52,14 @@ pub const DEFAULT_BLOOM_BITS_PER_KEY: usize = 10;
 pub const MAGIC: u64 = u64::from_le_bytes(*b"WISEDBS2");
 /// Footer ki length: index_offset (8) + bloom_offset (8) + entries (8) + crc (4) + magic (8).
 pub const FOOTER_LEN: usize = 36;
+/// v3 footer ke aakhri 8 bytes: ASCII "WISEDBS3" (properties block wali file, Day 51).
+pub const MAGIC_V3: u64 = u64::from_le_bytes(*b"WISEDBS3");
+/// v3 footer ki length: v2 + props_offset (8).
+pub const FOOTER_V3_LEN: usize = 44;
+/// Properties block ka apna format version.
+pub(crate) const PROPS_VERSION: u8 = 1;
+/// Properties block ka payload (crc ke bina): version + 4 `u64`.
+pub(crate) const PROPS_LEN: usize = 33;
 /// Har block/index/bloom ke aakhir mein crc32 ke bytes.
 pub const CRC_LEN: usize = 4;
 
@@ -73,6 +87,64 @@ pub struct SsTableInfo {
     pub blocks: usize,
     /// Poori file ka size bytes mein.
     pub file_size: u64,
+}
+
+/// SSTable ki properties (Day 51): tombstone / TTL compaction ka faisla inse, file padhe bina.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TableProperties {
+    /// Delete markers (storage ya MVCC tombstone).
+    pub tombstones: u64,
+    /// TTL wali entries.
+    pub expiring: u64,
+    /// TTL entries mein sabse pehla `expire_at` (koi na ho to 0).
+    pub min_expire_at: u64,
+    /// TTL entries mein sabse aakhri `expire_at` (koi na ho to 0).
+    pub max_expire_at: u64,
+}
+
+impl TableProperties {
+    // Ek entry ko ginti mein jodo.
+    fn add(&mut self, class: EntryClass) {
+        self.tombstones += u64::from(class.tombstone);
+        if class.expire_at != 0 {
+            // Pehli TTL entry min tay karti hai.
+            self.min_expire_at = if self.expiring == 0 {
+                class.expire_at
+            } else {
+                self.min_expire_at.min(class.expire_at)
+            };
+            self.max_expire_at = self.max_expire_at.max(class.expire_at);
+            self.expiring += 1;
+        }
+    }
+
+    /// `horizon` tak kitni TTL entries expire ho chuki hongi (andaaza: min..max ke beech barabar phaili maan kar).
+    pub fn expired_estimate(&self, horizon: u64) -> u64 {
+        if self.expiring == 0 || horizon < self.min_expire_at {
+            return 0;
+        }
+        if horizon >= self.max_expire_at {
+            return self.expiring;
+        }
+        // Yahan min <= horizon < max, to hara (denominator) kabhi 0 nahi.
+        let done = u128::from(horizon - self.min_expire_at);
+        let span = u128::from(self.max_expire_at - self.min_expire_at);
+        (u128::from(self.expiring) * done / span) as u64
+    }
+
+    // Disk ka roop (crc alag lagta hai).
+    fn encode(&self) -> Vec<u8> {
+        let mut out = vec![PROPS_VERSION];
+        for n in [
+            self.tombstones,
+            self.expiring,
+            self.min_expire_at,
+            self.max_expire_at,
+        ] {
+            out.extend_from_slice(&n.to_le_bytes());
+        }
+        out
+    }
 }
 
 /// Writer ke settings.
@@ -129,6 +201,8 @@ pub struct SsTableBuilder {
     hashes: Vec<u64>,
     // Ab tak kitni entries aayi.
     entries: u64,
+    // Tombstone / TTL ki ginti (Day 51).
+    properties: TableProperties,
 }
 
 impl Default for SsTableBuilder {
@@ -154,6 +228,7 @@ impl SsTableBuilder {
             last_key: None,
             hashes: Vec::new(),
             entries: 0,
+            properties: TableProperties::default(),
         }
     }
 
@@ -171,6 +246,16 @@ impl SsTableBuilder {
     ///
     /// Sorted order isliye zaroori hai ki index ka binary search tabhi chalta hai.
     pub fn add(&mut self, key: &[u8], entry: &Entry) -> Result<()> {
+        self.add_classified(key, entry, EntryClass::of(entry))
+    }
+
+    // `add`, par entry ki kism upar ki layer (compaction filter) batati hai.
+    pub(crate) fn add_classified(
+        &mut self,
+        key: &[u8],
+        entry: &Entry,
+        class: EntryClass,
+    ) -> Result<()> {
         // Pichhli key se badi honi chahiye (barabar bhi galat: ek key ki ek hi entry).
         if let Some(last) = &self.last_key {
             if key <= last.as_slice() {
@@ -210,6 +295,7 @@ impl SsTableBuilder {
             None => self.last_key = Some(key.to_vec()),
         }
         self.entries += 1;
+        self.properties.add(class);
         // Block bhar gaya to band karo. Entry kabhi do blocks mein nahi bantti.
         if self.cur.len() >= self.options.block_size {
             self.finish_block()?;
@@ -266,14 +352,26 @@ impl SsTableBuilder {
         // Offsets: index data blocks ke turant baad, bloom index ke turant baad.
         let index_offset = self.blocks.len() as u64;
         let bloom_offset = index_offset + index_bytes.len() as u64;
+        // Properties sirf tab jab kuch batane ko ho (warna file v2 hi rehti hai).
+        let props = self.properties;
+        let v3 = props.tombstones > 0 || props.expiring > 0;
+        let mut props_bytes = Vec::new();
+        if v3 {
+            props_bytes = props.encode();
+            push_crc(&mut props_bytes);
+        }
 
-        // Footer: index_offset | bloom_offset | entries | crc (pehle 24 bytes ka) | magic.
-        let mut footer = Vec::with_capacity(FOOTER_LEN);
+        // Footer: offsets | entries | (v3: props_offset) | crc | magic.
+        let mut footer = Vec::with_capacity(FOOTER_V3_LEN);
         footer.extend_from_slice(&index_offset.to_le_bytes());
         footer.extend_from_slice(&bloom_offset.to_le_bytes());
         footer.extend_from_slice(&self.entries.to_le_bytes());
+        if v3 {
+            let props_offset = bloom_offset + bloom_bytes.len() as u64;
+            footer.extend_from_slice(&props_offset.to_le_bytes());
+        }
         push_crc(&mut footer);
-        footer.extend_from_slice(&MAGIC.to_le_bytes());
+        footer.extend_from_slice(&if v3 { MAGIC_V3 } else { MAGIC }.to_le_bytes());
 
         // tmp file mein likho, disk par pakka karo, phir asli naam par rename karo.
         let tmp = tmp_path(path);
@@ -282,6 +380,7 @@ impl SsTableBuilder {
             file.write_all(&self.blocks)?;
             file.write_all(&index_bytes)?;
             file.write_all(&bloom_bytes)?;
+            file.write_all(&props_bytes)?;
             file.write_all(&footer)?;
             // sync_all: data sach mein disk par, rename se pehle.
             file.sync_all()?;
@@ -303,7 +402,7 @@ impl SsTableBuilder {
         Ok(SsTableInfo {
             entries: self.entries,
             blocks: self.index.len(),
-            file_size: bloom_offset + bloom_bytes.len() as u64 + FOOTER_LEN as u64,
+            file_size: bloom_offset + (bloom_bytes.len() + props_bytes.len() + footer.len()) as u64,
         })
     }
 }
@@ -329,10 +428,21 @@ pub fn write_memtable_with(
     path: &Path,
     options: SsTableOptions,
 ) -> Result<SsTableInfo> {
+    write_memtable_classified(memtable, path, options, None)
+}
+
+// `write_memtable_with`, properties ke liye upar ki layer se entry ki kism poochkar.
+pub(crate) fn write_memtable_classified(
+    memtable: &MemTable,
+    path: &Path,
+    options: SsTableOptions,
+    filter: Option<&dyn CompactionFilter>,
+) -> Result<SsTableInfo> {
     let mut builder = SsTableBuilder::with_options(options);
     // `MemTable::iter` sorted order mein deta hai, jo builder ko chahiye.
     for (key, entry) in memtable.iter() {
-        builder.add(&key, &entry)?;
+        let class = filter.map_or_else(|| EntryClass::of(&entry), |f| f.classify(&key, &entry));
+        builder.add_classified(&key, &entry, class)?;
     }
     builder.finish(path)
 }

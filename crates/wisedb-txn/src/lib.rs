@@ -24,6 +24,11 @@
 //! Snapshot Isolation hai, Serializable nahi: do transactions alag keys likhkar write-skew kar sakte hain
 //! (dono ne ek doosre ki key padhi, dono ne apni likhi). Read-set validation baad mein jodi ja sakti hai.
 //!
+//! # TTL (Day 51)
+//! Har transaction ka ek "abhi" ([`Txn::now`], unix seconds) begin par tay hota hai: poori umar wahi row zinda / expired
+//! dikhti hai, aur jab tak transaction chal raha hai compaction us waqt par zinda data nahi hataati.
+//! [`Txn::put_with_expiry`] se likhi key `expire_at` ke baad `get` / `scan` mein nahi dikhti.
+//!
 //! # Row locks (Day 42)
 //! [`Txn::lock_key`] transaction ke khatam hone tak key ko apna karta hai aur uski **abhi ki** committed value padhta hai.
 //! Doosra locker line mein rukta hai; bina lock wala writer bhi us key par commit karte waqt rukta hai. Deadlock wait-for
@@ -287,7 +292,13 @@ impl TxnManager {
 
     /// Naya transaction shuru karta hai. Snapshot = ab tak ke saare committed writes.
     pub fn begin(self: &Arc<Self>) -> Txn {
-        self.begin_at(0)
+        self.begin_at(0, None)
+    }
+
+    /// `begin`, par TTL ka "abhi" `now` (unix seconds) ho, ghadi ka nahi. Raft apply leader ka waqt deta hai taaki har
+    /// node wahi rows zinda dekhe.
+    pub fn begin_at_time(self: &Arc<Self>, now: u64) -> Txn {
+        self.begin_at(0, Some(now))
     }
 
     /// Pipeline ke andar ka transaction: snapshot mein `after` ts tak ke commits bhi shaamil, chahe unka fsync abhi baaki
@@ -300,19 +311,23 @@ impl TxnManager {
         // `after` se chhote kisi doosre thread ke commit abhi append ho rahe hon to unka intezaar (fsync ka nahi).
         // Poisoned ho to `begin_at` applied tak hi simat jaata hai.
         self.await_applied(after.0);
-        self.begin_at(after.0)
+        self.begin_at(after.0, None)
     }
 
     // `read_ts` = max(durable prefix, `after`); `after` sirf wahin tak jahan tak applied (poison par kam ho sakta hai).
-    fn begin_at(self: &Arc<Self>, after: u64) -> Txn {
+    fn begin_at(self: &Arc<Self>, after: u64, now: Option<u64>) -> Txn {
         Counters::inc(&self.counters.begun);
         let mut active = lock(&self.active);
         let read_ts = self.durable.upto().max(after.min(self.applied.upto()));
         *active.entry(read_ts).or_insert(0) += 1;
         self.publish_horizon(&active);
         drop(active);
+        // TTL ka waqt pakdo: compaction is se aage ka expired data abhi nahi hataayegi (Drop mein chhootta hai).
+        let now = self.engine.pin_time(now);
         Txn {
             manager: Arc::clone(self),
+            now,
+            expiries: HashMap::new(),
             read_ts: Ts(read_ts),
             id: self.next_txn.fetch_add(1, Ordering::Relaxed),
             held: HashSet::new(),
@@ -641,6 +656,10 @@ impl Drop for CommitHandle {
 pub struct Txn {
     manager: Arc<TxnManager>,
     read_ts: Ts,
+    // Day 51: TTL ke liye "abhi".
+    now: u64,
+    // Put wali keys ki `expire_at` (jinki TTL hai).
+    expiries: HashMap<Bytes, u64>,
     // Day 42: lock table mein meri pehchaan.
     id: u64,
     // Jin keys ke row locks mere paas hain.
@@ -939,7 +958,10 @@ impl Txn {
         // Pichhla commit jiski ts history mein hai, padhne layak hone tak ruko.
         manager.await_durable(manager.shards.last_commit(&key).unwrap_or(0))?;
         let at = manager.durable.upto().max(self.read_ts.0);
-        let value = manager.engine.get_at(&key, Ts(at))?;
+        let value = manager
+            .engine
+            .get_at_time(&key, Ts(at), self.now)?
+            .map(|(v, _)| v);
         self.account(0, value.as_ref().map_or(0, Bytes::len))?;
         self.pinned_at.insert(key.clone(), at);
         self.pins
@@ -1001,8 +1023,16 @@ impl Txn {
     /// `key` padhta hai: pehle apni likhi hui (local buffer), warna snapshot se. Pending merge ho to snapshot ki value
     /// par lagakar (aur ye ek read hai: us key ka conflict check ab hoga).
     pub fn get(&self, key: &[u8]) -> TxnResult<Option<Bytes>> {
+        Ok(self.get_with_expiry(key)?.map(|(value, _)| value))
+    }
+
+    /// `get`, saath mein key ki `expire_at` (`0` = TTL nahi): likhne wali layer purani TTL bachane ke liye use karti hai.
+    pub fn get_with_expiry(&self, key: &[u8]) -> TxnResult<Option<(Bytes, u64)>> {
         let pending = match self.writes.get(key) {
-            Some(Write::Put(v)) => return Ok(Some(v.clone())),
+            Some(Write::Put(v)) => {
+                let expire_at = self.expiries.get(key).copied().unwrap_or(0);
+                return Ok(Some((v.clone(), expire_at)));
+            }
             Some(Write::Delete) => return Ok(None),
             Some(Write::Merge(ops)) => Some(ops),
             None => None,
@@ -1013,13 +1043,22 @@ impl Txn {
         }
         self.note_read(key);
         // Locked key: snapshot nahi, lock ke waqt ki value.
+        let engine = &self.manager.engine;
         let base = match self.pins.get(key) {
-            Some(Write::Put(v)) => Some(v.clone()),
+            // Locked key: expiry usi ts ke version ki jis par pin hua.
+            Some(Write::Put(v)) => {
+                let at = self.pinned_at.get(key).map_or(self.read_ts, |&ts| Ts(ts));
+                let expire_at = engine.get_at_time(key, at, self.now)?.map_or(0, |(_, e)| e);
+                Some((v.clone(), expire_at))
+            }
             Some(_) => None,
-            None => self.manager.engine.get_at(key, self.read_ts)?,
+            None => engine.get_at_time(key, self.read_ts, self.now)?,
         };
         match (base, pending) {
-            (Some(base), Some(ops)) => Ok(Some(self.manager.engine.apply_merge(base, ops)?)),
+            // Merge row ki TTL nahi badalta.
+            (Some((base, expire_at)), Some(ops)) => {
+                Ok(Some((engine.apply_merge(base, ops)?, expire_at)))
+            }
             (base, _) => Ok(base),
         }
     }
@@ -1069,7 +1108,10 @@ impl Txn {
                 reads.ranges.push(range);
             }
         }
-        let base = self.manager.engine.scan_at(start, end, self.read_ts)?;
+        let base = self
+            .manager
+            .engine
+            .scan_at_time(start, end, self.read_ts, self.now)?;
         // Snapshot ki reserved keys chhupao, errors `TxnError` mein.
         let base = base.filter_map(|item| match item {
             Ok((key, _)) if key.starts_with(RESERVED_PREFIX) => None,
@@ -1118,11 +1160,29 @@ impl Txn {
             self.write_size(key),
             key.len() + value.len() + WRITE_OVERHEAD,
         )?;
+        // Aam put ki koi TTL nahi (pehle ki `put_with_expiry` bhi hat jaati hai).
+        if !self.expiries.is_empty() {
+            self.expiries.remove(key);
+        }
         self.writes.insert(
             Bytes::copy_from_slice(key),
             Write::Put(Bytes::copy_from_slice(value)),
         );
         Ok(())
+    }
+
+    /// `put`, par `expire_at` (unix seconds) se aage key dikhti nahi. `0` = kabhi expire nahi (aam `put`).
+    pub fn put_with_expiry(&mut self, key: &[u8], value: &[u8], expire_at: u64) -> TxnResult<()> {
+        self.put(key, value)?;
+        if expire_at != 0 {
+            self.expiries.insert(Bytes::copy_from_slice(key), expire_at);
+        }
+        Ok(())
+    }
+
+    /// Is transaction ka TTL "abhi" (unix seconds).
+    pub fn now(&self) -> u64 {
+        self.now
     }
 
     /// `key` ko delete karta hai (commit tak sirf local).
@@ -1132,6 +1192,9 @@ impl Txn {
         }
         // Delete bhi write set mein jagah leta hai (tombstone).
         self.account(self.write_size(key), key.len() + WRITE_OVERHEAD)?;
+        if !self.expiries.is_empty() {
+            self.expiries.remove(key);
+        }
         self.writes
             .insert(Bytes::copy_from_slice(key), Write::Delete);
         Ok(())
@@ -1323,9 +1386,13 @@ impl Txn {
                 "nakli write failure (test)",
             )))
         } else {
-            manager
-                .engine
-                .write_merge_batch_deferred(batch, &merges, Ts(commit_ts), durability)
+            manager.engine.write_commit_deferred(
+                batch,
+                &self.expiries,
+                &merges,
+                Ts(commit_ts),
+                durability,
+            )
         };
         match wrote {
             Ok(ticket) => {
@@ -1427,11 +1494,11 @@ impl Snapshot {
 
     /// `[start, end)` ke live key-value jode, sorted, snapshot ke hisaab se. Lazy hai.
     pub fn scan(&self, start: &[u8], end: &[u8]) -> TxnResult<SnapshotScan<'_>> {
-        let inner = self
-            .txn
-            .manager
-            .engine
-            .scan_at(start, end, self.txn.read_ts)?;
+        let inner =
+            self.txn
+                .manager
+                .engine
+                .scan_at_time(start, end, self.txn.read_ts, self.txn.now)?;
         // Andar ki reserved keys user ko nahi dikhtin; errors `TxnError` mein.
         Ok(Box::new(inner.filter_map(|item| match item {
             Ok((key, _)) if key.starts_with(RESERVED_PREFIX) => None,
@@ -1446,6 +1513,8 @@ impl Drop for Txn {
     fn drop(&mut self) {
         // Row locks har raaste par yahin chhootte hain (commit mein: WAL append + register ke baad).
         self.release_locks();
+        // TTL pin bhi har raaste par yahin (commit `self` ko leta hai).
+        self.manager.engine.unpin_time(self.now);
         if !self.finished {
             Counters::inc(&self.manager.counters.rollbacks);
             self.manager.finish(self.read_ts.0);

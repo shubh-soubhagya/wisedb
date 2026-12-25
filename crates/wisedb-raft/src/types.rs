@@ -16,6 +16,10 @@ use wisedb_lang::Op;
 pub struct Command {
     /// Chalane wale ops (sirf writes; reads local chalte hain).
     pub ops: Vec<Op>,
+    /// Leader ki ghadi propose ke waqt (wall-clock seconds, Day 51). TTL isi se: har replica wahi "abhi" use karta
+    /// hai. `default` 0: purani log entries (unmein TTL wala data ban hi nahi sakta tha).
+    #[serde(default)]
+    pub now: u64,
 }
 
 impl fmt::Display for Command {

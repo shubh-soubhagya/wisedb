@@ -241,6 +241,12 @@ Docs intent ke hisaab se folders mein baante gaye hain. Index: [docs/README.md](
 | [crates/wisedb-exec/src/cost.rs](crates/wisedb-exec/src/cost.rs) | Cost model. | Planner. |
 | [crates/wisedb-exec/tests/stats.rs](crates/wisedb-exec/tests/stats.rs) | Day 56 tests. | Test. |
 | [docs/daily-log/day-56-stats-planner-explain.md](docs/daily-log/day-56-stats-planner-explain.md) | Day 56 record. | Roz ka record. |
+| [crates/wisedb-storage/src/ttl_tests.rs](crates/wisedb-storage/src/ttl_tests.rs) | TTL, expired file drop aur tombstone compaction tests. | Test. |
+| [crates/wisedb-model/tests/ttl.rs](crates/wisedb-model/tests/ttl.rs) | TTL har read path par (fake clock). | Test. |
+| [crates/wisedb-exec/tests/ttl.rs](crates/wisedb-exec/tests/ttl.rs) | TTL text se execute tak. | Test. |
+| [crates/wisedb-raft/tests/ttl.rs](crates/wisedb-raft/tests/ttl.rs) | Leader clock aur monotonic cluster time. | Test. |
+| [docs/decisions/0046-ttl-tombstone-compaction.md](docs/decisions/0046-ttl-tombstone-compaction.md) | TTL + tombstone compaction faisle. | Docs. |
+| [docs/daily-log/day-51-ttl.md](docs/daily-log/day-51-ttl.md) | Day 51 record. | Roz ka record. |
 | [crates/wisedb-storage/src/family.rs](crates/wisedb-storage/src/family.rs) | `CompactionStrategy`, `FamilyStats`, key prefix -> family routing. | Code. |
 | [crates/wisedb-storage/src/family_tests.rs](crates/wisedb-storage/src/family_tests.rs) | Column family, size-tiered / TWCS aur model tests. | Test. |
 | [crates/wisedb-model/src/family.rs](crates/wisedb-model/src/family.rs) | Table -> column family entry. | Code. |
