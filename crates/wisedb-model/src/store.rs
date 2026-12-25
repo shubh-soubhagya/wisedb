@@ -504,6 +504,22 @@ impl ModelStore {
         })))
     }
 
+    /// Day 57: rows / documents ki sahi ginti **values decode kiye bina** (relational aur document; `count(*)` ke liye).
+    pub fn count_rows(txn: &Txn, schema: &TableSchema) -> Result<usize> {
+        let prefix = match schema.model {
+            DataModel::Relational => row_prefix(schema.id),
+            DataModel::Document => doc_prefix(schema.id),
+            // wide-column mein ek row kai cells hai: keys gin-na kaafi nahi
+            DataModel::WideColumn => return require(schema, DataModel::Relational).map(|()| 0),
+        };
+        let mut n = 0;
+        for item in scan_prefix_lazy(txn, &prefix, None)? {
+            item?;
+            n += 1;
+        }
+        Ok(n)
+    }
+
     /// Index se `column == value` (leading column) wali rows, lazy. Resume key = index entry ki key.
     pub fn find_by_index_iter<'a>(
         txn: &'a Txn,

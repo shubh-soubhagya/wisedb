@@ -1,5 +1,6 @@
 //! `wisedb-exec`: `Op` (parser ka nateeja) ko chalane wala executor. Text se yahan koi lena-dena nahi.
 
+mod agg;
 pub mod applier;
 mod cost;
 pub mod error;

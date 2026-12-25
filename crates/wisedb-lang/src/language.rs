@@ -10,7 +10,7 @@ use wisedb_model::{CompactionStrategy, ConflictMode, DataModel, Durability, Merg
 
 use crate::error::{LangError, Result};
 use crate::lexer::{Lexer, Tok};
-use crate::op::Consistency;
+use crate::op::{AggFn, Consistency};
 use crate::pattern::{self, Node, SlotKind};
 
 #[derive(Deserialize)]
@@ -48,6 +48,19 @@ struct RawOperators {
     // Day 54: JSON operators, optional (purani language files ke liye).
     contains: Option<String>,
     exists: Option<String>,
+    // Day 57: `term <alias> naam`, optional.
+    alias: Option<String>,
+}
+
+// Day 57: aggregate functions ke words; poora section aur har word optional.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawFunctions {
+    count: Option<String>,
+    sum: Option<String>,
+    avg: Option<String>,
+    min: Option<String>,
+    max: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -101,6 +114,7 @@ struct Raw {
     literals: RawLiterals,
     types: RawTypes,
     ordering: Option<RawOrdering>,
+    functions: Option<RawFunctions>,
     commands: BTreeMap<String, RawCommand>,
 }
 
@@ -226,6 +240,10 @@ impl OpKind {
                 ("filter", Expr, false),
                 ("order", OrderList, false),
                 ("limit", Int, false),
+                // Day 57: aggregation stages.
+                ("group", PathList, false),
+                ("having", Having, false),
+                ("offset", Int, false),
             ],
             Self::Remove => &[("table", Ident, true), ("filter", Expr, true)],
             Self::LockRows => &[
@@ -312,6 +330,8 @@ pub struct Operators {
     pub contains: Option<Vec<Tok>>,
     /// `path <exists>`: path maujood hai (Day 54).
     pub exists: Option<Vec<Tok>>,
+    /// `term <alias> naam` (Day 57).
+    pub alias: Option<Vec<Tok>>,
     /// Assignment mein merge operators (jo language mein diye hain).
     pub merges: Vec<(Vec<Tok>, MergeKind)>,
 }
@@ -377,6 +397,8 @@ pub struct Language {
     pub asc: Option<Vec<Tok>>,
     /// Descending ka word.
     pub desc: Option<Vec<Tok>>,
+    /// Aggregate functions ke words (Day 57). Reserved nahi: sirf `(` se pehle function maane jaate hain.
+    pub functions: Vec<(Vec<Tok>, AggFn)>,
     /// Commands.
     pub commands: Vec<Command>,
     // Reserved words (normalised): naam (ident) inme se nahi ho sakte.
@@ -446,6 +468,16 @@ impl Language {
         all.extend(o.between.clone());
         all.extend(o.contains.clone());
         all.extend(o.exists.clone());
+        all.extend(o.alias.clone());
+        let f = raw.functions.as_ref();
+        let fn_words = [
+            (f.and_then(|f| f.count.as_ref()), "count", AggFn::Count),
+            (f.and_then(|f| f.sum.as_ref()), "sum", AggFn::Sum),
+            (f.and_then(|f| f.avg.as_ref()), "avg", AggFn::Avg),
+            (f.and_then(|f| f.min.as_ref()), "min", AggFn::Min),
+            (f.and_then(|f| f.max.as_ref()), "max", AggFn::Max),
+        ];
+        all.extend(fn_words.iter().filter_map(|(w, _, _)| w.cloned()));
         if let Some(d) = &raw.ordering {
             all.extend([d.asc.clone(), d.desc.clone()]);
         }
@@ -558,7 +590,19 @@ impl Language {
             between: opt(&o.between, "operators.between")?,
             contains: opt(&o.contains, "operators.contains")?,
             exists: opt(&o.exists, "operators.exists")?,
+            alias: opt(&o.alias, "operators.alias")?,
         };
+        let mut functions = Vec::new();
+        for (word, what, func) in fn_words {
+            if let Some(word) = word {
+                let t = toks(word, &format!("functions.{what}"))?;
+                // ek hi shabd: parser "shabd phir (" dekh kar function pehchanta hai
+                if !matches!(t.as_slice(), [Tok::Word(_)]) {
+                    return Err(invalid(format!("functions.{what}: ek shabd hona chahiye")));
+                }
+                functions.push((t, func));
+            }
+        }
         let literals = Literals {
             true_: toks(&l.true_, "literals.true")?,
             false_: toks(&l.false_, "literals.false")?,
@@ -625,7 +669,16 @@ impl Language {
                             "command `{name}`: slot `{sname}` is op ke liye nahi hai"
                         )))
                     }
-                    Some((_, k, _)) if k != skind => {
+                    // Day 57: fetch ke `cols` / `order` naye (aggregate wale) ya purane dono kism ke ho sakte hain.
+                    Some((_, k, _))
+                        if k != skind
+                            && !(kind == OpKind::Fetch
+                                && matches!(
+                                    (k, skind),
+                                    (SlotKind::Projection, SlotKind::AggProjection)
+                                        | (SlotKind::OrderList, SlotKind::AggOrder)
+                                )) =>
+                    {
                         return Err(invalid(format!(
                             "command `{name}`: slot `{sname}` ki kism {k:?} honi chahiye"
                         )))
@@ -836,6 +889,7 @@ impl Language {
             path_sep_text: m.path_sep.as_deref().unwrap_or_default().trim().to_string(),
             asc,
             desc,
+            functions,
             commands,
             reserved: HashSet::new(),
         };
@@ -924,6 +978,7 @@ impl Language {
             &o.between,
             &o.contains,
             &o.exists,
+            &o.alias,
             &self.asc,
             &self.desc,
         ] {

@@ -152,6 +152,76 @@ pub enum Consistency {
     Eventual,
 }
 
+/// Day 57: aggregate function (language mein iska word `[functions]` se aata hai).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum AggFn {
+    /// Ginti: `*` = saari rows, path = sirf non-null values.
+    Count,
+    /// Jod (numbers).
+    Sum,
+    /// Ausat (hamesha float).
+    Avg,
+    /// Sabse chhota.
+    Min,
+    /// Sabse bada.
+    Max,
+}
+
+/// Aggregate query ka ek term: seedha path, ya function.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum AggExpr {
+    /// Column / nested path.
+    Path(JsonPath),
+    /// `fn(path)`; `path` = `None` matlab `fn(*)` (sirf count).
+    Call {
+        /// Function.
+        func: AggFn,
+        /// Argument.
+        path: Option<JsonPath>,
+    },
+}
+
+/// Term aur uska naam (result column / having mein reference).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct AggItem {
+    /// Alias, ya term jaisa likha gaya.
+    pub name: String,
+    /// Term.
+    pub expr: AggExpr,
+}
+
+/// `order by` ki ek key.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct AggOrder {
+    /// Kis par sort (path, alias ya function).
+    pub item: AggItem,
+    /// Bada pehle?
+    pub desc: bool,
+}
+
+/// Day 57: group / aggregate / having / offset wali read. Saada fetch `Op::Fetch` hi rehta hai.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct AggQuery {
+    /// Table / collection.
+    pub table: String,
+    /// Projection; khaali = saare columns (`*`).
+    pub items: Vec<AggItem>,
+    /// Row filter (grouping se pehle).
+    pub filter: Option<Expr>,
+    /// Group keys.
+    pub group: Vec<PathColumn>,
+    /// Group filter; isme column = `items` / `group` / `having_calls` ka naam.
+    pub having: Option<Expr>,
+    /// `having` ke andar likhe aggregate calls.
+    pub having_calls: Vec<AggItem>,
+    /// Sort keys.
+    pub order: Vec<AggOrder>,
+    /// Max rows.
+    pub limit: Option<usize>,
+    /// Shuru ki itni rows chhodo.
+    pub offset: usize,
+}
+
 /// Database ki fixed capabilities.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Op {
@@ -325,4 +395,7 @@ pub enum Op {
     },
     /// Read statement chalao aur batao kaun sa plan chuna, andaazan aur asli rows.
     Explain(Box<Op>),
+    // Day 57 (aakhir mein, upar wali wajah se).
+    /// Aggregation pipeline: filter -> group -> having -> sort -> offset -> limit. Sirf read.
+    Aggregate(Box<AggQuery>),
 }

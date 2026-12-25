@@ -79,6 +79,12 @@ impl Executor {
         }
     }
 
+    // Key-only ginti bhi "padhi hui rows" mein.
+    pub(crate) fn note_scanned(&self, n: usize) {
+        self.rows_scanned
+            .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Scan sources se ab tak nikli rows (filter/limit se pehle). Monitoring aur lazy-pipeline tests ke liye.
     pub fn rows_scanned(&self) -> u64 {
         self.rows_scanned.load(std::sync::atomic::Ordering::Relaxed)
@@ -481,6 +487,13 @@ impl Executor {
                 Ok(QueryResult::Ok)
             }
             Op::Explain(inner) => self.explain(txn, *inner, work),
+            Op::Aggregate(q) => {
+                let out = self.aggregate(txn, &q, work)?;
+                Ok(QueryResult::Rows {
+                    cols: out.cols,
+                    rows: out.rows,
+                })
+            }
             Op::DropTable { name } => {
                 if txn.get_table(&name)?.is_none() {
                     return Err(ExecError::NoSuchTable(name));
@@ -1334,7 +1347,8 @@ impl Executor {
                     rows.min(limit.map_or(f64::MAX, |l| l as f64))
                 });
                 let rows = self.select(txn, &schema, filter.as_ref(), &order, limit, work)?;
-                (plan.describe(), estimate, rows.len())
+                // Day 57: sort + limit = sirf n rows ka buffer.
+                (plan.describe_limited(limit), estimate, rows.len())
             }
             Op::Nearest {
                 table,
@@ -1361,6 +1375,10 @@ impl Executor {
                     _ => 0,
                 };
                 (plan, estimate, n)
+            }
+            Op::Aggregate(q) => {
+                let out = self.aggregate(txn, &q, work)?;
+                (out.plan, out.estimate, out.rows.len())
             }
             _ => {
                 return Err(ExecError::Unsupported(
@@ -1715,7 +1733,11 @@ impl RowView for RowRef<'_> {
 }
 
 // Row mein path ki value. JSON data borrow hota hai; scalar column ho to chhoti copy.
-fn row_path<'a>(schema: &TableSchema, row: &'a [Datum], path: &JsonPath) -> Option<Cow<'a, Value>> {
+pub(crate) fn row_path<'a>(
+    schema: &TableSchema,
+    row: &'a [Datum],
+    path: &JsonPath,
+) -> Option<Cow<'a, Value>> {
     let (datum, segs): (&'a Datum, &[PathSeg]) = if schema.model == DataModel::Document {
         match path.root() {
             "id" => (&row[0], path.rest()),

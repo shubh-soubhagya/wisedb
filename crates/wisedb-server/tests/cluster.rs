@@ -1170,3 +1170,27 @@ async fn an_inverted_index_answers_the_same_on_every_node() {
         }
     }
 }
+
+// Day 57: aggregate read hai: STRONG har raaste se wahi jawab, stream bhi, aur follower par redirect.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn strong_aggregates_follow_the_read_rules() {
+    let c = start(3).await;
+    let r = exec(&c, 0, "", "kw_make kw_tbl t ( id t_int ) kw_key ( id );").await;
+    assert!(r.error.is_empty(), "{}", r.error);
+    fill(&c, 0, 30).await; // inclusive: 31 rows
+    let q = "kw_get f_count(kw_all), f_sum(id) kw_from t;";
+    let values = |r: &ExecuteResponse| format!("{:?}", r.results.last().map(|x| &x.rows));
+    let leader = find_leader(&c).await;
+    let first = exec(&c, 0, "", q).await;
+    assert!(first.error.is_empty(), "{}", first.error);
+    assert_eq!(rows(&first), 1);
+    for via in 1..3 {
+        assert_eq!(values(&exec(&c, via, "", q).await), values(&first));
+    }
+    let got = stream_from(&c, &leader, "", q, 0).await;
+    assert_eq!(streamed_rows(&got), 1);
+    let follower = c.addrs.iter().find(|a| **a != leader).unwrap().clone();
+    let got = stream_from(&c, &follower, "", q, 0).await;
+    let last = got.last().unwrap();
+    assert_eq!(last.code, ErrorCode::NotLeader as i32, "{}", last.error);
+}

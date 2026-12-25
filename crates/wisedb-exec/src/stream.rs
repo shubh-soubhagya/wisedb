@@ -125,6 +125,9 @@ impl Executor {
         opts: StreamOpts,
         sink: &mut dyn FnMut(Chunk) -> bool,
     ) -> Result<()> {
+        if matches!(op, Op::Aggregate(_)) {
+            return self.stream_aggregate(session, op, opts, sink);
+        }
         let Op::Fetch {
             table,
             cols,
@@ -152,6 +155,43 @@ impl Executor {
         // Read-only snapshot: kuch likha nahi, bas chhod do (watermark aage badhe).
         txn.rollback();
         out
+    }
+
+    // Day 57: aggregate ka nateeja pehle banta hai (memory `work_mem` se bandhi), phir chunks mein jaata hai.
+    // `Fetch` streaming ki tarah `max_rows` nahi lagta.
+    fn stream_aggregate(
+        &self,
+        session: &mut Session,
+        op: Op,
+        opts: StreamOpts,
+        sink: &mut dyn FnMut(Chunk) -> bool,
+    ) -> Result<()> {
+        let max_rows = session.limits.max_rows.take();
+        let out = self.execute(session, op);
+        session.limits.max_rows = max_rows;
+        let QueryResult::Rows { cols, rows } = out? else {
+            return Err(ExecError::Unsupported("aggregate ne rows nahi di".into()));
+        };
+        let mut rows = rows.into_iter().peekable();
+        let mut cols = Some(cols);
+        loop {
+            let (mut batch, mut bytes) = (Vec::new(), 0usize);
+            while batch.len() < opts.chunk_rows.max(1) && bytes < opts.chunk_bytes.max(1) {
+                let Some(row) = rows.next() else { break };
+                bytes += row_bytes(&row);
+                batch.push(row);
+            }
+            let last = rows.peek().is_none();
+            let chunk = Chunk::Rows {
+                cols: cols.take(),
+                rows: batch,
+                last,
+            };
+            // receiver gaya ya sab bhej diya
+            if !sink(chunk) || last {
+                return Ok(());
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

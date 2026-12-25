@@ -765,6 +765,10 @@ impl ModelTxn {
     pub fn scan_rows(&self, schema: &TableSchema, limit: Option<usize>) -> Result<Vec<Vec<Datum>>> {
         ModelStore::scan_rows(&self.txn, schema, limit)
     }
+    /// Rows ki ginti, values decode kiye bina (dekho `ModelStore::count_rows`).
+    pub fn count_rows(&self, schema: &TableSchema) -> Result<usize> {
+        ModelStore::count_rows(&self.txn, schema)
+    }
     /// Rows ka lazy stream, pk order mein (dekho `ModelStore::scan_rows_iter`). Stream is transaction ko udhaar leta hai.
     pub fn scan_rows_iter<'a>(
         &'a self,

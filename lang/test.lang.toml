@@ -26,6 +26,14 @@ ge = ">="
 between = "kw_between"
 contains = "kw_has"
 exists = "kw_present"
+alias = "kw_as"
+
+[functions]
+count = "f_count"
+sum = "f_sum"
+avg = "f_avg"
+min = "f_min"
+max = "f_max"
 
 [ordering]
 asc = "kw_asc"
@@ -96,7 +104,7 @@ pattern = "kw_put <table:ident> ( <cols:ident_list> ) kw_rows <rows:row_list>"
 
 [commands.fetch]
 op = "Fetch"
-pattern = "kw_get <cols:projection> kw_from <table:ident> [ kw_when <filter:expr> ] [ kw_sort <order:order_list> ] [ kw_cap <limit:int> ]"
+pattern = "kw_get <cols:agg_projection> kw_from <table:ident> [ kw_when <filter:expr> ] [ kw_group <group:path_list> ] [ kw_having <having:having> ] [ kw_sort <order:agg_order> ] [ kw_cap <limit:int> ] [ kw_skip <offset:int> ]"
 
 [commands.remove]
 op = "Remove"

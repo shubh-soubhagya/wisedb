@@ -354,6 +354,15 @@ fn unfilled_template_fails_and_lists_every_placeholder() {
         "KW_DESC",
         "KW_UNIQUE",
         "KW_ORDER_BY",
+        "KW_GROUP_BY",
+        "KW_HAVING",
+        "KW_OFFSET",
+        "KW_AS",
+        "FN_COUNT",
+        "FN_SUM",
+        "FN_AVG",
+        "FN_MIN",
+        "FN_MAX",
         "PATH_SEP",
         "OP_CONTAINS",
         "OP_EXISTS",
@@ -381,8 +390,8 @@ fn invalid_language_files_are_rejected_with_reasons() {
     let bad = |from: &str, to: &str| Language::from_toml(&base.replace(from, to));
     // Zaroori slot gayab (fetch mein table).
     let e = bad(
-        "kw_get <cols:projection> kw_from <table:ident>",
-        "kw_get <cols:projection> kw_from",
+        "kw_get <cols:agg_projection> kw_from <table:ident>",
+        "kw_get <cols:agg_projection> kw_from",
     )
     .unwrap_err();
     assert!(e.to_string().contains("zaroori slot `table`"), "{e}");
