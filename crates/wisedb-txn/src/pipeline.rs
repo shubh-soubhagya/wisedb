@@ -5,7 +5,9 @@ use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard, TryLockError};
+use std::sync::{
+    Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError,
+};
 
 use bytes::Bytes;
 
@@ -200,6 +202,123 @@ impl Shards {
                 shard.recent.len()
             })
             .sum()
+    }
+}
+
+/// Commit ka kisi guard key se rishta (decision 0042). Kram maayne rakhta hai: bada mode chhote ko dhak leta hai.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum GuardMode {
+    /// Is par nirbhar hoon (writer -> schema). Shared wale aapas mein kabhi nahi takraate.
+    Shared,
+    /// Ise badal raha hoon: purane snapshot wale nirbhar commit conflict paayen.
+    Update,
+    /// `Update`, aur mere snapshot ke baad koi nirbhar commit hua ho to main hi conflict paaun (backfill / drop).
+    Exclusive,
+}
+
+/// Ek txn ke maange guards.
+pub(crate) type Wanted = BTreeMap<Bytes, GuardMode>;
+
+/// Ek guard key ki history.
+#[derive(Debug, Default)]
+pub(crate) struct Guard {
+    // Aakhri `Update` / `Exclusive` commit ka ts.
+    changed: u64,
+    // Aakhri `Shared` commit ka ts. Atomic: shared wale sirf read lock lekar likhte hain.
+    used: AtomicU64,
+}
+
+/// Guard key -> history.
+pub(crate) type GuardMap = HashMap<Bytes, Guard>;
+
+/// Commit ke dauran pakda guard lock (check se record tak, taaki beech mein koi DDL na ghuse).
+pub(crate) enum Held<'a> {
+    /// Koi guard nahi maanga: koi lock bhi nahi.
+    Free,
+    /// Sirf `Shared`: kai writers ek saath.
+    Read(RwLockReadGuard<'a, GuardMap>),
+    /// Schema badalne wala: akela.
+    Write(RwLockWriteGuard<'a, GuardMap>),
+}
+
+/// Saare guards. Lock ka order: pehle ye, phir conflict shards.
+#[derive(Debug, Default)]
+pub(crate) struct Guards(RwLock<GuardMap>);
+
+impl Guards {
+    /// `wanted` ke hisaab se lock lo.
+    pub(crate) fn lock(&self, wanted: &Wanted) -> Held<'_> {
+        // aam raw KV write: guard hi nahi
+        if wanted.is_empty() {
+            return Held::Free;
+        }
+        // schema badalne wala hai to poora write lock
+        if wanted.values().any(|&mode| mode > GuardMode::Shared) {
+            return Held::Write(self.0.write().unwrap_or_else(PoisonError::into_inner));
+        }
+        loop {
+            let map = self.0.read().unwrap_or_else(PoisonError::into_inner);
+            // saari entries maujood: read lock kaafi hai
+            if wanted.keys().all(|key| map.contains_key(key)) {
+                return Held::Read(map);
+            }
+            // pehli baar: entry banao, phir dobara read lock (beech mein prune ho sakta hai, isliye loop)
+            drop(map);
+            let mut map = self.0.write().unwrap_or_else(PoisonError::into_inner);
+            for key in wanted.keys() {
+                map.entry(key.clone()).or_default();
+            }
+        }
+    }
+}
+
+impl Held<'_> {
+    /// Pehli guard key jiski wajah se `read_ts` wala commit nahi ho sakta.
+    pub(crate) fn conflict(&self, wanted: &Wanted, read_ts: u64) -> Option<Bytes> {
+        let map: &GuardMap = match self {
+            Held::Free => return None,
+            Held::Read(map) => map,
+            Held::Write(map) => map,
+        };
+        wanted
+            .iter()
+            .find(|(key, &mode)| {
+                map.get(*key).is_some_and(|guard| {
+                    // mere snapshot ke baad schema badla
+                    guard.changed > read_ts
+                        // ya main backfill kar raha tha aur koi writer commit ho gaya
+                        || (mode == GuardMode::Exclusive
+                            && guard.used.load(Ordering::SeqCst) > read_ts)
+                })
+            })
+            .map(|(key, _)| key.clone())
+    }
+
+    /// Commit `ts` ko guards par darj karo. `horizon` se purani entries (kisi ke kaam ki nahi) schema badlav par saaf.
+    pub(crate) fn record(&mut self, wanted: &Wanted, ts: u64, horizon: u64) {
+        match self {
+            Held::Free => {}
+            // sirf shared: `fetch_max` kyunki kai writers ek saath likhte hain
+            Held::Read(map) => {
+                for key in wanted.keys() {
+                    if let Some(guard) = map.get(key) {
+                        guard.used.fetch_max(ts, Ordering::SeqCst);
+                    }
+                }
+            }
+            Held::Write(map) => {
+                // har chalta txn `horizon` ke baad ka hai, to usse purani history kabhi conflict nahi degi
+                map.retain(|_, g| g.changed > horizon || g.used.load(Ordering::SeqCst) > horizon);
+                for (key, &mode) in wanted {
+                    let guard = map.entry(key.clone()).or_default();
+                    if mode == GuardMode::Shared {
+                        guard.used.fetch_max(ts, Ordering::SeqCst);
+                    } else {
+                        guard.changed = ts;
+                    }
+                }
+            }
+        }
     }
 }
 
