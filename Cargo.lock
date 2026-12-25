@@ -2541,12 +2541,14 @@ name = "wisedb-model"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "crc32fast",
  "half",
  "proptest",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror",
+ "tracing",
  "wisedb-storage",
  "wisedb-txn",
 ]
