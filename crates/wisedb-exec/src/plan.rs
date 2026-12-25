@@ -1,6 +1,7 @@
 //! Planner (Day 52): rows kahan se aayengi, aur ORDER BY index se milega ya sort karna padega.
 //!
-//! Niyam-adharit (stats nahi, wo Day 56): primary key puri mili -> `get_row`. Warna har **ordered path** (pk, har
+//! Primary key puri mili -> `get_row`. Table ke stats hon (Day 56, `ANALYZE` / auto) to har rasta, poori table aur
+//! inverted index samet, `cost.rs` se tola jaata hai aur sabse sasta chalta hai. Stats na hon to neeche wale niyam: Warna har **ordered path** (pk, har
 //! secondary index) ko dekho: kitne leading columns `==` mein hain, agle column par range hai?, aur kya uska order
 //! ORDER BY se mel khata hai? Sabse achha path jeetta hai; koi kaam ka na ho to poori table. Planner sirf "kitni rows
 //! padhni" tay karta hai: poora filter hamesha rows par dobara lagta hai.
@@ -10,10 +11,11 @@ use std::collections::{BTreeMap, HashSet};
 use wisedb_lang::{CmpOp, Expr, OrderKey};
 use wisedb_model::{
     encode_datum, Bound, ColType, ColumnDef, DataModel, Datum, JsonPath, KeyRange, PathSeg, Probe,
-    TableSchema,
+    TableSchema, TableStats,
 };
 use wisedb_storage::WorkMem;
 
+use crate::cost;
 use crate::error::{ExecError, Result};
 use crate::eval::{columns as expr_columns, eq_conjuncts, paths as expr_paths};
 use crate::executor::{check_path, coerce, out_columns, row_get, Executor, Rows};
@@ -45,7 +47,7 @@ pub(crate) enum Plan {
 }
 
 // Filter ke top-level `and` wale `col <op> value`.
-fn conjuncts<'a>(expr: &'a Expr, out: &mut Vec<(&'a str, CmpOp, &'a Datum)>) {
+pub(crate) fn conjuncts<'a>(expr: &'a Expr, out: &mut Vec<(&'a str, CmpOp, &'a Datum)>) {
     match expr {
         Expr::Cmp { col, op, value } => out.push((col, *op, value)),
         Expr::And(a, b) => {
@@ -95,7 +97,7 @@ fn inverted_term(
 
 // Filter se index probe. Nateeja hamesha filter ka superset: `and` mein koi ek hissa bhi kaafi, `or` mein dono chahiye,
 // `not` / range / exists se kuch nahi.
-fn inverted_probe(schema: &TableSchema, expr: &Expr) -> Option<Probe> {
+pub(crate) fn inverted_probe(schema: &TableSchema, expr: &Expr) -> Option<Probe> {
     match expr {
         // document ka seedha field. Relational column par `==` index se nahi: JSON column par wo type error deta hai.
         Expr::Cmp {
@@ -144,10 +146,10 @@ fn flatten(a: Probe, b: Probe, and: bool) -> Vec<Probe> {
 
 // Ek column par filter se nikli jaankari.
 #[derive(Default)]
-struct ColBounds {
-    eq: Option<Datum>,
-    lower: Option<Bound>,
-    upper: Option<Bound>,
+pub(crate) struct ColBounds {
+    pub(crate) eq: Option<Datum>,
+    pub(crate) lower: Option<Bound>,
+    pub(crate) upper: Option<Bound>,
 }
 
 // `new` purani seema se tang hai? (lower: badi value, upper: chhoti; barabar par exclusive.)
@@ -165,7 +167,7 @@ fn tighten(slot: &mut Option<Bound>, new: Bound, lower: bool) {
     }
 }
 
-fn column_bounds(col: &ColumnDef, conj: &[(&str, CmpOp, &Datum)]) -> ColBounds {
+pub(crate) fn column_bounds(col: &ColumnDef, conj: &[(&str, CmpOp, &Datum)]) -> ColBounds {
     let mut out = ColBounds::default();
     for &(name, op, value) in conj {
         if name != col.name {
@@ -254,6 +256,9 @@ fn check_order(schema: &TableSchema, order: &[OrderKey]) -> Result<()> {
 // Path ka score: (poora unique match, `==` columns, range?, order mel?, pk?). Bada jeetta hai.
 type Score = (bool, usize, bool, bool, bool);
 
+// Ek mumkin rasta: (niyam wala score, plan, order mel?).
+type Candidate = (Score, Plan, bool);
+
 // Relational access path: pk ya ek index.
 struct Path<'a> {
     // `None` = primary key.
@@ -267,7 +272,7 @@ fn relational(
     conj: &[(&str, CmpOp, &Datum)],
     order: &[OrderKey],
     limit: Option<usize>,
-) -> (Plan, bool) {
+) -> (Vec<Candidate>, bool) {
     let name = |i: usize| schema.columns[i].name.as_str();
     let bounds: Vec<ColBounds> = schema
         .columns
@@ -285,7 +290,11 @@ fn relational(
         .map(|&i| bounds[i].eq.clone())
         .collect();
     if let Some(pk) = pk {
-        return (Plan::Pk(pk), true);
+        // isse sasta kuch nahi: akela candidate
+        return (
+            vec![((true, usize::MAX, true, true, true), Plan::Pk(pk), true)],
+            true,
+        );
     }
     let pk_path = Path {
         index: None,
@@ -311,7 +320,7 @@ fn relational(
         .map(|&i| (name(i), false))
         .collect();
     let full_sorted = satisfies(order, &pk_seq, &constant);
-    let mut best: Option<(Score, Plan, bool)> = None;
+    let mut found: Vec<Candidate> = Vec::new();
     for path in paths {
         let eq: Vec<Datum> = path
             .cols
@@ -347,20 +356,92 @@ fn relational(
         let point = path.unique && p == path.cols.len() && !range.eq.contains(&Datum::Null);
         // zyada eq columns > range > order mel > pk (row lookup bachta hai); barabari par pehla
         let score = (point, p, ranged, sorted, path.index.is_none());
-        if best.as_ref().is_none_or(|(s, _, _)| score > *s) {
-            let plan = match path.index {
-                None => Plan::PkRange(range),
-                Some(index) => Plan::Index {
-                    index: index.to_string(),
-                    range,
-                },
-            };
-            best = Some((score, plan, sorted));
+        let plan = match path.index {
+            None => Plan::PkRange(range),
+            Some(index) => Plan::Index {
+                index: index.to_string(),
+                range,
+            },
+        };
+        found.push((score, plan, sorted));
+    }
+    (found, full_sorted)
+}
+
+// Stats na hon to: sabse bade score wala rasta (barabari par pehla); koi na ho to poori table. Inverted index
+// (equality) poori table, sirf-range aur sirf-order wale raste se behtar; pk / index ke `==` columns wala usse aage.
+fn by_rules(
+    found: Vec<Candidate>,
+    full_sorted: bool,
+    inverted: Option<(Plan, bool)>,
+) -> (Plan, bool) {
+    let mut best: Option<Candidate> = None;
+    for c in found {
+        if best.as_ref().is_none_or(|b| c.0 > b.0) {
+            best = Some(c);
         }
     }
-    match best {
-        Some((_, plan, sorted)) => (plan, sorted),
-        None => (Plan::Full, full_sorted),
+    let (plan, sorted) = best.map_or((Plan::Full, full_sorted), |(_, p, s)| (p, s));
+    let weak = match &plan {
+        Plan::Full => true,
+        Plan::PkRange(r) | Plan::Index { range: r, .. } => r.eq.is_empty(),
+        _ => false,
+    };
+    match inverted {
+        Some(inverted) if weak => inverted,
+        _ => (plan, sorted),
+    }
+}
+
+// Stats hon to: har rasta (poori table aur inverted index samet) ki cost, sabse sasta.
+fn by_cost(
+    schema: &TableSchema,
+    stats: &TableStats,
+    filter: Option<&Expr>,
+    order: &[OrderKey],
+    limit: Option<usize>,
+    options: impl IntoIterator<Item = (Plan, bool)>,
+    fallback: (Plan, bool),
+) -> (Plan, bool) {
+    let out = cost::estimate_rows(schema, stats, filter);
+    let price = |plan: &Plan, sorted: bool| {
+        cost::cost(schema, stats, plan, (out, sorted, !order.is_empty(), limit))
+    };
+    let mut best = (price(&fallback.0, fallback.1), fallback);
+    for (plan, sorted) in options {
+        let c = price(&plan, sorted);
+        if c < best.0 {
+            best = (c, (plan, sorted));
+        }
+    }
+    best.1
+}
+
+impl Plan {
+    // `EXPLAIN` mein dikhne wala naam.
+    pub(crate) fn describe(&self) -> String {
+        match self {
+            Plan::Pk(_) => "PkGet".into(),
+            // sirf `==` wale leading columns = prefix; neeche / upar seema bhi ho to range
+            Plan::PkRange(r) if r.lower.is_none() && r.upper.is_none() => "PkPrefix".into(),
+            Plan::PkRange(_) => "PkRange".into(),
+            Plan::Index { index, .. } => format!("IndexScan({index})"),
+            Plan::Inverted(_) => "InvertedIndex".into(),
+            Plan::Full => "SeqScan".into(),
+            Plan::Partition(_) => "PartitionScan".into(),
+            Plan::DocId(_) => "DocGet".into(),
+            Plan::DocFull => "DocScan".into(),
+            Plan::Sorted { source, .. } => format!("Sort({})", source.describe()),
+        }
+    }
+
+    // Is plan se zyada se zyada ek hi row aa sakti hai?
+    pub(crate) fn is_point(&self) -> bool {
+        match self {
+            Plan::Pk(_) | Plan::DocId(_) => true,
+            Plan::Sorted { source, .. } => source.is_point(),
+            _ => false,
+        }
     }
 }
 
@@ -408,28 +489,31 @@ impl Executor {
             Some(f) if !schema.inverted.is_empty() => inverted_probe(schema, f),
             _ => None,
         };
+        // stats sirf tab padho jab chunne ko kuch ho (document / relational, ek se zyada rasta)
+        let stats = || self.db().table_stats(schema).filter(|s| s.rows > 0);
         let (plan, sorted) = match schema.model {
             DataModel::Relational => {
-                let (plan, sorted) = relational(schema, &conj, order, limit);
-                // inverted index (equality) poori table, sirf-range aur sirf-order wale raste se behtar; pk / index ke
-                // `==` columns wala rasta usse aage (stats Day 56)
-                let weak = match &plan {
-                    Plan::Full => true,
-                    Plan::PkRange(r) | Plan::Index { range: r, .. } => r.eq.is_empty(),
-                    _ => false,
-                };
-                match probe {
-                    Some(probe) if weak => {
-                        let constant: HashSet<&str> = eqs.iter().map(|(c, _)| c.as_str()).collect();
-                        let pk_seq: Vec<(&str, bool)> = schema
-                            .primary_key
-                            .iter()
-                            .map(|&i| (schema.columns[i].name.as_str(), false))
-                            .collect();
-                        let sorted = satisfies(order, &pk_seq, &constant);
-                        (Plan::Inverted(probe), sorted)
+                let (found, full_sorted) = relational(schema, &conj, order, limit);
+                // inverted index pks primary-key order mein deta hai
+                let inverted = probe.map(|probe| {
+                    let constant: HashSet<&str> = eqs.iter().map(|(c, _)| c.as_str()).collect();
+                    let pk_seq: Vec<(&str, bool)> = schema
+                        .primary_key
+                        .iter()
+                        .map(|&i| (schema.columns[i].name.as_str(), false))
+                        .collect();
+                    let sorted = satisfies(order, &pk_seq, &constant);
+                    (Plan::Inverted(probe), sorted)
+                });
+                let choice = !matches!(found.first(), Some((_, Plan::Pk(_), _)))
+                    && (!found.is_empty() || inverted.is_some());
+                match choice.then(stats).flatten() {
+                    Some(stats) => {
+                        let options = found.into_iter().map(|(_, p, s)| (p, s)).chain(inverted);
+                        let full = (Plan::Full, full_sorted);
+                        by_cost(schema, &stats, filter, order, limit, options, full)
                     }
-                    _ => (plan, sorted),
+                    None => by_rules(found, full_sorted, inverted),
                 }
             }
             DataModel::WideColumn => {
@@ -466,7 +550,22 @@ impl Executor {
                 Some(id) => (Plan::DocId(id), true),
                 None => {
                     let sorted = satisfies(order, &[("id", false)], &HashSet::new());
-                    (probe.map_or(Plan::DocFull, Plan::Inverted), sorted)
+                    match probe {
+                        // bahut aam value par poora scan sasta ho sakta hai
+                        Some(probe) => match stats() {
+                            Some(stats) => by_cost(
+                                schema,
+                                &stats,
+                                filter,
+                                order,
+                                limit,
+                                [(Plan::Inverted(probe), sorted)],
+                                (Plan::DocFull, sorted),
+                            ),
+                            None => (Plan::Inverted(probe), sorted),
+                        },
+                        None => (Plan::DocFull, sorted),
+                    }
                 }
             },
         };
