@@ -36,3 +36,7 @@
 - Restart ke baad kisi index par search aaye bina 2 lakh badlav ho jaayein to uski file chhod di jaati hai (warna log
   badhta rehta); tab agli search poora build karti hai.
 - Ek hi upkeep thread: ek bade index ka cleanup doosre indexes ke checkpoint ko der karta hai.
+- Vector table par `ModelTxn` ke bina (`ModelStore` seedha) likhe vectors log mein nahi jaate, aur ab restart bhi unhe
+  graph mein nahi laata: uske baad `drop_ann_indexes()` zaroori (file bhi hatata hai).
+- Beech mein Day 61 se purana binary chalaya to wo log bina nishaan ke trim karta hai: tab wapas aane se pehle `ann/`
+  folder hata do.
