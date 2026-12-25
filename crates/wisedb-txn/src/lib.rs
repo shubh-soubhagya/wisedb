@@ -49,7 +49,7 @@ mod pipeline;
 
 pub use metrics::{CommitMetrics, ConflictStats, TOP_KEYS};
 use metrics::{Hot, Meters};
-use pipeline::{Prefix, Shards, DEFAULT_WINDOW};
+use pipeline::{GuardMode, Guards, Prefix, Shards, Wanted, DEFAULT_WINDOW};
 
 // `await_applied` ke condvars.
 const TURNS: u64 = 64;
@@ -147,6 +147,8 @@ pub struct TxnManager {
     active: Mutex<BTreeMap<u64, usize>>,
     // Conflict history, key-hash ke shards mein.
     shards: Shards,
+    // Guard keys (schema) ki history: DDL vs writer (decision 0042).
+    guards: Guards,
     // Aakhri baanta hua ts (durable ho ya na ho).
     last_allotted: AtomicU64,
     // `upto` tak ke saare commits WAL + MemTable mein hain (fsync shayad baaki): pipelined client ka snapshot yahan tak.
@@ -206,6 +208,7 @@ impl TxnManager {
             engine,
             active: Mutex::new(BTreeMap::new()),
             shards: Shards::new(),
+            guards: Guards::default(),
             last_allotted: AtomicU64::new(last),
             applied: Prefix::new(last, window),
             durable: Prefix::new(last, window),
@@ -275,6 +278,7 @@ impl TxnManager {
             reads: Mutex::default(),
             track_reads: true,
             blind_prefixes: Vec::new(),
+            guards: Wanted::new(),
             finished: false,
             deadline: None,
             write_bytes: 0,
@@ -614,6 +618,8 @@ pub struct Txn {
     track_reads: bool,
     // In prefix wali keys par write-write conflict check nahi (last-writer-wins tables).
     blind_prefixes: Vec<Vec<u8>>,
+    // Commit par jaanche jaane wale guards (decision 0042).
+    guards: Wanted,
 }
 
 // Ek key ka pending write.
@@ -761,6 +767,36 @@ impl Txn {
     pub fn skip_conflict_check(&mut self, prefix: &[u8]) {
         if !self.blind_prefixes.iter().any(|p| p == prefix) {
             self.blind_prefixes.push(prefix.to_vec());
+        }
+    }
+
+    /// Ye commit `key` (jaise table ka schema) par **nirbhar** hai: mere snapshot ke baad kisi ne use badla
+    /// ([`Txn::guard_update`]) to commit `Conflict` dega. `guard_shared` wale aapas mein kabhi nahi takraate.
+    ///
+    /// Guard sirf memory mein hai, data nahi likhta; bina write wala transaction kuch jaanchta bhi nahi.
+    pub fn guard_shared(&mut self, key: &[u8]) {
+        self.guard(key, GuardMode::Shared);
+    }
+
+    /// Main `key` badal raha hoon: jo commit purane snapshot se is par nirbhar hain wo mere baad `Conflict` paayenge.
+    pub fn guard_update(&mut self, key: &[u8]) {
+        self.guard(key, GuardMode::Update);
+    }
+
+    /// `guard_update`, aur ulta bhi: mere snapshot ke baad koi nirbhar commit ho chuka ho to **mera** commit `Conflict`
+    /// dega (mujhe unka data dikha hi nahi, jaise index backfill ya table drop).
+    pub fn guard_exclusive(&mut self, key: &[u8]) {
+        self.guard(key, GuardMode::Exclusive);
+    }
+
+    // Ek key par sabse bada maanga mode yaad rakho.
+    fn guard(&mut self, key: &[u8], mode: GuardMode) {
+        match self.guards.get_mut(key) {
+            // pehle se hai: bada wala jeete (har row write par allocation bhi nahi)
+            Some(held) => *held = (*held).max(mode),
+            None => {
+                self.guards.insert(Bytes::copy_from_slice(key), mode);
+            }
         }
     }
 
@@ -973,10 +1009,17 @@ impl Txn {
         // ---- Charan 1: sirf apni keys ke shards lock karke faisla.
         let plan = manager.shards.plan(self.writes.keys());
         let commit_ts = loop {
+            // Guard lock PEHLE (lock order), aur record tak pakde raho: check aur darj ke beech koi DDL na ghuse.
+            let mut guarded = manager.guards.lock(&self.guards);
             let mut locked = manager.shards.lock(&plan, &manager.meters);
             let horizon = manager.horizon.load(Ordering::SeqCst);
-            if let Some(key) = locked.conflicts(&plan, read_ts, horizon, &skip) {
+            // Pehle schema guard, phir keys ka write-write conflict.
+            let clash = guarded
+                .conflict(&self.guards, read_ts)
+                .or_else(|| locked.conflicts(&plan, read_ts, horizon, &skip));
+            if let Some(key) = clash {
                 drop(locked);
+                drop(guarded);
                 Counters::inc(&manager.counters.conflicts);
                 manager.hot.record(&key);
                 tracing::debug!(
@@ -990,10 +1033,12 @@ impl Txn {
             if let Some(ts) = manager.allot_ts() {
                 // Keys abhi se history mein (pending): baad wala writer conflict dekhega, chahe mera write disk par na ho.
                 locked.record(&plan, ts);
+                guarded.record(&self.guards, ts, horizon);
                 break ts;
             }
             // In-flight seema bhari: locks chhodo, sabse purane ko durable karwao, phir dobara (check bhi dobara).
             drop(locked);
+            drop(guarded);
             manager.meters.window_stall();
             if let Err(e) = manager.await_durable(manager.durable.upto() + 1) {
                 manager.finish(read_ts);
