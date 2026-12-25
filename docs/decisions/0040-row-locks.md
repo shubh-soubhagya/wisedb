@@ -26,3 +26,7 @@
 ## Format
 
 WAL / SSTable / manifest / snapshot nahi badla. `Op` mein naya variant aakhir mein joda (purane Raft log entries ka encoding wahi).
+
+## Cluster mode (faisla, 2026-12-25)
+
+Row locks cluster mein reject hi rahenge. Sirf leader par lock koi suraksha nahi deta (writes Raft apply par bante hain, txn ke andar read nahi). Pehle leader-side read set + conflict check banega; uske baad locks. Tab tak hot keys: merge operators (replicated, conflict-free).
