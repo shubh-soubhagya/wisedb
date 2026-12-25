@@ -55,6 +55,8 @@ Note: list ke claims code padh kar the; P0 ke teeno maine pehle verify/reproduce
 - [x] **Merge operators + conflict mode** (Day 41): hot counters par conflict nahi. Decision 0038. Baaki: indexed columns par merge nahi, non-commutative hot rows ke liye row locks (Day 42), conflict stats restart par reset.
 - [x] DDL aur concurrent writers ab conflict karte hain, index rows nahi chhodta (decision 0042).
 - [x] **Row locks** (Day 42): hot rows par retry storm nahi. Decision 0040. Baaki: wide-column, range/shared locks, nowait; lock waiters admission permit ghere rehte hain.
+- [x] **Leveled compaction L0..L6** (Day 47-48). Decision 0041. Baaki: ek waqt par ek compaction, dynamic level sizing / priority nahi, 2 GB+ amplification naapa nahi.
+- [ ] Benchmark mein kabhi-kabhi ek `put` 1.2-8 s tak atka; wajah jaanchi nahi.
 - [ ] Cluster mode mein row locks nahi (`INVALID`): pehle cluster transaction ke andar read + conflict check chahiye. Tab tak hot counters ke liye merge operators.
 - [ ] Online index build nahi: lagataar writes wali table par `CREATE INDEX` / `DROP TABLE` baar-baar `Conflict` de sakta hai.
 - [ ] Index range aur full scan ke beech cost-based chunaav nahi (Day 56).
