@@ -3,6 +3,8 @@
 //! Store khud state nahi rakhta: har function ko `&mut Txn` (ya `&Txn`) aur `&TableSchema` milta hai. Isliye ek
 //! transaction mein alag models ke kai writes (row + uske secondary index entries) ek saath atomic commit hote hain.
 
+use std::collections::BTreeSet;
+
 use bytes::Bytes;
 use serde_json::Value;
 use wisedb_txn::Txn;
@@ -10,12 +12,15 @@ use wisedb_txn::Txn;
 use crate::catalog::Catalog;
 use crate::datum::Datum;
 use crate::encoding::{
-    decode_datum, decode_datum_desc, decode_key, encode_datum, encode_key_datum, SortOrder,
+    decode_datum, decode_datum_desc, decode_key, encode_datum, encode_key, encode_key_datum,
+    SortOrder,
 };
 use crate::error::{ModelError, Result};
+use crate::inverted::{normalize, InvertedIndex};
+use crate::json_path::JsonPath;
 use crate::keys::{
-    catalog_key, doc_key, doc_prefix, index_prefix, prefix_end, row_key, row_prefix, vector_key,
-    vector_prefix, wide_cell_key, wide_partition_prefix, wide_prefix,
+    catalog_key, doc_key, doc_prefix, index_prefix, inverted_prefix, prefix_end, row_key,
+    row_prefix, vector_key, vector_prefix, wide_cell_key, wide_partition_prefix, wide_prefix,
 };
 use crate::merge::{check_merge, encode_operand, MergeKind};
 use crate::range::{index_entry, KeyRange};
@@ -260,6 +265,58 @@ fn prepare_write(txn: &mut Txn, schema: &TableSchema) {
     }
 }
 
+// Ek row ki saari inverted index keys (JSON column NULL / non-JSON = koi entry nahi).
+fn row_inverted_keys(
+    schema: &TableSchema,
+    row: &[Datum],
+    pk: &[Datum],
+) -> Result<BTreeSet<Vec<u8>>> {
+    let mut out = BTreeSet::new();
+    if schema.inverted.is_empty() {
+        return Ok(out);
+    }
+    let pk = encode_key(pk)?;
+    for ix in &schema.inverted {
+        if let Some(Datum::Json(v)) = ix.col.and_then(|c| row.get(c)) {
+            ix.keys_into(v, &pk, &mut out);
+        }
+    }
+    Ok(out)
+}
+
+// Ek document ki saari inverted index keys.
+fn doc_inverted_keys(schema: &TableSchema, id: &Datum, doc: &Value) -> Result<BTreeSet<Vec<u8>>> {
+    let pk = encode_key(std::slice::from_ref(id))?;
+    let mut out = BTreeSet::new();
+    for ix in &schema.inverted {
+        ix.keys_into(doc, &pk, &mut out);
+    }
+    Ok(out)
+}
+
+// Sirf farq likho: jo entries gayi wo delete, jo nayi wo put; jo wahi rahi unhe chhua tak nahi. Row ka write khud doc /
+// row key par hota hai, to ek row ke do writers wahin takraate hain. Locked row ki entries bhi lock karke (Day 42).
+fn write_inverted(
+    txn: &mut Txn,
+    old: &BTreeSet<Vec<u8>>,
+    new: &BTreeSet<Vec<u8>>,
+    locked: bool,
+) -> Result<()> {
+    for key in old.difference(new) {
+        if locked {
+            txn.lock_key(key)?;
+        }
+        txn.delete(key)?;
+    }
+    for key in new.difference(old) {
+        if locked {
+            txn.lock_key(key)?;
+        }
+        txn.put(key, &[])?;
+    }
+    Ok(())
+}
+
 impl ModelStore {
     // ---------------------------------------------------------------- merge (Day 41)
 
@@ -293,6 +350,7 @@ impl ModelStore {
         ];
         prefixes.extend(schema.indexes.iter().map(|ix| index_prefix(ix.id)));
         prefixes.extend(schema.vector_cols.iter().map(|v| vector_prefix(v.index_id)));
+        prefixes.extend(schema.inverted.iter().map(|ix| inverted_prefix(ix.id)));
         for prefix in prefixes {
             for (key, _) in scan_prefix(txn, &prefix, None)? {
                 txn.delete(&key)?;
@@ -350,8 +408,11 @@ impl ModelStore {
             }
             entries.push(entry);
         }
+        let mut old_terms = BTreeSet::new();
+        let new_terms = row_inverted_keys(schema, &row, &pk)?;
         if let Some(old) = old {
             let old_row = decode_row(&old, schema.columns.len())?;
+            old_terms = row_inverted_keys(schema, &old_row, &pk)?;
             for ix in &schema.indexes {
                 let entry = index_entry(ix, &old_row, &pk)?.0;
                 if locked {
@@ -369,6 +430,7 @@ impl ModelStore {
             }
         }
         txn.put(&key, &encode_row(&row))?;
+        write_inverted(txn, &old_terms, &new_terms, locked)?;
         for (k, v) in entries {
             txn.put(&k, &v)?;
         }
@@ -414,6 +476,8 @@ impl ModelStore {
             }
             txn.delete(&vkey)?;
         }
+        let old_terms = row_inverted_keys(schema, &old_row, pk)?;
+        write_inverted(txn, &old_terms, &BTreeSet::new(), locked)?;
         txn.delete(&key)?;
         Ok(true)
     }
@@ -539,6 +603,58 @@ impl ModelStore {
             let (k, v) = index_entry(&ix, &row, &pk)?;
             txn.put(&k, &v)?;
         }
+        Catalog::put_schema(txn, &schema)?;
+        Ok(schema)
+    }
+
+    /// Naya inverted index (Day 55) aur maujooda data ka backfill, usi transaction mein. Relational table par `column`
+    /// (JSON type) zaroori; document collection par `None`. `path` column / document ke andar ka; `None` = saare paths.
+    pub fn create_inverted_index(
+        txn: &mut Txn,
+        table: &str,
+        column: Option<&str>,
+        path: Option<&JsonPath>,
+    ) -> Result<TableSchema> {
+        let mut schema = Catalog::get_table(txn, table)?
+            .ok_or_else(|| ModelError::NotFound(format!("table `{table}`")))?;
+        // Backfill sirf mere snapshot ko dekhta hai (decision 0042, `create_index_with` jaisa).
+        txn.guard_exclusive(&catalog_key(table));
+        let col = match column {
+            Some(name) => Some(
+                schema
+                    .columns
+                    .iter()
+                    .position(|c| c.name == name)
+                    .ok_or_else(|| ModelError::NotFound(format!("column `{name}`")))?,
+            ),
+            None => None,
+        };
+        let ix = InvertedIndex {
+            id: Catalog::next_id(txn)?,
+            col,
+            path: path.map(|p| JsonPath {
+                segs: normalize(&p.segs),
+            }),
+        };
+        schema.inverted.push(ix.clone());
+        schema.validate()?;
+        // Sirf index keys memory mein (poore rows nahi): scan khatam hone ke baad likho.
+        let mut keys = BTreeSet::new();
+        if schema.model == DataModel::Document {
+            for item in Self::scan_docs_iter(txn, &schema, None)? {
+                let (_, (id, doc)) = item?;
+                ix.keys_into(&doc, &encode_key(std::slice::from_ref(&id))?, &mut keys);
+            }
+        } else {
+            for item in Self::scan_rows_iter(txn, &schema, None)? {
+                let (_, row) = item?;
+                let pk: Vec<Datum> = schema.primary_key.iter().map(|&i| row[i].clone()).collect();
+                if let Some(Datum::Json(v)) = ix.col.and_then(|c| row.get(c)) {
+                    ix.keys_into(v, &encode_key(&pk)?, &mut keys);
+                }
+            }
+        }
+        write_inverted(txn, &BTreeSet::new(), &keys, false)?;
         Catalog::put_schema(txn, &schema)?;
         Ok(schema)
     }
@@ -841,7 +957,17 @@ impl ModelStore {
         }
         let bytes =
             serde_json::to_vec(doc).map_err(|e| ModelError::Decode(format!("doc encode: {e}")))?;
-        txn.put(&doc_key(schema.id, id)?, &bytes)?;
+        let key = doc_key(schema.id, id)?;
+        // Index ho tabhi purana doc padho (bina index write pehle jaisa blind put).
+        if !schema.inverted.is_empty() {
+            let old = match Self::get_doc(txn, schema, id)? {
+                Some(old) => doc_inverted_keys(schema, id, &old)?,
+                None => BTreeSet::new(),
+            };
+            let new = doc_inverted_keys(schema, id, doc)?;
+            write_inverted(txn, &old, &new, txn.holds_lock(&key))?;
+        }
+        txn.put(&key, &bytes)?;
         Ok(())
     }
 
@@ -863,6 +989,12 @@ impl ModelStore {
         let key = doc_key(schema.id, id)?;
         if txn.get(&key)?.is_none() {
             return Ok(false);
+        }
+        if !schema.inverted.is_empty() {
+            if let Some(old) = Self::get_doc(txn, schema, id)? {
+                let old = doc_inverted_keys(schema, id, &old)?;
+                write_inverted(txn, &old, &BTreeSet::new(), txn.holds_lock(&key))?;
+            }
         }
         txn.delete(&key)?;
         Ok(true)

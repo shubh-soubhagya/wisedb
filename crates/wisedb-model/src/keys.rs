@@ -11,6 +11,7 @@
 //! | Secondary index | `05 index_id enc(col_val) enc(pk...)` | (khaali) |
 //! | Vector | `06 index_id enc(pk...)` | f32 bytes |
 //! | HNSW graph | `07 index_id node_id(u64 BE) layer(u16 BE)` | neighbour list |
+//! | Inverted index | `08 index_id enc(path) enc(value) enc(pk...)` | (khaali) |
 //!
 //! Ids fixed-width big-endian hain (order bachta hai, aur prefix-free).
 
@@ -34,6 +35,8 @@ pub mod kind {
     pub const VECTOR: u8 = 0x06;
     /// HNSW graph node.
     pub const HNSW: u8 = 0x07;
+    /// Inverted index entry (Day 55, JSON ke andar ki values).
+    pub const INVERTED: u8 = 0x08;
     /// Raw key-value (user ke seedhe get/put; model keys se alag namespace).
     pub const KV: u8 = 0x10;
 }
@@ -150,6 +153,11 @@ pub fn index_values_prefix(index_id: u32, values: &[(&Datum, SortOrder)]) -> Res
         encode_key_datum(&mut out, d, *order)?;
     }
     Ok(out)
+}
+
+/// Inverted index ki saari entries ka prefix.
+pub fn inverted_prefix(index_id: u32) -> Vec<u8> {
+    start(kind::INVERTED, index_id)
 }
 
 /// Vector index ki saari entries ka prefix.

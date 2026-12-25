@@ -1,6 +1,6 @@
 //! Day 54: nested path syntax (parser). Words test language ke dummy hain; separator language file se aata hai.
 
-use wisedb_lang::{CmpOp, Expr, LangError, Language, Op, PathAssign, Projection};
+use wisedb_lang::{CmpOp, Expr, IndexKind, LangError, Language, Op, PathAssign, Projection};
 use wisedb_model::{Datum, JsonPath, MergeKind, PathSeg};
 
 const LANG: &str = include_str!("../../../lang/test.lang.toml");
@@ -227,5 +227,46 @@ fn op_encoding_keeps_old_shapes_and_round_trips_new_ones() {
         let op = l.parse(text).unwrap();
         let bytes = serde_json::to_vec(&op).unwrap();
         assert_eq!(serde_json::from_slice::<Op>(&bytes).unwrap(), op);
+    }
+}
+
+// Day 55: inverted index command. Path param nahi ho sakta, purani language file (command ke bina) load hoti hai.
+#[test]
+fn inverted_index_command_parses_and_is_optional() {
+    let l = lang();
+    let kind = |text: &str| match l.parse(text).unwrap() {
+        Op::CreateIndex { table, kind, .. } => (table, kind),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        kind("kw_make kw_inv c"),
+        ("c".into(), IndexKind::Inverted { path: None })
+    );
+    let (_, k) = kind("kw_make kw_inv c . meta.tags");
+    let IndexKind::Inverted { path: Some(p) } = &k else {
+        panic!("{k:?}")
+    };
+    assert_eq!(p.text("."), "meta.tags");
+    assert!(l.parse("kw_make kw_inv c . kw_arg").is_err());
+    assert!(l.parse("kw_make kw_inv c .").is_err());
+    let op = l.parse("kw_make kw_inv c . a[0].b").unwrap();
+    let bytes = serde_json::to_vec(&op).unwrap();
+    assert_eq!(serde_json::from_slice::<Op>(&bytes).unwrap(), op);
+
+    let start = LANG.find("[commands.create_inverted_index]").unwrap();
+    let end = LANG.find("[commands.create_hnsw]").unwrap();
+    let old = format!("{}{}", &LANG[..start], &LANG[end..]);
+    let l = Language::from_toml(&old).unwrap();
+    assert!(l.parse("kw_make kw_inv c").is_err());
+    assert!(l.parse("kw_make kw_idx t . a").is_ok());
+    // `path` slot sirf inverted index par, aur inverted `col` nahi leta
+    for (from, to) in [
+        ("index = \"inverted\"", "index = \"secondary\""),
+        ("[ . <path:path> ]", ". <col:ident>"),
+    ] {
+        assert!(
+            Language::from_toml(&LANG.replace(from, to)).is_err(),
+            "{to}"
+        );
     }
 }

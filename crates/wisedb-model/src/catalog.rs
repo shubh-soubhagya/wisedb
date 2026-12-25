@@ -19,6 +19,8 @@ const SCHEMA_FORMAT_V1: u8 = 1;
 /// Version 2: naye fields wala schema (Day 40 `durability`, Day 41 `conflict_mode`, Day 52 index `more`/`desc`/`unique`). Alag version isliye ki
 /// purana binary inhe chupchaap ignore na kare, saaf error de.
 const SCHEMA_FORMAT_V2: u8 = 2;
+/// Version 3 (Day 55): inverted index wala schema. Purana binary entries maintain nahi karta, to use saaf error mile.
+const SCHEMA_FORMAT_V3: u8 = 3;
 
 /// Catalog operations (state nahi: sab kuch transaction ke zariye storage mein).
 #[derive(Debug, Clone, Copy, Default)]
@@ -86,7 +88,9 @@ pub fn encode_schema(schema: &TableSchema) -> Result<Vec<u8>> {
             .indexes
             .iter()
             .any(|ix| ix.unique || !ix.more.is_empty() || !ix.desc.is_empty());
-    let mut out = vec![if v2 {
+    let mut out = vec![if !schema.inverted.is_empty() {
+        SCHEMA_FORMAT_V3
+    } else if v2 {
         SCHEMA_FORMAT_V2
     } else {
         SCHEMA_FORMAT_V1
@@ -99,9 +103,11 @@ pub fn encode_schema(schema: &TableSchema) -> Result<Vec<u8>> {
 /// Stored bytes se schema. Anjaana version ya kharab JSON par `Decode`.
 pub fn decode_schema(bytes: &Bytes) -> Result<TableSchema> {
     match bytes.first() {
-        // dono versions ka JSON ek hi struct mein: v1 mein naye fields default ho jaate hain
-        Some(&(SCHEMA_FORMAT_V1 | SCHEMA_FORMAT_V2)) => serde_json::from_slice(&bytes[1..])
-            .map_err(|e| ModelError::Decode(format!("schema decode: {e}"))),
+        // saare versions ka JSON ek hi struct mein: v1 mein naye fields default ho jaate hain
+        Some(&(SCHEMA_FORMAT_V1 | SCHEMA_FORMAT_V2 | SCHEMA_FORMAT_V3)) => {
+            serde_json::from_slice(&bytes[1..])
+                .map_err(|e| ModelError::Decode(format!("schema decode: {e}")))
+        }
         Some(v) => Err(ModelError::Decode(format!(
             "anjaana schema format version {v}"
         ))),

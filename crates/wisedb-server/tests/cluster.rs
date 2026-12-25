@@ -1122,3 +1122,51 @@ async fn partial_updates_give_the_same_document_on_every_node() {
         }
     }
 }
+
+// Day 55: inverted index Raft se banta hai; har node ka apna index usi data se wahi jawab deta hai.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_inverted_index_answers_the_same_on_every_node() {
+    let c = start(3).await;
+    let r = exec(
+        &c,
+        0,
+        "",
+        r#"kw_make kw_doc d; kw_put d ( id, doc ) kw_rows (1, '{"tags":["x"]}'), (2, '{"tags":["y"]}');"#,
+    )
+    .await;
+    assert!(r.error.is_empty(), "{}", r.error);
+    let r = exec(
+        &c,
+        2,
+        "",
+        "kw_make kw_inv d . tags; kw_chg d kw_set tags kw_push 'y' kw_when id == 1;",
+    )
+    .await;
+    assert!(r.error.is_empty(), "{}", r.error);
+    let end = Instant::now() + Duration::from_secs(30);
+    for addr in &c.addrs {
+        loop {
+            // Eventual read: isi node ka apna data aur apna index.
+            let session = open_session_on(&c, addr).await;
+            let mut client = connect(addr, c.ca_pem.as_deref()).await;
+            let resp = client
+                .execute(with_token(
+                    &c,
+                    ExecuteRequest {
+                        session_id: session,
+                        text: "kw_level lv_eventual; kw_get id kw_from d kw_when tags kw_has 'y';"
+                            .into(),
+                        ..Default::default()
+                    },
+                ))
+                .await
+                .unwrap()
+                .into_inner();
+            if rows(&resp) == 2 {
+                break;
+            }
+            assert!(Instant::now() < end, "{addr}: {}", resp.error);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+}

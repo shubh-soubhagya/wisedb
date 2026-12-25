@@ -44,6 +44,7 @@ fn items(metric: Metric) -> TableSchema {
             hnsw: None,
         }],
         indexes: vec![],
+        inverted: vec![],
         clustering_desc: vec![],
         conflict_mode: Default::default(),
     }

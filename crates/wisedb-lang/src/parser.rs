@@ -20,6 +20,7 @@ use crate::prepared::{Prepared, PreparedStmt};
 #[derive(Clone, Debug)]
 enum Value {
     Ident(String),
+    Path(JsonPath),
     IdentList(Vec<String>),
     Literal(Datum),
     Rows(Vec<Vec<Datum>>),
@@ -533,6 +534,7 @@ impl Language {
             SlotKind::Vector => Value::Vector(self.vector(cur)?),
             SlotKind::Int => Value::Int(self.int(cur)?),
             SlotKind::OrderList => Value::Order(self.list(cur, Self::order_key)?),
+            SlotKind::Path => Value::Path(self.path(cur)?),
             SlotKind::Projection => match &self.star {
                 Some(star) if self.eat_seq(cur, star) => Value::Projection(Projection::All),
                 _ => Value::Projection(self.projection(cur)?),
@@ -794,6 +796,17 @@ impl Language {
             }
             OpKind::DropTable => Op::DropTable {
                 name: ident(c, "name")?,
+            },
+            // Inverted index: column nahi, poora path (column / field executor tay karta hai).
+            OpKind::CreateIndex if cmd.inverted => Op::CreateIndex {
+                table: ident(c, "table")?,
+                col: String::new(),
+                kind: IndexKind::Inverted {
+                    path: match c.remove("path") {
+                        Some(Value::Path(p)) => Some(p),
+                        _ => None,
+                    },
+                },
             },
             OpKind::CreateIndex => {
                 // `cols` list ho to pehla column `col`, baaki kind mein

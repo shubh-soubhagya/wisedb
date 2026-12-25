@@ -482,6 +482,10 @@ impl Executor {
                         self.table(txn, &table)?;
                         txn.enable_ann(&table, &col, HnswSettings { m, ef })?;
                     }
+                    IndexKind::Inverted { path } => {
+                        let schema = self.table(txn, &table)?;
+                        create_inverted(txn, &schema, path)?;
+                    }
                 }
                 Ok(QueryResult::Ok)
             }
@@ -619,6 +623,7 @@ impl Executor {
             clustering_key,
             vector_cols,
             indexes: vec![],
+            inverted: vec![],
             clustering_desc,
             // Caller (`CreateTable`) bharta hai.
             durability: None,
@@ -748,6 +753,24 @@ impl Executor {
                 txn.scan_index_range_iter(schema, index, range, after)?
                     .map(|i| i.map_err(ExecError::from)),
             ),
+            Plan::Inverted(probe) => {
+                // index sirf pks deta hai; row yahan se, aur poora filter `pipeline` mein dobara.
+                let pks = txn.scan_inverted_iter(schema, probe, after)?;
+                let document = schema.model == DataModel::Document;
+                Box::new(pks.filter_map(move |item| {
+                    let row = item.and_then(|(key, pk)| {
+                        let row = match (document, pk.first()) {
+                            (true, Some(id)) => txn
+                                .get_doc(schema, id)?
+                                .map(|d| vec![id.clone(), Datum::Json(d)]),
+                            _ => txn.get_row(schema, &pk)?,
+                        };
+                        Ok(row.map(|row| (key, row)))
+                    });
+                    // locked key jiski row ab nahi rahi: chhod do
+                    row.map_err(ExecError::from).transpose()
+                }))
+            }
             // sort ko filter ke BAAD chalna hai: `pipeline` sambhalta hai
             Plan::Sorted { .. } => {
                 return Err(ExecError::Unsupported("sort source nahi hai".into()))
@@ -1271,6 +1294,35 @@ impl Executor {
             rows.iter().map(|r| pick(r, &schema.primary_key)).collect(),
         ))
     }
+}
+
+// Likhe hue path ko (column, andar ka path) mein todo. Relational: pehla segment JSON column. Document: `doc.x` = `x`.
+fn create_inverted(txn: &mut ModelTxn, schema: &TableSchema, path: Option<JsonPath>) -> Result<()> {
+    let (column, inner) = if schema.model == DataModel::Document {
+        let segs = match path {
+            Some(p) if p.root() == "id" => {
+                return Err(ExecError::BadValue(
+                    "`id` par inverted index bekaar hai (wo key hai)".into(),
+                ))
+            }
+            Some(p) if p.root() == "doc" => p.rest().to_vec(),
+            Some(p) => p.segs,
+            None => Vec::new(),
+        };
+        (None, segs)
+    } else {
+        let Some(p) = path else {
+            return Err(ExecError::BadValue(
+                "relational table par inverted index ko JSON column chahiye".into(),
+            ));
+        };
+        // galat column / non-JSON column ke andar path yahin saaf error
+        check_path(schema, &p)?;
+        (Some(p.root().to_string()), p.rest().to_vec())
+    };
+    let inner = (!inner.is_empty()).then_some(JsonPath { segs: inner });
+    txn.create_inverted_index(&schema.name, column.as_deref(), inner.as_ref())?;
+    Ok(())
 }
 
 // Nateeje mein rows `max` se zyada ho to `TooManyRows` (chupchap kaatna nahi: client ko adhura nateeja sahi na lage).

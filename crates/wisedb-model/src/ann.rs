@@ -34,6 +34,8 @@ use crate::hnsw::{Hnsw, HnswParams};
 use crate::indexer::{
     decode_log_value, encode_log_value, log_from, split_log_key, AnnStats, Indexer, Slot,
 };
+use crate::inverted::Probe;
+use crate::json_path::JsonPath;
 use crate::keys::{
     ann_log_prefix, catalog_prefix, kind, kv_key, meta_key, prefix_end, vector_prefix, DATA_END,
 };
@@ -585,6 +587,18 @@ impl ModelTxn {
         ModelStore::create_index_with(&mut self.txn, table, index, columns, unique)
     }
 
+    /// Inverted index (dekho `ModelStore::create_inverted_index`).
+    pub fn create_inverted_index(
+        &mut self,
+        table: &str,
+        column: Option<&str>,
+        path: Option<&JsonPath>,
+    ) -> Result<TableSchema> {
+        // Schema badlav: hamesha Strict (baaki DDL jaisa).
+        self.txn.note_table_durability(Some(Durability::Strict));
+        ModelStore::create_inverted_index(&mut self.txn, table, column, path)
+    }
+
     /// Table hatao: schema, rows/cells/docs, secondary index entries aur vectors, sab usi transaction mein.
     /// Naam na ho to `NotFound`. (Table id dobara use nahi hota, to purane graph ka koi asar nahi.)
     pub fn drop_table(&mut self, name: &str) -> Result<()> {
@@ -717,6 +731,15 @@ impl ModelTxn {
         after: Option<&[u8]>,
     ) -> Result<Keyed<'a, Vec<Datum>>> {
         ModelStore::scan_rows_iter(&self.txn, schema, after)
+    }
+    /// Inverted index se matching pks, lazy (dekho `ModelStore::scan_inverted_iter`).
+    pub fn scan_inverted_iter<'a>(
+        &'a self,
+        schema: &TableSchema,
+        probe: &Probe,
+        after: Option<&[u8]>,
+    ) -> Result<Keyed<'a, Vec<Datum>>> {
+        ModelStore::scan_inverted_iter(&self.txn, schema, probe, after)
     }
     /// Secondary index se rows, lazy (dekho `ModelStore::find_by_index_iter`).
     pub fn find_by_index_iter<'a>(

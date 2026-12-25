@@ -197,6 +197,7 @@ impl OpKind {
                 ("table", Ident, true),
                 ("col", Ident, false),
                 ("cols", OrderList, false),
+                ("path", Path, false),
                 ("m", Int, false),
                 ("ef", Int, false),
             ],
@@ -260,6 +261,8 @@ pub struct Command {
     pub hnsw: bool,
     /// `CreateIndex` unique hai (`index = "unique"`).
     pub unique: bool,
+    /// `CreateIndex` inverted (JSON) index hai (`index = "inverted"`).
+    pub inverted: bool,
     /// `SetConsistency` ke level words.
     pub levels: Vec<(Vec<Tok>, Consistency)>,
     /// Durability slot (`CreateTable`, `SetDurability`) ke level words.
@@ -631,8 +634,9 @@ impl Language {
                 )));
             }
             let unique = rc.index.as_deref() == Some("unique");
+            let inverted = rc.index.as_deref() == Some("inverted");
             let hnsw = match rc.index.as_deref() {
-                None | Some("secondary" | "unique") => false,
+                None | Some("secondary" | "unique" | "inverted") => false,
                 Some("hnsw") => true,
                 Some(x) => return Err(invalid(format!("command `{name}`: anjaana index `{x}`"))),
             };
@@ -646,7 +650,17 @@ impl Language {
                     "command `{name}`: `m`/`ef` sirf index = \"hnsw\" par"
                 )));
             }
-            if kind == OpKind::CreateIndex {
+            if !inverted && present.iter().any(|(n, _, _)| n == "path") {
+                return Err(invalid(format!(
+                    "command `{name}`: `path` sirf index = \"inverted\" par"
+                )));
+            }
+            if inverted && present.iter().any(|(n, _, _)| n == "col" || n == "cols") {
+                return Err(invalid(format!(
+                    "command `{name}`: inverted index `path` leta hai, `col` / `cols` nahi"
+                )));
+            }
+            if kind == OpKind::CreateIndex && !inverted {
                 // theek ek: `col` ya `cols`, optional [..] ke bahar
                 let top = |n: &str| present.iter().any(|(p, _, top)| p == n && *top);
                 let any = |n: &str| present.iter().any(|(p, _, _)| p == n);
@@ -747,6 +761,7 @@ impl Language {
                 model,
                 hnsw,
                 unique,
+                inverted,
                 levels,
                 durability_levels,
                 modes,
