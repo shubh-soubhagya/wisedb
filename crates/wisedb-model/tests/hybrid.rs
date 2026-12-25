@@ -54,6 +54,7 @@ fn docs_schema() -> TableSchema {
         inverted: vec![],
         clustering_desc: vec![],
         conflict_mode: Default::default(),
+        default_ttl_secs: None,
     }
 }
 

@@ -195,6 +195,7 @@ impl OpKind {
                 ("durability", Durability, false),
                 ("compaction", Compaction, false),
                 ("window", Int, false),
+                ("ttl", Int, false),
             ],
             Self::DropTable => &[("name", Ident, true)],
             // `col` (ek column) ya `cols` (list): dono mein se theek ek, neeche alag se jaancha jaata hai.
@@ -210,6 +211,7 @@ impl OpKind {
                 ("table", Ident, true),
                 ("cols", IdentList, true),
                 ("rows", RowList, true),
+                ("ttl", Int, false),
             ],
             Self::Fetch => &[
                 ("table", Ident, true),

@@ -157,6 +157,9 @@ pub enum Consistency {
 pub enum Op {
     /// Nayi table / collection.
     CreateTable {
+        /// Table ka default TTL seconds mein (Day 51); `None` = data expire nahi hota. `default`: purane Raft log.
+        #[serde(default)]
+        default_ttl: Option<u64>,
         /// Naam.
         name: String,
         /// Model.
@@ -194,6 +197,9 @@ pub enum Op {
         cols: Vec<String>,
         /// Rows.
         rows: Vec<Vec<Datum>>,
+        /// Is insert ki rows itne seconds baad expire (Day 51); `None` = table ka default. `default`: purane Raft log.
+        #[serde(default)]
+        ttl: Option<u64>,
     },
     /// Rows padho.
     Fetch {

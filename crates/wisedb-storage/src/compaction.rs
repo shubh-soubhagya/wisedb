@@ -15,6 +15,9 @@
 
 use std::collections::BTreeMap;
 
+use crate::family::CompactionStrategy;
+use crate::sstable::TableProperties;
+
 /// Ek SSTable ki wo jaankari jo picker ko chahiye.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TableMeta<'a> {
@@ -30,6 +33,12 @@ pub(crate) struct TableMeta<'a> {
     pub age: u64,
     /// Data disk par kab aaya (unix seconds): time window isi se.
     pub time: u64,
+    /// Kul entries (Day 51).
+    pub entries: u64,
+    /// Tombstone / TTL ki ginti.
+    pub props: TableProperties,
+    /// Ye file kab bani (ya Db khulne par kab kholi): tombstone compaction ki umar isi se.
+    pub created: u64,
 }
 
 /// `[lo, hi]` -> faili hui range.
@@ -60,6 +69,19 @@ pub(crate) struct CompactionJob {
     pub output_level: u32,
     /// Kitna zaroori (bada pehle). Saari families ke jobs isi se compare hote hain.
     pub score: f64,
+    /// Job ki kism.
+    pub kind: JobKind,
+}
+
+/// Job kyun bana (Day 51).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum JobKind {
+    /// Aam merge.
+    Merge,
+    /// Tombstone ratio zyada: wahi merge, bas alag ginti (aur round-robin pointer nahi hilta).
+    Tombstone,
+    /// Poori file expire ho chuki: bina padhe hata do.
+    Drop,
 }
 
 /// "Kya compact karna hai" ka niyam.
@@ -153,7 +175,6 @@ impl LeveledPicker {
     /// Source level `n` se job: kaunsi files, aur n+1 ki kaunsi overlap wali.
     pub(crate) fn job_for(&self, input: &PickInput<'_>, n: usize) -> Option<CompactionJob> {
         let level = input.levels.get(n)?;
-        let next = input.levels.get(n + 1)?;
         let source: Vec<&TableMeta<'_>> = if n == 0 {
             // L0 ki files aapas mein overlap karti hain: saari saath.
             level.iter().collect()
@@ -166,6 +187,16 @@ impl LeveledPicker {
                 .or_else(|| level.first())?;
             close_over(level, vec![seed], &[], input.expand)
         };
+        Self::push_down(input, n, source)
+    }
+
+    // `source` (level `n`) + level n+1 ki overlap wali files.
+    fn push_down(
+        input: &PickInput<'_>,
+        n: usize,
+        source: Vec<&TableMeta<'_>>,
+    ) -> Option<CompactionJob> {
+        let next = input.levels.get(n + 1)?;
         if source.is_empty() {
             return None;
         }
@@ -174,6 +205,7 @@ impl LeveledPicker {
             inputs: source.iter().chain(&below).map(|t| t.id).collect(),
             output_level: u32::try_from(n + 1).ok()?,
             score: 1.0,
+            kind: JobKind::Merge,
         })
     }
 }
@@ -187,6 +219,7 @@ impl CompactionPicker for LeveledPicker {
                 inputs: input.levels.iter().flatten().map(|t| t.id).collect(),
                 output_level: u32::try_from(deepest).ok()?,
                 score: 1.0,
+                kind: JobKind::Merge,
             });
         }
         if input.force {
@@ -248,6 +281,7 @@ fn merge_runs(runs: &[Run], score: f64) -> CompactionJob {
         inputs: runs.iter().flat_map(|r| r.ids.iter().copied()).collect(),
         output_level: 0,
         score,
+        kind: JobKind::Merge,
     }
 }
 
@@ -357,6 +391,162 @@ impl CompactionPicker for TimeWindowPicker {
     }
 }
 
+/// Tombstone / TTL wale niyam (Day 51). Strategy ke picker ke saath chalte hain, unki jagah nahi.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ExpiryRule {
+    /// Tombstone + expired entries itne percent se **zyada** hon to file compact ho (0 = band).
+    pub ratio_percent: u32,
+    /// File itne seconds se **zyada** purani ho tabhi (abhi bani file baar-baar na ghoome).
+    pub min_age_secs: u64,
+    /// Is waqt tak expire hua data kisi reader ko nahi dikhta.
+    pub horizon: u64,
+}
+
+// Do tables ki (filter se failayi) range takraati hai?
+fn overlaps(a: &TableMeta<'_>, b: &TableMeta<'_>, expand: &ExpandRange<'_>) -> bool {
+    let (lo, hi) = expand(a.first, a.last);
+    b.last >= &lo[..] && b.first <= &hi[..]
+}
+
+/// Poori dead files: har entry expired TTL ya tombstone, **aur** neeche (purana) koi data nahi jo upar aa jaaye. Aise
+/// mein koi reader in files se kuch nahi dekh sakta, to bina padhe hata sakte hain (time-window mein yahi "poori purani
+/// window hatao" hai).
+pub(crate) fn drop_job(input: &PickInput<'_>, rule: ExpiryRule) -> Option<CompactionJob> {
+    let dead = |t: &TableMeta<'_>| {
+        // TTL wali entry kam se kam ek: sirf tombstone wali files aam compaction ka kaam.
+        t.props.expiring > 0
+            && t.props.expiring + t.props.tombstones >= t.entries
+            && t.props.max_expire_at <= rule.horizon
+    };
+    // Sabse purane se naya: L(last) .. L1, phir L0 ulta (L0 newest pehle hai).
+    let oldest_first = input.levels.iter().skip(1).rev().flatten().chain(
+        input
+            .levels
+            .first()
+            .into_iter()
+            .flat_map(|l| l.iter().rev()),
+    );
+    // `kept` = ab tak ki (purani) tables jo rehni hain.
+    let mut kept: Vec<&TableMeta<'_>> = Vec::new();
+    let mut inputs = Vec::new();
+    for t in oldest_first {
+        if dead(t) && !kept.iter().any(|k| overlaps(t, k, input.expand)) {
+            inputs.push(t.id);
+        } else {
+            kept.push(t);
+        }
+    }
+    (!inputs.is_empty()).then_some(CompactionJob {
+        inputs,
+        output_level: 0,
+        // Muft ka kaam: sabse pehle.
+        score: f64::MAX,
+        kind: JobKind::Drop,
+    })
+}
+
+// Tombstone + expired ka percent, agar file rule par khari utarti hai.
+fn heavy(t: &TableMeta<'_>, rule: ExpiryRule, now: u64) -> Option<u64> {
+    let dead = t.props.tombstones + t.props.expired_estimate(rule.horizon);
+    let heavy = rule.ratio_percent > 0
+        && dead.saturating_mul(100) > t.entries.saturating_mul(u64::from(rule.ratio_percent))
+        && now.saturating_sub(t.created) > rule.min_age_secs;
+    heavy.then(|| dead.saturating_mul(100) / t.entries.max(1))
+}
+
+/// Tombstone-heavy file ki compaction, score ka intezaar kiye bina.
+///
+/// Leveled: file ke neeche kisi level mein data na ho to wahin dobara likho (bottommost, tombstone hat jaate hain);
+/// warna agli level mein dhakelo (aakhir mein neeche pahunch kar hat-te hain). Universal: wo run; uske neeche overlap
+/// ho to saare purane runs bhi (time-window: sirf usi window ke).
+pub(crate) fn tombstone_job(
+    input: &PickInput<'_>,
+    strategy: CompactionStrategy,
+    rule: ExpiryRule,
+) -> Option<CompactionJob> {
+    // Sabse zyada ratio wali file.
+    let (level, table) = input
+        .levels
+        .iter()
+        .enumerate()
+        .flat_map(|(n, l)| l.iter().map(move |t| (n, t)))
+        .filter_map(|(n, t)| heavy(t, rule, input.now).map(|ratio| (ratio, n, t)))
+        .max_by_key(|&(ratio, n, t)| (ratio, n, t.id))
+        .map(|(_, n, t)| (n, t))?;
+    let job = match strategy {
+        CompactionStrategy::Leveled if level == 0 => {
+            // L0 ki files aapas mein overlap karti hain: aam L0 -> L1 job.
+            let source: Vec<&TableMeta<'_>> = input.levels[0].iter().collect();
+            LeveledPicker::push_down(input, 0, source)?
+        }
+        CompactionStrategy::Leveled => {
+            let source = close_over(&input.levels[level], vec![table], &[], input.expand);
+            let (lo, hi) = range_of(&source)?;
+            let (lo, hi) = (input.expand)(lo, hi);
+            let data_below = input.levels[level + 1..]
+                .iter()
+                .flatten()
+                .any(|t| t.last >= &lo[..] && t.first <= &hi[..]);
+            if data_below {
+                LeveledPicker::push_down(input, level, source)?
+            } else {
+                CompactionJob {
+                    inputs: source.iter().map(|t| t.id).collect(),
+                    output_level: u32::try_from(level).ok()?,
+                    score: 0.0,
+                    kind: JobKind::Merge,
+                }
+            }
+        }
+        _ => universal_tombstone_job(input, strategy, table.id)?,
+    };
+    Some(CompactionJob {
+        // Bhari levels (score > 1) pehle.
+        score: 0.5,
+        kind: JobKind::Tombstone,
+        ..job
+    })
+}
+
+fn universal_tombstone_job(
+    input: &PickInput<'_>,
+    strategy: CompactionStrategy,
+    id: u64,
+) -> Option<CompactionJob> {
+    let l0 = input.levels.first()?;
+    let runs = runs_of(l0);
+    let at = runs.iter().position(|r| r.ids.contains(&id))?;
+    // Is run se purani koi table iski range ko chhooti hai?
+    let older_overlaps = |upto: usize| {
+        let chosen: Vec<&TableMeta<'_>> = l0
+            .iter()
+            .filter(|t| runs[at..upto].iter().any(|r| r.ids.contains(&t.id)))
+            .collect();
+        l0.iter()
+            .filter(|t| runs[upto..].iter().any(|r| r.ids.contains(&t.id)))
+            .any(|t| chosen.iter().any(|c| overlaps(c, t, input.expand)))
+    };
+    // Akela run kaafi ho to utna hi.
+    let mut end = at + 1;
+    if older_overlaps(end) {
+        end = match strategy {
+            CompactionStrategy::TimeWindow { window_secs } => {
+                let window = |r: &Run| r.time / window_secs.max(1);
+                at + runs[at..]
+                    .iter()
+                    .take_while(|r| window(r) == window(&runs[at]))
+                    .count()
+            }
+            _ => runs.len(),
+        };
+        // Window ke bahar bhi overlap: dobara likhne se tombstone nahi hatenge, bekaar mehnat.
+        if older_overlaps(end) {
+            return None;
+        }
+    }
+    Some(merge_runs(&runs[at..end], 0.0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -369,6 +559,9 @@ mod tests {
             bytes,
             age: id,
             time: 0,
+            entries: 0,
+            props: TableProperties::default(),
+            created: 0,
         }
     }
 
@@ -381,6 +574,9 @@ mod tests {
             bytes,
             age,
             time,
+            entries: 0,
+            props: TableProperties::default(),
+            created: 0,
         }
     }
 

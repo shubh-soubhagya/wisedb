@@ -41,6 +41,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             })
             .collect();
         let op = Op::Insert {
+            ttl: None,
             table: "d".into(),
             cols: vec!["id".into(), "doc".into()],
             rows,

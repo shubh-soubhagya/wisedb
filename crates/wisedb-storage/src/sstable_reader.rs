@@ -32,7 +32,10 @@ use crate::bloom::{key_hash, Bloom};
 use crate::codec::{le_u32, le_u64, Reader};
 use crate::error::{Result, StorageError};
 use crate::memtable::Entry;
-use crate::sstable::{BlockMeta, CRC_LEN, FOOTER_LEN, MAGIC, TAG_DELETE, TAG_PUT};
+use crate::sstable::{
+    BlockMeta, TableProperties, CRC_LEN, FOOTER_LEN, FOOTER_V3_LEN, MAGIC, MAGIC_V3, PROPS_LEN,
+    PROPS_VERSION, TAG_DELETE, TAG_PUT,
+};
 
 #[cfg(not(any(unix, windows)))]
 compile_error!(
@@ -125,6 +128,20 @@ fn parse_entry<'b>(r: &mut Reader<'b>) -> Result<RawEntry<'b>> {
         other => return Err(corruption(format!("anjaan entry tag {other}"))),
     }
     Ok(RawEntry { key, tag, value })
+}
+
+// Properties block ka payload (crc hata hua). Anjaana version ya galat length = Corruption.
+fn parse_properties(payload: &[u8]) -> Result<TableProperties> {
+    if payload.len() != PROPS_LEN || payload[0] != PROPS_VERSION {
+        return Err(corruption("properties block ka format galat"));
+    }
+    let n = |i: usize| le_u64(&payload[1 + i * 8..9 + i * 8]);
+    Ok(TableProperties {
+        tombstones: n(0),
+        expiring: n(1),
+        min_expire_at: n(2),
+        max_expire_at: n(3),
+    })
 }
 
 // Index block ka payload parse karke (blocks ki list, last_key) lautata hai. Har cheez ko validate karta hai.
@@ -246,6 +263,8 @@ pub struct SsTable {
     entries: u64,
     // File ka size.
     file_size: u64,
+    // Tombstone / TTL ki ginti (v2 file mein sab 0).
+    properties: TableProperties,
     // Index + Bloom ke RAM bytes ka andaaza (open par ek baar nikala; memory accounting, Day 44).
     meta_bytes: usize,
     // Ab tak disk se kitne data blocks padhe gaye (bloom/range ka fayda naapne ke liye). Cache hit isme nahi ginta.
@@ -284,24 +303,53 @@ impl SsTable {
         if file_size < FOOTER_LEN as u64 {
             return Err(corruption("file footer se bhi chhoti hai"));
         }
-        // Footer: file ke aakhri 36 bytes.
-        let footer_start = file_size - FOOTER_LEN as u64;
-        let mut footer = [0u8; FOOTER_LEN];
-        read_at(&file, &mut footer, footer_start)?;
-        // Layout: index_offset 0..8, bloom_offset 8..16, entries 16..24, crc 24..28, magic 28..36.
-        if le_u64(&footer[28..36]) != MAGIC {
-            return Err(corruption("magic galat hai: ye WiseDB v2 SSTable nahi hai"));
+        // Aakhri 8 bytes (magic) se tay hota hai footer v2 (36 bytes) hai ya v3 (44).
+        let mut magic = [0u8; 8];
+        read_at(&file, &mut magic, file_size - 8)?;
+        let footer_len = match u64::from_le_bytes(magic) {
+            MAGIC => FOOTER_LEN,
+            MAGIC_V3 => FOOTER_V3_LEN,
+            _ => {
+                return Err(corruption(
+                    "magic galat hai: ye WiseDB v2/v3 SSTable nahi hai",
+                ))
+            }
+        };
+        if file_size < footer_len as u64 {
+            return Err(corruption("file footer se bhi chhoti hai"));
         }
-        if crc32fast::hash(&footer[..24]) != le_u32(&footer[24..28]) {
+        let footer_start = file_size - footer_len as u64;
+        let mut footer = vec![0u8; footer_len];
+        read_at(&file, &mut footer, footer_start)?;
+        // Layout: index_offset 0..8, bloom_offset 8..16, entries 16..24, (v3: props_offset 24..32), crc, magic.
+        let crc_at = footer_len - 12;
+        if crc32fast::hash(&footer[..crc_at]) != le_u32(&footer[crc_at..crc_at + 4]) {
             return Err(corruption("footer ka crc match nahi hua"));
         }
         let index_offset = le_u64(&footer[0..8]);
         let bloom_offset = le_u64(&footer[8..16]);
         let entries = le_u64(&footer[16..24]);
-        // Teen hisse (data | index | bloom) ek ke baad ek, footer se pehle khatam.
-        if index_offset > bloom_offset || bloom_offset > footer_start {
+        // v2 mein bloom footer tak; v3 mein properties block tak.
+        let bloom_end = if footer_len == FOOTER_V3_LEN {
+            le_u64(&footer[24..32])
+        } else {
+            footer_start
+        };
+        // Hisse (data | index | bloom | props) ek ke baad ek, footer se pehle khatam.
+        if index_offset > bloom_offset || bloom_offset > bloom_end || bloom_end > footer_start {
             return Err(corruption("footer ke offsets galat hain"));
         }
+        let properties = if footer_len == FOOTER_V3_LEN {
+            // Size fixed hai: isse alag ho to padhne se pehle hi kharab (bada allocation nahi).
+            if footer_start - bloom_end != (PROPS_LEN + CRC_LEN) as u64 {
+                return Err(corruption("properties block ka size galat"));
+            }
+            let mut buf = vec![0u8; PROPS_LEN + CRC_LEN];
+            read_at(&file, &mut buf, bloom_end)?;
+            parse_properties(&strip_and_verify_crc(buf, "properties block")?)?
+        } else {
+            TableProperties::default()
+        };
 
         // Index block padho aur parse karo.
         let mut index_buf = vec![0u8; (bloom_offset - index_offset) as usize];
@@ -312,7 +360,7 @@ impl SsTable {
         )?;
 
         // Bloom block padho aur parse karo.
-        let mut bloom_buf = vec![0u8; (footer_start - bloom_offset) as usize];
+        let mut bloom_buf = vec![0u8; (bloom_end - bloom_offset) as usize];
         read_at(&file, &mut bloom_buf, bloom_offset)?;
         let bloom = Bloom::decode(&strip_and_verify_crc(bloom_buf, "bloom block")?)?;
 
@@ -330,10 +378,11 @@ impl SsTable {
             .map(|m| std::mem::size_of::<BlockMeta>() + m.first_key.len())
             .sum::<usize>()
             + last_key.len()
-            + (footer_start - bloom_offset) as usize;
+            + (bloom_end - bloom_offset) as usize;
 
         Ok(Self {
             meta_bytes,
+            properties,
             file,
             index,
             last_key,
@@ -479,6 +528,11 @@ impl SsTable {
     /// Kul entries (tombstone milakar).
     pub fn entry_count(&self) -> u64 {
         self.entries
+    }
+
+    /// Tombstone / TTL ki ginti (v2 file mein sab 0).
+    pub fn properties(&self) -> TableProperties {
+        self.properties
     }
 
     /// Data blocks ki ginti.
@@ -631,6 +685,7 @@ impl<T: Borrow<SsTable>> Iterator for SsTableIter<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::filter::EntryClass;
     use crate::sstable::{SsTableBuilder, SsTableOptions};
     use proptest::prelude::*;
     use std::fs;
@@ -970,16 +1025,22 @@ mod tests {
         let dir = tempdir().unwrap();
         let path = build(&dir, "x.sst", &numbered(300), small_blocks());
         let size = fs::metadata(&path).unwrap().len() as usize;
-        let (index_offset, bloom_offset) = {
+        // `numbered` mein tombstones hain: v3 footer aur properties block.
+        let (index_offset, bloom_offset, props_offset) = {
             let data = fs::read(&path).unwrap();
-            let f = &data[size - FOOTER_LEN..];
-            (le_u64(&f[0..8]) as usize, le_u64(&f[8..16]) as usize)
+            let f = &data[size - FOOTER_V3_LEN..];
+            (
+                le_u64(&f[0..8]) as usize,
+                le_u64(&f[8..16]) as usize,
+                le_u64(&f[24..32]) as usize,
+            )
         };
         for (what, offset) in [
             ("index", index_offset + 6),
             ("bloom", bloom_offset + 1),
-            ("footer offsets", size - FOOTER_LEN + 2),
-            ("footer crc", size - FOOTER_LEN + 25),
+            ("properties", props_offset + 3),
+            ("footer offsets", size - FOOTER_V3_LEN + 2),
+            ("footer crc", size - FOOTER_V3_LEN + 33),
             ("magic", size - 1),
         ] {
             let copy = dir.path().join(format!("copy-{what}.sst"));
@@ -990,6 +1051,66 @@ mod tests {
                 "{what} ki kharabi pakdi nahi gayi"
             );
         }
+    }
+
+    // Day 51 se pehle ki (v2) file, tombstones samet: waise hi padhi jaati hai, properties khaali. Nayi file mein
+    // properties sahi; tombstone na ho to nayi file bhi v2 hi.
+    #[test]
+    fn old_v2_files_still_open_and_properties_are_recorded() {
+        let dir = tempdir().unwrap();
+        let magic = |path: &Path| {
+            let data = fs::read(path).unwrap();
+            le_u64(&data[data.len() - 8..])
+        };
+        // Purana writer tombstone ko bhi v2 mein likhta tha: kism "kuch nahi" batakar wahi bytes.
+        let old = dir.path().join("old.sst");
+        let mut builder = SsTableBuilder::new();
+        builder
+            .add_classified(b"a", &Entry::Delete, EntryClass::default())
+            .unwrap();
+        builder.finish(&old).unwrap();
+        assert_eq!(magic(&old), MAGIC);
+        let table = SsTable::open(&old).unwrap();
+        assert_eq!(table.properties(), TableProperties::default());
+        assert_eq!(table.get(b"a").unwrap(), Some(Entry::Delete));
+
+        let new = dir.path().join("new.sst");
+        let mut builder = SsTableBuilder::new();
+        let put = Entry::Put(Bytes::from_static(b"v"));
+        builder.add(b"a", &Entry::Delete).unwrap();
+        for (key, expire_at) in [(&b"b"[..], 500), (b"c", 100), (b"d", 300)] {
+            let class = EntryClass {
+                tombstone: false,
+                expire_at,
+            };
+            builder.add_classified(key, &put, class).unwrap();
+        }
+        let info = builder.finish(&new).unwrap();
+        assert_eq!(magic(&new), MAGIC_V3);
+        assert_eq!(info.file_size, fs::metadata(&new).unwrap().len());
+        let table = SsTable::open(&new).unwrap();
+        table.verify().unwrap();
+        let props = table.properties();
+        assert_eq!(
+            props,
+            TableProperties {
+                tombstones: 1,
+                expiring: 3,
+                min_expire_at: 100,
+                max_expire_at: 500,
+            }
+        );
+        // Andaaza: min se pehle 0, max par saari, beech mein anupaat.
+        assert_eq!(
+            [99, 100, 300, 500, 900].map(|h| props.expired_estimate(h)),
+            [0, 0, 1, 3, 3]
+        );
+
+        let plain = dir.path().join("plain.sst");
+        let mut builder = SsTableBuilder::new();
+        builder.add(b"a", &put).unwrap();
+        builder.finish(&plain).unwrap();
+        assert_eq!(magic(&plain), MAGIC);
     }
 
     // File ka koi bhi prefix (kata hua) kholne par error ho, panic nahi.

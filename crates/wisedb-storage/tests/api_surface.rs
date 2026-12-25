@@ -84,6 +84,8 @@ fn option_and_stats_shapes_are_frozen() {
         l1_bytes: 1,
         level_multiplier: 2,
         twcs_window_secs: 1,
+        tombstone_ratio_percent: 0,
+        tombstone_min_age_secs: 0,
     };
     assert!(options.validate().is_ok());
     let _: fn(&str) -> Result<DbOptions> = DbOptions::from_toml_str;
@@ -130,6 +132,11 @@ fn option_and_stats_shapes_are_frozen() {
         flush_bytes_written: _,
         compaction_bytes_written: _,
         trivial_moves: _,
+        expired_dropped: _,
+        expired_files_dropped: _,
+        tombstone_compactions: _,
+        tombstones_skipped: _,
+        tombstones_skipped_per_scan: _,
     } = MetricsSnapshot::default();
 }
 

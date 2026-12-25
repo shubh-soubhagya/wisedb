@@ -205,6 +205,10 @@ pub struct TableSchema {
     /// Conflict ka niyam (Day 41). Purane stored schemas mein nahi: `Strict`.
     #[serde(default, skip_serializing_if = "ConflictMode::is_strict")]
     pub conflict_mode: ConflictMode,
+    /// Table ka default TTL (Day 51), seconds: jis insert ne apna TTL na diya wo itni der baad expire. `None` =
+    /// kabhi nahi (purane schemas).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_ttl_secs: Option<u64>,
 }
 
 fn invalid(msg: impl Into<String>) -> ModelError {
