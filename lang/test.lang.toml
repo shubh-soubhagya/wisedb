@@ -167,3 +167,13 @@ pattern = "kw_conflicts"
 [commands.lock_rows]
 op = "LockRows"
 pattern = "kw_hold <cols:projection> kw_from <table:ident> [ kw_when <filter:expr> ] [ kw_cap <limit:int> ]"
+
+# Day 56: table ke stats banao (planner inse rasta chunta hai).
+[commands.analyze]
+op = "Analyze"
+pattern = "kw_analyze <table:ident>"
+
+# Day 56: chuna hua plan, andaazan aur asli rows. Andar koi fetch / nearest statement.
+[commands.explain]
+op = "Explain"
+pattern = "kw_explain <stmt:statement>"

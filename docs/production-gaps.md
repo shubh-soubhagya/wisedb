@@ -50,8 +50,9 @@ Note: list ke claims code padh kar the; P0 ke teeno maine pehle verify/reproduce
 - [x] **Compaction alag thread, L0 stall, rate limiter, checkpoint, manifest rewrite** (Day 46). Decision 0035. Baaki: parallel compaction, metrics endpoint.
 - [x] **Range + composite + unique index, ORDER BY via index** (Day 52). Decision 0039.
 - [x] **Nested JSON paths, array contains, partial update** (Day 54). Decision 0044. Baaki: path index (Day 55), paths par ORDER BY, document fields par blind merge.
-- [x] **JSON field / array element inverted index** (Day 55). Decision 0045. Baaki: range aur `exists` index se, drop index, online build; `or`/common value par planner ke paas stats nahi (Day 56).
-- [ ] **Row lock + secondary index:** lock pakadne wali txn secondary index se query kare to locked row (jiski value snapshot ke baad badli) chhoot sakti hai. Code padh kar mila, test se abhi verify nahi; inverted index mein theek hai.
+- [x] **JSON field / array element inverted index** (Day 55). Decision 0045. Baaki: range aur `exists` index se, drop index, online build.
+- [x] **Stats, cost-based planner, EXPLAIN** (Day 56, Day 53 ka PkPrefix bhi). Decision 0047. Baaki: cost constants naape nahi, non-indexed columns ke stats nahi, auto-analyze stats restart par nahi bachte.
+- [x] **Row lock + secondary index:** lock pakadne wali txn ki index query locked rows ko purani snapshot entries se dekhti thi (badli row chhoot jaati, hati row par `Decode` error). Ab locked rows ki entries unki abhi ki value se banti hain. Test: `wisedb-model/tests/locked_index.rs`.
 - [x] **Durability levels** (Day 40): Strict (default) / Async per session, request ya table. Decision 0037. Baaki: cluster mein Async ka asar nahi, table level ka ALTER nahi.
 - [ ] Async durability: 16 threads par max lag 401 ms napa jabki `--async-sync-ms` 10 hai; loss window ka wada tab tak pakka nahi.
 - [x] **Merge operators + conflict mode** (Day 41): hot counters par conflict nahi. Decision 0038. Baaki: indexed columns par merge nahi, non-commutative hot rows ke liye row locks (Day 42), conflict stats restart par reset.
@@ -62,7 +63,7 @@ Note: list ke claims code padh kar the; P0 ke teeno maine pehle verify/reproduce
 - [ ] Benchmark mein kabhi-kabhi ek `put` 1.2-8 s tak atka; wajah jaanchi nahi.
 - [ ] Cluster mode mein row locks nahi (`INVALID`): pehle cluster transaction ke andar read + conflict check chahiye. Tab tak hot counters ke liye merge operators.
 - [ ] Online index build nahi: lagataar writes wali table par `CREATE INDEX` / `DROP TABLE` baar-baar `Conflict` de sakta hai.
-- [ ] Index range aur full scan ke beech cost-based chunaav nahi (Day 56).
+- [x] Index range aur full scan ke beech cost-based chunaav (Day 56, decision 0047).
 - [x] **Prepared statements + params** (Day 37): `Prepare`, `statement_id` + binary `params`, injection ka rasta band. Decision 0031. Tests: `wisedb-lang/tests/prepared.rs`, `wisedb-server/tests/prepared.rs`. Baaki: text parser khud dheema.
 - [x] **Async HNSW indexing** (Day 36): commit graph ko nahi chhoota; index log + background indexer + delta search; `--ann-max-delta`. Ingest ke dauran search p99 58.7 -> 17.6 ms. Decision 0030. Test: `wisedb-model/tests/ann_async.rs`. Baaki: kabhi-kabhi ~200 ms lock wait (wajah pata nahi).
 - [ ] HNSW persist nahi; deleted nodes kabhi nahi hatte; ek index par ek RwLock.

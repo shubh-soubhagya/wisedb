@@ -56,6 +56,7 @@ cargo run --release -p wisedb-server -- --data d1 --lang lang/test.lang.toml --i
 # levels: --max-levels 7 --l1-bytes 67108864 --level-multiplier 10 (data L2+ tak pahunchne ke baad purana binary nahi khol sakta: manifest v3)
 # JSON paths: filter (==, <, >, contains, exists), projection aur partial update; placeholders {{PATH_SEP}} {{OP_CONTAINS}} {{OP_EXISTS}}
 # inverted index: JSON paths aur array elements par == aur contains bina full scan; placeholder {{KW_CREATE_INVERTED_INDEX}}
+# planner: table stats + cost-based access path, EXPLAIN; placeholders {{KW_ANALYZE}} {{KW_EXPLAIN}}
 # Column families: har table apni compaction strategy chun sakti hai (leveled / size-tiered / time-window); server flag --twcs-window. placeholders {{KW_COMPACTION}} {{KW_WINDOW}} {{KW_LEVELED}} {{KW_SIZE_TIERED}} {{KW_TIME_WINDOW}}
 # durability: --durability strict|periodic --async-sync-ms 10 (table/session/request level: Strict ya Async)
 # row locks: transaction ke andar {{KW_LOCK_ROWS}}; --lock-wait-ms 5000. Cluster mode mein nahi.

@@ -4,6 +4,7 @@
 //! | Kind | Key | Value |
 //! |---|---|---|
 //! | Catalog | `01 "tbl" enc(name)` | TableSchema |
+//! | Table stats | `01 "stat" table_id` | version + JSON TableStats |
 //! | Catalog seq | `01 "seq" enc("table_id")` | next table id (u32 BE) |
 //! | Row | `02 table_id(u32 BE) enc(pk...)` | encoded row |
 //! | Wide cell | `03 table_id enc(partition...) enc(clustering...) enc(col)` | datum |
@@ -82,6 +83,14 @@ pub fn table_id_seq_key() -> Vec<u8> {
     let mut out = vec![kind::CATALOG];
     out.extend_from_slice(b"seq");
     encode_datum(&mut out, &Datum::Text("table_id".into()));
+    out
+}
+
+/// Table ke statistics ki key (Day 56): `01 "stat" table_id`. Catalog ke range mein, to Raft snapshot mein bhi.
+pub fn stats_key(table_id: u32) -> Vec<u8> {
+    let mut out = vec![kind::CATALOG];
+    out.extend_from_slice(b"stat");
+    out.extend_from_slice(&table_id.to_be_bytes());
     out
 }
 
