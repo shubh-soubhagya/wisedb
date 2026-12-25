@@ -499,6 +499,7 @@ fn cleanup_after_deletes_frees_memory_and_keeps_recall() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
     let s = items(&db);
+    db.set_ann_trim_every(1); // safai ke dauran bhi trim: naye graph ko chahiye wala log bache
     insert(&db, &s, 0..3_000);
     search(&db, &s, &far(0.0), 1);
     db.wait_ann_indexed();
@@ -512,8 +513,13 @@ fn cleanup_after_deletes_frees_memory_and_keeps_recall() {
     assert_eq!(db.ann_stats().cleanups, 0);
     db.pause_ann_indexer(false);
     // Upkeep thread khud dekhta hai ki 20% paar ho gaya.
+    let mut puts = 0;
     until("cleanup", || {
-        put(&db, &s, 50_000, far(7.0)); // safai ke dauran commits aur searches
+        // Safai ke dauran commits aur searches (thode hi: har update ek naya deleted node chhodta hai).
+        if puts < 30 {
+            put(&db, &s, 50_000, far(7.0));
+            puts += 1;
+        }
         assert_eq!(search(&db, &s, &far(7.0), 1), vec![50_000]);
         db.ann_stats().cleanups == 1
     });
