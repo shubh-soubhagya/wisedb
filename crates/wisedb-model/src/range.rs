@@ -9,7 +9,7 @@ use wisedb_txn::Txn;
 use crate::datum::Datum;
 use crate::encoding::{decode_datum, decode_datum_desc, decode_key, encode_key, SortOrder};
 use crate::error::{ModelError, Result};
-use crate::keys::{index_values_prefix, prefix_end, row_prefix};
+use crate::keys::{index_values_prefix, prefix_end, row_key, row_prefix};
 use crate::schema::{DataModel, IndexDef, TableSchema};
 use crate::store::{decode_row, require, Keyed, ModelStore};
 
@@ -208,11 +208,74 @@ fn index_entries<'a>(
     let base = index_values_prefix(ix.id, &[])?;
     let skip = base.len();
     let (start, end) = range.bytes(base, &orders)?;
+    let locked = locked_entries(txn, schema, ix, &start, &end, after)?;
     let it = scan_bytes(txn, start, &end, after)?;
-    Ok(Box::new(it.map(move |item| {
+    let snapshot = it.map(move |item| {
         let (key, value) = item?;
         Ok((key.to_vec(), entry_pk(ix, skip, &key, &value)?))
+    });
+    let Some(locked) = locked else {
+        return Ok(Box::new(snapshot));
+    };
+    // Locked rows ki snapshot wali entries purani ho sakti hain: unhe chhodo, unki jagah `locked` wali.
+    let mut snapshot = snapshot
+        .filter(move |item: &Result<(Vec<u8>, Vec<Datum>)>| match item {
+            Ok((_, pk)) => !row_key(schema.id, pk).is_ok_and(|k| txn.holds_lock(&k)),
+            Err(_) => true,
+        })
+        .peekable();
+    let mut locked = locked.into_iter().peekable();
+    // Dono sorted hain: chhoti key pehle, to index order bana rehta hai.
+    Ok(Box::new(std::iter::from_fn(move || {
+        let take_locked = match (snapshot.peek(), locked.peek()) {
+            (Some(Ok((a, _))), Some((b, _))) => b < a,
+            (None, Some(_)) => true,
+            _ => false,
+        };
+        if take_locked {
+            locked.next().map(Ok)
+        } else {
+            snapshot.next()
+        }
     })))
+}
+
+// Meri locked rows ki **abhi ki** value se bani index entries (sirf range ke andar, `after` ke baad), key order mein.
+// `None` = is table par koi row lock nahi (aam raasta, koi extra kharch nahi).
+#[allow(clippy::type_complexity)]
+fn locked_entries(
+    txn: &Txn,
+    schema: &TableSchema,
+    ix: &IndexDef,
+    start: &[u8],
+    end: &[u8],
+    after: Option<&[u8]>,
+) -> Result<Option<Vec<(Vec<u8>, Vec<Datum>)>>> {
+    let prefix = row_prefix(schema.id);
+    let upper = prefix_end(&prefix)
+        .ok_or_else(|| ModelError::Decode("prefix ka upper bound nahi".into()))?;
+    let mut keys = txn.locked_keys(&prefix, &upper).peekable();
+    if keys.peek().is_none() {
+        return Ok(None);
+    }
+    let mut out = Vec::new();
+    for key in keys {
+        // Lock ke baad row hat chuki ho (kisi aur ne, ya maine) to uski koi entry nahi.
+        let Some(value) = txn.get(key)? else {
+            continue;
+        };
+        let row = decode_row(&value, schema.columns.len())?;
+        let pk: Vec<Datum> = schema.primary_key.iter().map(|&i| row[i].clone()).collect();
+        let (entry, _) = index_entry(ix, &row, &pk)?;
+        if entry.as_slice() >= start
+            && entry.as_slice() < end
+            && after.is_none_or(|a| entry.as_slice() > a)
+        {
+            out.push((entry, pk));
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(Some(out))
 }
 
 impl ModelStore {
