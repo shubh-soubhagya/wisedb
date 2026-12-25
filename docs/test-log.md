@@ -31486,3 +31486,7 @@ Merged tree par cargo test --workspace 1 run: passed=603 failed=0. fmt, clippy a
 ## Day 51: TTL + tombstone compaction
 
 Merged tree par cargo test --workspace 3 runs: har run passed=625 failed=0 ignored=8. fmt, clippy aur doc -D warnings saaf.
+
+## Day 57: aggregation pipeline (+ Day 51 merge)
+
+Merged tree par cargo test --workspace 1 run: passed=641 failed=0. clippy aur doc -D warnings saaf.
