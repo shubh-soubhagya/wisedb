@@ -35,4 +35,4 @@ padhni padti thi, aur unique constraint tha hi nahi.
   Pakka order chahiye to ORDER BY mein unique column bhi do.
 - Document field sort mein numbers f64 ban kar tulna hote hain.
 - Purana gap ab zyada maayne rakhta hai: index banate waqt chal rahi doosri transaction ki insert us index mein nahi
-  aati (schema read par conflict detection nahi). DDL ko writes ke saath mat chalao.
+  aati (schema read par conflict detection nahi). DDL ko writes ke saath mat chalao. **(0042 mein band hua: commit guards.)**
