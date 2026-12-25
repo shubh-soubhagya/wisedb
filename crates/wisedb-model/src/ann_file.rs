@@ -309,6 +309,17 @@ impl Reader {
         Ok(u64::from_le_bytes(b))
     }
 
+    /// Length-prefixed bytes (u32 lambai pehle). Lambai section se badi ho to memory maange bina error.
+    pub(crate) fn bytes(&mut self) -> io::Result<Vec<u8>> {
+        let len = self.u32()?;
+        if u64::from(len) > self.left {
+            return Err(bad("key ki lambai galat"));
+        }
+        let mut out = vec![0; len as usize];
+        self.take(&mut out)?;
+        Ok(out)
+    }
+
     /// Section khatam: poora padha gaya ho aur crc mile.
     pub(crate) fn end(&mut self) -> io::Result<()> {
         if self.left != 0 {

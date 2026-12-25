@@ -17,10 +17,10 @@
 //! wo nahi milegi (recall thoda kam; exact `vector_search` hamesha poora hai).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use std::sync::atomic::Ordering;
@@ -32,7 +32,7 @@ use crate::datum::Datum;
 use crate::encoding::{decode_key, encode_key};
 use crate::error::{ModelError, Result};
 use crate::family::TableFamilySpec;
-use crate::hnsw::{Hnsw, HnswParams};
+use crate::hnsw::{Hnsw, HnswParams, PlannedInsert};
 use crate::indexer::{
     decode_log_value, encode_log_value, log_from, split_log_key, AnnStats, Indexer, Slot,
 };
@@ -62,23 +62,25 @@ pub(crate) fn wr<T>(l: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
 
 // Ek pk ka haal graph mein: kaunsa node (None = deleted) aur kis commit_ts se.
 #[derive(Clone, Copy, Debug)]
-struct Entry {
-    node: Option<u64>,
-    ts: u64,
+pub(crate) struct Entry {
+    pub(crate) node: Option<u64>,
+    pub(crate) ts: u64,
 }
 
 /// Ek vector column ka graph + pk <-> node id ka naksha.
 #[derive(Debug)]
 pub struct AnnIndex {
     pub(crate) hnsw: Hnsw,
-    pks: HashMap<Vec<u8>, Entry>,          // encoded pk -> haal
+    pub(crate) pks: HashMap<Vec<u8>, Entry>, // encoded pk -> haal
     pub(crate) rev: HashMap<u64, Vec<u8>>, // node id -> encoded pk
-    next_node: u64,
+    pub(crate) next_node: u64,
+    /// Poore data ka "janam number" (restore par badalta hai): checkpoint file kisi purane data ki to nahi?
+    pub(crate) epoch: u64,
     /// Is ts tak ke saare commits graph mein hain; isse aage wale search index log se uthati hai.
     pub(crate) indexed_ts: u64,
     target: Option<f64>,     // recall target (0..=1); `None` = auto-tune band
-    tuned_ef: AtomicUsize, // chuna hua `ef` (0 = abhi nahi). Atomic: tune read lock mein chalta hai.
-    tuned_rows: AtomicUsize, // tune ke waqt kitne live vectors the
+    pub(crate) tuned_ef: AtomicUsize, // chuna hua `ef` (0 = abhi nahi). Atomic: tune read lock mein chalta hai.
+    pub(crate) tuned_rows: AtomicUsize, // tune ke waqt kitne live vectors the
 }
 
 // Auto-tune: recall@10 par, itni sample queries se.
@@ -94,6 +96,7 @@ impl AnnIndex {
             pks: HashMap::new(),
             rev: HashMap::new(),
             next_node: 0,
+            epoch: 0,
             indexed_ts: 0,
             target: vc.hnsw.and_then(|h| h.recall).map(|p| f64::from(p) / 100.0),
             tuned_ef: AtomicUsize::new(0),
@@ -101,29 +104,41 @@ impl AnnIndex {
         })
     }
 
-    /// Khaali index mein storage ke saare vectors ek saath (`(pk, vector)`), bade sets par parallel.
-    pub(crate) fn load(&mut self, rows: Vec<(Vec<u8>, Vec<f32>)>, ts: u64) -> Result<()> {
-        let threads = if rows.len() >= PARALLEL_FROM {
-            std::thread::available_parallelism().map_or(1, |n| n.get())
+    /// Bulk load ka pehla hissa: ek vector jodo, graph mein link abhi nahi ([`Self::link`] baad mein). Vector seedha
+    /// graph ke buffer mein jaata hai, isliye load ke dauran vectors ki doosri copy RAM mein nahi rehti.
+    pub(crate) fn add(&mut self, pk: Vec<u8>, vector: &[f32], ts: u64) -> Result<()> {
+        let node = self.next_node;
+        self.hnsw.push_unlinked(node, vector)?;
+        self.next_node += 1;
+        self.rev.insert(node, pk.clone());
+        self.pks.insert(
+            pk,
+            Entry {
+                node: Some(node),
+                ts,
+            },
+        );
+        Ok(())
+    }
+
+    /// Bulk load ka doosra hissa: jode hue saare vectors ka graph banao (bade sets par `threads` threads). `ts` = load ka
+    /// snapshot. `stop` par `false`: tab ye index adhoora hai, phenk do.
+    pub(crate) fn link(&mut self, ts: u64, threads: usize, stop: &AtomicBool) -> bool {
+        let threads = if self.hnsw.len() >= PARALLEL_FROM {
+            threads
         } else {
             1
         };
-        let mut items = Vec::with_capacity(rows.len());
-        for (pk, vector) in rows {
-            let node = self.next_node;
-            self.next_node += 1;
-            self.rev.insert(node, pk.clone());
-            self.pks.insert(
-                pk,
-                Entry {
-                    node: Some(node),
-                    ts,
-                },
-            );
-            items.push((node, vector));
-        }
-        self.hnsw.insert_bulk(items, threads)?;
         self.indexed_ts = ts;
+        self.hnsw.link_from(0, threads, stop)
+    }
+
+    #[cfg(test)]
+    fn load(&mut self, rows: Vec<(Vec<u8>, Vec<f32>)>, ts: u64) -> Result<()> {
+        for (pk, v) in rows {
+            self.add(pk, &v, ts)?;
+        }
+        assert!(self.link(ts, 4, &AtomicBool::new(false)));
         self.retune_if_needed();
         Ok(())
     }
@@ -157,9 +172,27 @@ impl AnnIndex {
         Some(self.tuned_ef.load(Ordering::Relaxed)).filter(|&ef| ef > 0)
     }
 
-    /// `pk` (encoded) ka vector `vector` karo (`None` = delete), commit `ts` par. Purane ts ka op ignore.
-    pub(crate) fn apply(&mut self, pk: &[u8], vector: Option<&[f32]>, ts: u64) -> Result<()> {
-        if self.pks.get(pk).is_some_and(|e| e.ts >= ts) {
+    /// `pk` ko `ts` par badalne ka mehnga hissa (graph search), index badle bina: read lock kaafi hai. `None` = delete.
+    pub(crate) fn plan(
+        &self,
+        pk: &[u8],
+        vector: Option<&[f32]>,
+        ts: u64,
+    ) -> Result<Option<PlannedInsert>> {
+        match vector {
+            Some(v) if !self.is_stale(pk, ts) => Ok(Some(self.hnsw.plan_insert(v)?)),
+            _ => Ok(None),
+        }
+    }
+
+    // Is pk par itna hi naya (ya aur naya) op pehle se lag chuka?
+    fn is_stale(&self, pk: &[u8], ts: u64) -> bool {
+        self.pks.get(pk).is_some_and(|e| e.ts >= ts)
+    }
+
+    /// [`Self::plan`] ko index mein likho: `None` = pk delete. Purane ts ka op ignore.
+    pub(crate) fn finish(&mut self, pk: &[u8], plan: Option<PlannedInsert>, ts: u64) -> Result<()> {
+        if self.is_stale(pk, ts) {
             return Ok(());
         }
         if let Some(Entry {
@@ -169,12 +202,12 @@ impl AnnIndex {
             self.hnsw.delete(*old);
             self.rev.remove(old);
         }
-        let node = match vector {
-            Some(v) => {
+        let node = match plan {
+            Some(plan) => {
                 // Har baar naya node id: purane ko soft-delete ho chuka, graph mein raaste ke liye rehta hai.
                 let node = self.next_node;
                 self.next_node += 1;
-                self.hnsw.insert(node, v.to_vec())?;
+                self.hnsw.finish_insert(node, plan)?;
                 self.rev.insert(node, pk.to_vec());
                 Some(node)
             }
@@ -182,6 +215,13 @@ impl AnnIndex {
         };
         self.pks.insert(pk.to_vec(), Entry { node, ts });
         Ok(())
+    }
+
+    // `plan` + `finish` ek saath.
+    #[cfg(test)]
+    pub(crate) fn apply(&mut self, pk: &[u8], vector: Option<&[f32]>, ts: u64) -> Result<()> {
+        let plan = self.plan(pk, vector, ts)?;
+        self.finish(pk, plan, ts)
     }
 
     /// Graph aur pk <-> node naksho ki RAM ka andaaza.
@@ -213,16 +253,17 @@ pub(crate) struct PendingOp {
 #[derive(Debug)]
 pub struct ModelDb {
     indexer: Arc<Indexer>,
-    thread: Option<JoinHandle<()>>,
+    // Indexer aur uski dekhbhaal (checkpoint, cleanup) ke threads.
+    threads: Vec<JoinHandle<()>>,
     // Day 56: schema / stats cache aur auto-analyze.
     pub(crate) catalog: CatalogCache,
 }
 
 impl Drop for ModelDb {
-    // Thread ko rok kar uska intezaar: iske baad storage band/dobara khola ja sakta hai.
+    // Threads ko rok kar unka intezaar: iske baad storage band/dobara khola ja sakta hai.
     fn drop(&mut self) {
         self.indexer.shutdown();
-        if let Some(t) = self.thread.take() {
+        for t in self.threads.drain(..) {
             // Thread panic hua ho to bhi drop aage badhe.
             let _ = t.join();
         }
@@ -240,10 +281,10 @@ impl ModelDb {
         // Day 41: storage ko row merge karna sikhao, aur conflicts ko table id se group karo.
         manager.engine().set_merge_operator(Arc::new(RowMerge));
         manager.set_conflict_grouper(table_of_key);
-        let (indexer, thread) = Indexer::start(manager, params);
+        let (indexer, threads) = Indexer::start(manager, params);
         Arc::new(Self {
             indexer,
-            thread,
+            threads,
             catalog: CatalogCache::default(),
         })
     }
@@ -259,6 +300,7 @@ impl ModelDb {
             db: Arc::clone(self),
             txn: self.manager().begin(),
             pending: Vec::new(),
+            reset: Vec::new(),
         }
     }
 
@@ -268,6 +310,7 @@ impl ModelDb {
             db: Arc::clone(self),
             txn: self.manager().begin_at_time(now),
             pending: Vec::new(),
+            reset: Vec::new(),
         }
     }
 
@@ -277,6 +320,7 @@ impl ModelDb {
             db: Arc::clone(self),
             txn: self.manager().begin_after(after),
             pending: Vec::new(),
+            reset: Vec::new(),
         }
     }
 
@@ -329,6 +373,30 @@ impl ModelDb {
     /// Kisi index ke itne se zyada badlav graph mein lagne baaki hon to naye vector commits dheere hote hain.
     pub fn set_ann_max_delta(&self, max: usize) {
         self.indexer.max_delta.store(max, Ordering::Relaxed);
+    }
+
+    /// Graph checkpoint kab likha jaaye: `every` badlavon ke baad, ya koi badlav ho to `interval` ke baad.
+    /// Bade graph par dono apne aap lambe hote hain (graph ka 10%; pichhle checkpoint ke waqt ka 20 guna), taaki disk
+    /// checkpoints mein hi na lagi rahe.
+    pub fn set_ann_checkpoint(&self, every: usize, interval: Duration) {
+        self.indexer.set_checkpoint(every, interval);
+    }
+
+    /// Is index ka graph abhi disk par likho. `false` = likhne ko kuch nahi (graph bana hi nahi, ya khaali).
+    pub fn checkpoint_ann(&self, vector_index_id: u32) -> Result<bool> {
+        self.indexer.checkpoint(vector_index_id)
+    }
+
+    /// Is index ke deleted nodes 20% se zyada hon to graph dobara bana kar badlo. `false` = zaroorat nahi thi.
+    pub fn clean_ann(&self, vector_index_id: u32) -> Result<bool> {
+        self.indexer.clean(vector_index_id)
+    }
+
+    /// **Sirf tests:** checkpoint ke in kadmon par hook chalta hai (`"graph"` = badalne wala hissa likha, `"written"` =
+    /// tmp file poori, rename baaki). `Err` = wahin crash jaisa: tmp file padi rehti hai. Stable API nahi.
+    #[doc(hidden)]
+    pub fn set_ann_checkpoint_hook(&self, hook: Option<crate::indexer::CheckpointHook>) {
+        self.indexer.set_hook(hook);
     }
 
     /// **Sirf tests:** is index ka background `ef` tune chal raha ho to uska intezaar. Stable API nahi.
@@ -447,6 +515,9 @@ impl ModelDb {
         for (k, v) in meta {
             txn.put(&meta_key(k), v)?;
         }
+        // Naya epoch usi commit mein: iske baad purane data ki koi bhi graph file (crash ke baad bhi) maanya nahi.
+        let epoch = ann_epoch(&txn)?.wrapping_add(1);
+        txn.put(&meta_key(ANN_EPOCH), &epoch.to_be_bytes())?;
         txn.commit()?;
         self.drop_ann_indexes();
         Ok(())
@@ -458,9 +529,25 @@ impl ModelDb {
         self.indexer.len(vector_index_id)
     }
 
-    /// Graph phenk do; agli search storage ke vectors se dobara banayegi. (Restart jaisa.)
+    /// Graphs aur unki checkpoint files phenk do; agli search storage ke vectors se dobara banayegi.
     pub fn drop_ann_indexes(&self) {
         self.indexer.clear();
+    }
+}
+
+// Meta key: poore data ka epoch (dekho `restore_data_expiring`).
+const ANN_EPOCH: &[u8] = b"ann_epoch";
+
+// `txn` ke snapshot ka epoch (kabhi restore nahi hua to 0).
+pub(crate) fn ann_epoch(txn: &Txn) -> Result<u64> {
+    match txn.get(&meta_key(ANN_EPOCH))? {
+        None => Ok(0),
+        Some(b) => {
+            let raw = b[..]
+                .try_into()
+                .map_err(|_| ModelError::Decode("ann epoch 8 bytes ka nahi".into()))?;
+            Ok(u64::from_be_bytes(raw))
+        }
     }
 }
 
@@ -527,6 +614,8 @@ pub struct ModelCommitHandle {
     handle: Option<CommitHandle>,
     // Is commit mein har vector index ke kitne badlav (indexer ko batane ke liye).
     counts: BTreeMap<u32, usize>,
+    // Jin vector indexes ka graph is commit ke baad bekaar hai (table hati, ya settings badli).
+    reset: Vec<u32>,
 }
 
 impl ModelCommitHandle {
@@ -546,6 +635,9 @@ impl ModelCommitHandle {
             return Ok(Ts(0));
         };
         let ts = handle.wait()?;
+        for &id in &self.reset {
+            self.db.indexer.remove(id); // graph aur file dono
+        }
         self.db.indexer.committed(ts.0, &self.counts);
         Ok(ts)
     }
@@ -594,6 +686,8 @@ pub struct ModelTxn {
     pub(crate) db: Arc<ModelDb>,
     pub(crate) txn: Txn,
     pub(crate) pending: Vec<PendingOp>,
+    // Commit hone par in vector indexes ka graph aur uski file hatao.
+    reset: Vec<u32>,
 }
 
 impl ModelTxn {
@@ -673,6 +767,7 @@ impl ModelTxn {
             db,
             mut txn,
             pending,
+            reset,
         } = self;
         let mut counts: BTreeMap<u32, usize> = BTreeMap::new();
         for op in &pending {
@@ -689,6 +784,7 @@ impl ModelTxn {
             db,
             handle: Some(handle),
             counts,
+            reset,
         })
     }
 
@@ -758,7 +854,7 @@ impl ModelTxn {
     }
 
     /// Table hatao: schema, rows/cells/docs, secondary index entries aur vectors, sab usi transaction mein.
-    /// Naam na ho to `NotFound`. (Table id dobara use nahi hota, to purane graph ka koi asar nahi.)
+    /// Naam na ho to `NotFound`. Vector graph aur uski checkpoint file commit ke baad hatte hain.
     pub fn drop_table(&mut self, name: &str) -> Result<()> {
         let schema = Catalog::get_table(&self.txn, name)?
             .ok_or_else(|| ModelError::NotFound(format!("table `{name}`")))?;
@@ -772,6 +868,7 @@ impl ModelTxn {
         // Is transaction ke pending vector badlav us table ke the: graph mein na lagao.
         let dead: Vec<u32> = schema.vector_cols.iter().map(|v| v.index_id).collect();
         self.pending.retain(|op| !dead.contains(&op.index_id));
+        self.reset.extend(dead);
         Ok(())
     }
 
@@ -800,8 +897,8 @@ impl ModelTxn {
         // Schema badlav kimti aur kam hote hain: hamesha Strict.
         self.txn.note_table_durability(Some(Durability::Strict));
         Catalog::put_schema(&mut self.txn, &schema)?;
-        // Purana graph (agar tha) naye settings se nahi bana: hata do, agli search naya banayegi.
-        self.db.indexer.remove(id);
+        // Purana graph (agar tha) naye settings se nahi bana: commit par hatega, agli search naya banayegi.
+        self.reset.push(id);
         Ok(schema)
     }
 

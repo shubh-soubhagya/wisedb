@@ -1,0 +1,660 @@
+//! Graph ki dekhbhaal (Day 61): checkpoint file likhna / load karna, aur deleted nodes ki safai. Sab indexer se alag
+//! thread par, taaki na commits rukein na searches.
+//!
+//! # Checkpoint
+//! 1. `maint` lock mein (graph sthir, searches chalu): `last_applied_ts` tay, deleted flags + links + keys `.tmp` mein.
+//! 2. Lock chhod kar: vectors (kabhi nahi badalte, aur file ka 80-98% hain) chhote tukdon mein.
+//! 3. File fsync, phir **WAL fsync**: `Async` commit file mein ho aur WAL mein na bache to crash ke baad wahi ts kisi
+//!    aur commit ko mil sakta tha. Phir rename + folder sync.
+//!
+//! Kadam 1 se pehle wale ts ke baad ka log trim nahi hota ([`Slot::hold_ts`]). Crash kahin bhi ho: purani file + poora
+//! log, ya nayi file + uske baad ka log.
+//!
+//! # Load
+//! Index id, dim, metric, params, epoch (restore), trim ka nishaan, aur har section ka crc jaancha jaata hai. Kuch bhi
+//! na mile to warning aur storage ke vectors se poora build: galat nateeja kabhi nahi.
+//!
+//! # Cleanup
+//! Deleted nodes 20% se upar: storage ke snapshot se naya graph banta hai jab purana search aur inserts sambhalta hai,
+//! phir log se barabari, phir swap. Tab tak RAM mein dono graphs hote hain.
+
+use std::collections::HashSet;
+use std::fmt;
+use std::io;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::{Duration, Instant};
+
+use super::{all_cores, lock, stopped, trim_mark, Indexer, Slot};
+use crate::ann::{ann_epoch, rd, wr, AnnIndex, Entry};
+use crate::ann_file::{self, bad, metric_code, recall_code, tag, Meta, Reader, Writer};
+use crate::catalog::decode_schema;
+use crate::error::Result;
+use crate::hnsw::Hnsw;
+use crate::keys::{catalog_prefix, prefix_end};
+use crate::schema::VectorColDef;
+
+// Itne badlavon ke baad checkpoint (bade graph par: graph ka 10%).
+const DEFAULT_EVERY: usize = 50_000;
+// Kam badlav hon to bhi itni der baad.
+const DEFAULT_INTERVAL: Duration = Duration::from_secs(300);
+// Do checkpoints ke beech kam se kam pichhle checkpoint ke waqt ka itna guna (disk ka ~5%).
+const MIN_REST: u32 = 20;
+// Upkeep thread kam se kam itni der mein ek baar waqt dekhta hai.
+const TICK: Duration = Duration::from_secs(5);
+// Checkpoint / cleanup fail ho to itni der baad hi dobara.
+const RETRY_AFTER: Duration = Duration::from_secs(60);
+// Vectors ek baar mein itne bytes tak copy (read lock isi copy tak).
+const COPY_BYTES: usize = 1 << 20;
+// Cleanup: deleted nodes itne percent se zyada, aur graph itna bada ho.
+const CLEAN_PERCENT: usize = 20;
+const CLEAN_MIN_NODES: usize = 1_000;
+// Restart ke baad graph load hue bina itne badlav aa jaayein to file chhod do, warna log badhta hi rahega.
+const MAX_WAITING: usize = 200_000;
+
+/// **Sirf tests:** checkpoint ke kadmon par chalne wala hook.
+#[doc(hidden)]
+pub type CheckpointHook = Arc<dyn Fn(&'static str) -> io::Result<()> + Send + Sync>;
+
+/// Kab checkpoint karna hai, aur ab tak ka hisaab.
+pub(super) struct Policy {
+    every: AtomicUsize,
+    interval_ms: AtomicU64,
+    // Har tmp file ka alag naam: hataye hue purane slot ka aur naye slot ka checkpoint aapas mein na takrayein.
+    next_tmp: AtomicU64,
+    hook: Mutex<Option<CheckpointHook>>,
+    pub(super) checkpoints: AtomicU64,
+    pub(super) loads: AtomicU64,
+    pub(super) rejected: AtomicU64,
+    pub(super) cleanups: AtomicU64,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            every: AtomicUsize::new(DEFAULT_EVERY),
+            interval_ms: AtomicU64::new(millis(DEFAULT_INTERVAL)),
+            next_tmp: AtomicU64::new(0),
+            hook: Mutex::new(None),
+            checkpoints: AtomicU64::new(0),
+            loads: AtomicU64::new(0),
+            rejected: AtomicU64::new(0),
+            cleanups: AtomicU64::new(0),
+        }
+    }
+}
+
+impl fmt::Debug for Policy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Policy")
+            .field("every", &self.every)
+            .field("interval_ms", &self.interval_ms)
+            .finish_non_exhaustive()
+    }
+}
+
+fn millis(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Ek slot ki dekhbhaal ka waqt.
+#[derive(Debug)]
+pub(super) struct Upkeep {
+    // Pichhla checkpoint (ya slot banna) kab, aur usme kitna waqt laga.
+    last: Instant,
+    took: Duration,
+    // Fail hua tha: isse pehle dobara nahi.
+    retry_at: Option<Instant>,
+}
+
+impl Default for Upkeep {
+    fn default() -> Self {
+        Self {
+            last: Instant::now(),
+            took: Duration::ZERO,
+            retry_at: None,
+        }
+    }
+}
+
+// Itne deleted nodes ke saath safai chahiye?
+fn needs_cleaning(nodes: usize, dead: usize) -> bool {
+    nodes >= CLEAN_MIN_NODES && dead.saturating_mul(100) > nodes.saturating_mul(CLEAN_PERCENT)
+}
+
+impl AnnIndex {
+    fn meta(&self, vc: &VectorColDef) -> Meta {
+        let p = self.hnsw.params();
+        Meta {
+            index_id: vc.index_id,
+            dim: u32::from(vc.dim),
+            metric: metric_code(vc.metric),
+            m: p.m as u32,
+            ef_construction: p.ef_construction as u32,
+            seed: p.seed,
+            epoch: self.epoch,
+            last_applied_ts: self.indexed_ts,
+            nodes: self.hnsw.nodes() as u64,
+            entry: self.hnsw.entry_point().unwrap_or((0, 0)),
+            rng_state: self.hnsw.rng_state(),
+            next_node: self.next_node,
+            recall: recall_code(vc),
+            tuned_ef: self.tuned_ef.load(Ordering::Relaxed) as u64,
+            tuned_rows: self.tuned_rows.load(Ordering::Relaxed) as u64,
+        }
+    }
+
+    // KEYS section: har zinda node ki pk, node ke kram mein. (Deleted pks file mein nahi: unke purane ops log mein
+    // `last_applied_ts` ke baad aa hi nahi sakte.)
+    fn write_keys(&self, w: &mut Writer) -> io::Result<()> {
+        let mut pks = Vec::with_capacity(self.hnsw.len());
+        for n in 0..self.hnsw.nodes() {
+            let (id, live) = self.hnsw.node(n);
+            if live {
+                pks.push(self.rev.get(&id).ok_or_else(|| bad("node ki pk nahi"))?);
+            }
+        }
+        w.begin(tag::KEYS, pks.iter().map(|pk| 4 + pk.len() as u64).sum())?;
+        for pk in pks {
+            w.u32(pk.len() as u32)?;
+            w.put(pk)?;
+        }
+        w.end()
+    }
+
+    // File ka baaki hissa (META ke baad) padho.
+    fn read(&mut self, mut r: Reader, meta: &Meta, vc: &VectorColDef) -> io::Result<()> {
+        let ts = meta.last_applied_ts;
+        let (pks, rev) = (&mut self.pks, &mut self.rev);
+        let read_keys = |r: &mut Reader, g: &Hnsw| {
+            r.begin(tag::KEYS)?;
+            pks.reserve(g.len());
+            rev.reserve(g.len());
+            for n in 0..g.nodes() {
+                let (id, live) = g.node(n);
+                if !live {
+                    continue;
+                }
+                let pk = r.bytes()?;
+                let entry = Entry { node: Some(id), ts };
+                if pks.insert(pk.clone(), entry).is_some() {
+                    return Err(bad("ek pk ke do nodes"));
+                }
+                rev.insert(id, pk);
+            }
+            r.end()
+        };
+        let params = self.hnsw.params();
+        self.hnsw = Hnsw::read_graph(&mut r, meta, vc.metric, params, read_keys)?;
+        r.finish()?;
+        self.next_node = meta.next_node;
+        self.epoch = meta.epoch;
+        self.indexed_ts = ts;
+        // `ef` usi target ke liye tuna gaya ho tabhi kaam ka; warna indexer dobara chunega.
+        if meta.recall == recall_code(vc) {
+            self.tuned_ef = AtomicUsize::new(meta.tuned_ef as usize);
+            self.tuned_rows = AtomicUsize::new(meta.tuned_rows as usize);
+        }
+        Ok(())
+    }
+}
+
+impl Indexer {
+    pub(crate) fn set_checkpoint(&self, every: usize, interval: Duration) {
+        self.policy.every.store(every.max(1), Ordering::Relaxed);
+        self.policy
+            .interval_ms
+            .store(millis(interval), Ordering::Relaxed);
+        self.wake_upkeep();
+    }
+
+    pub(crate) fn set_hook(&self, hook: Option<CheckpointHook>) {
+        *lock(&self.policy.hook) = hook;
+    }
+
+    fn hook(&self, step: &'static str) -> io::Result<()> {
+        let hook = lock(&self.policy.hook).clone();
+        hook.map_or(Ok(()), |h| h(step))
+    }
+
+    // ---- files
+
+    // Folder ki `(index id, path)`: sirf asli graph files.
+    pub(super) fn files(&self) -> Vec<(u32, PathBuf)> {
+        let Ok(entries) = std::fs::read_dir(&self.dir) else {
+            return Vec::new(); // folder abhi bana hi nahi
+        };
+        entries
+            .flatten()
+            .filter_map(|e| Some((ann_file::id_of(e.file_name().to_str()?)?, e.path())))
+            .collect()
+    }
+
+    // Index ki file hatao. Na hate to bas warning: load ki jaanch (params, epoch, trim) use waise bhi pakdegi.
+    pub(super) fn delete_file(&self, id: u32) {
+        if let Err(e) = ann_file::remove(&ann_file::path_of(&self.dir, id)) {
+            tracing::warn!(index_id = id, error = %e, "ann graph file nahi hati");
+        }
+    }
+
+    /// Khulte waqt: crash mein bachi `.tmp` aur hati hui tables ki files saaf, aur har bachi file ka ts yaad (uske baad
+    /// ka log trim nahi hoga). File poori baad mein, pehli search par padhi jaati hai.
+    pub(super) fn adopt_files(&self) {
+        if let Ok(entries) = std::fs::read_dir(&self.dir) {
+            for e in entries.flatten() {
+                if e.file_name().to_string_lossy().ends_with(".tmp") {
+                    let _ = std::fs::remove_file(e.path()); // adhoori: hamesha bekaar
+                }
+            }
+        }
+        let files = self.files();
+        if files.is_empty() {
+            return;
+        }
+        let known = match self.known_indexes() {
+            Ok(ids) => Some(ids),
+            Err(e) => {
+                tracing::warn!(error = %e, "catalog nahi padha: ann graph files ki safai nahi hui");
+                None
+            }
+        };
+        for (id, path) in files {
+            if known.as_ref().is_some_and(|ids| !ids.contains(&id)) {
+                self.delete_file(id);
+            } else if let Ok((_, meta)) = Reader::open(&path) {
+                self.slot(id)
+                    .file_ts
+                    .store(meta.last_applied_ts, Ordering::Release);
+            }
+            // Header hi kharab: log bachane ka fayda nahi. Warning load ke waqt.
+        }
+    }
+
+    // Catalog ke saare vector index ids.
+    fn known_indexes(&self) -> Result<HashSet<u32>> {
+        let txn = self.manager.begin();
+        let prefix = catalog_prefix();
+        let end = prefix_end(&prefix).unwrap_or_default();
+        let mut ids = HashSet::new();
+        for item in txn.scan(&prefix, &end)? {
+            let schema = decode_schema(&item?.1)?;
+            ids.extend(schema.vector_cols.iter().map(|v| v.index_id));
+        }
+        Ok(ids)
+    }
+
+    /// Checkpoint file se graph. `None` = file nahi hai ya bharose layak nahi (warning ke saath): poora build karo.
+    /// Caller `maint` lock pakde ho (beech mein log trim na ho).
+    pub(super) fn load_file(&self, vc: &VectorColDef) -> Result<Option<AnnIndex>> {
+        let path = ann_file::path_of(&self.dir, vc.index_id);
+        let started = Instant::now();
+        let (reader, meta) = match Reader::open(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                tracing::info!(index_id = vc.index_id, "ann graph file nahi: poora build");
+                return Ok(None);
+            }
+            Err(e) => return Ok(self.reject(vc, &e)),
+            Ok(opened) => opened,
+        };
+        let mut ix = AnnIndex::new(vc, self.params_for(vc))?;
+        let txn = self.manager.begin();
+        ix.epoch = ann_epoch(&txn)?;
+        // Jo bhi is graph ka matlab badalta hai wo barabar hona chahiye.
+        let want = ix.meta(vc);
+        let same = meta.index_id == want.index_id
+            && meta.dim == want.dim
+            && meta.metric == want.metric
+            && (meta.m, meta.ef_construction, meta.seed)
+                == (want.m, want.ef_construction, want.seed);
+        let problem = if !same {
+            Some("index ke params alag hain")
+        } else if meta.epoch != want.epoch {
+            Some("restore se pehle ke data ki hai")
+        } else if meta.last_applied_ts > txn.read_ts().0 {
+            Some("database se aage ki hai")
+        } else if meta.last_applied_ts < trim_mark(&txn, vc.index_id)? {
+            Some("iske baad ka log trim ho chuka hai")
+        } else {
+            None
+        };
+        drop(txn);
+        if let Some(why) = problem {
+            return Ok(self.reject(vc, &bad(why)));
+        }
+        if let Err(e) = ix.read(reader, &meta, vc) {
+            return Ok(self.reject(vc, &e));
+        }
+        self.policy.loads.fetch_add(1, Ordering::Relaxed);
+        tracing::info!(
+            index_id = vc.index_id,
+            vectors = ix.len(),
+            ms = millis(started.elapsed()),
+            "ann graph file se load hua"
+        );
+        Ok(Some(ix))
+    }
+
+    fn reject(&self, vc: &VectorColDef, why: &io::Error) -> Option<AnnIndex> {
+        self.policy.rejected.fetch_add(1, Ordering::Relaxed);
+        tracing::warn!(
+            index_id = vc.index_id,
+            error = %why,
+            "ann graph file kaam ki nahi: vectors se poora build"
+        );
+        None
+    }
+
+    // Graph load hue bina bahut badlav aa chuke: file chhod do, taaki log trim ho sake. Caller `maint` lock pakde ho.
+    pub(super) fn give_up_stale_file(&self, id: u32, slot: &Arc<Slot>) {
+        if slot.file_ts.load(Ordering::Acquire) == u64::MAX
+            || slot.waiting.load(Ordering::Relaxed) <= MAX_WAITING
+        {
+            return;
+        }
+        let _gate = lock(&self.trim_gate);
+        if self.registered(id, slot) {
+            tracing::warn!(index_id = id, "ann graph file bahut purani: chhod di");
+            self.delete_file(id);
+            slot.file_ts.store(u64::MAX, Ordering::Release);
+        }
+    }
+
+    // ---- thread
+
+    fn wake_upkeep(&self) {
+        lock(&self.signal).upkeep = true;
+        self.tend.notify_all();
+    }
+
+    // Indexer ke har step ke baad: kaam ka waqt ho gaya ho to upkeep thread ko jagao.
+    pub(super) fn poke_upkeep(&self, slot: &Slot) {
+        let Some(graph) = slot.graph.get() else {
+            return;
+        };
+        let (nodes, dead) = {
+            let g = rd(graph);
+            (g.hnsw.nodes(), g.hnsw.dead())
+        };
+        if slot.dirty.load(Ordering::Relaxed) >= self.every_for(nodes) || needs_cleaning(nodes, dead)
+        {
+            self.wake_upkeep();
+        }
+    }
+
+    // Itne nodes wale graph par kitne badlav ke baad checkpoint.
+    fn every_for(&self, nodes: usize) -> usize {
+        self.policy.every.load(Ordering::Relaxed).max(nodes / 10)
+    }
+
+    pub(super) fn run_upkeep(&self) {
+        loop {
+            {
+                let mut s = lock(&self.signal);
+                if !s.upkeep && !s.stop {
+                    let interval =
+                        Duration::from_millis(self.policy.interval_ms.load(Ordering::Relaxed));
+                    let nap = TICK.min(interval.max(Duration::from_millis(1)));
+                    s = self
+                        .tend
+                        .wait_timeout(s, nap)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0;
+                }
+                if s.stop {
+                    return;
+                }
+                s.upkeep = false;
+                if s.paused {
+                    continue; // tests ne graph rok rakha hai
+                }
+            }
+            let slots: Vec<(u32, Arc<Slot>)> = rd(&self.indexes)
+                .iter()
+                .map(|(&id, s)| (id, Arc::clone(s)))
+                .collect();
+            for (id, slot) in slots {
+                self.tend_slot(id, &slot);
+            }
+        }
+    }
+
+    // Ek index: zaroorat ho to safai, phir waqt ho to checkpoint. Error par search/commit ka kuch nahi bigadta.
+    fn tend_slot(&self, id: u32, slot: &Arc<Slot>) {
+        let mut up = lock(&slot.upkeep);
+        if up.retry_at.is_some_and(|at| Instant::now() < at) {
+            return;
+        }
+        up.retry_at = None;
+        let done = self.clean_slot(id, slot).and_then(|_| {
+            if self.checkpoint_due(slot, &up) {
+                self.checkpoint_slot(id, slot, &mut up)?;
+            }
+            Ok(())
+        });
+        if let Err(e) = done {
+            up.retry_at = Some(Instant::now() + RETRY_AFTER);
+            if !self.stopping.load(Ordering::Relaxed) {
+                tracing::warn!(index_id = id, error = %e, "ann graph ka checkpoint / cleanup fail");
+            }
+        }
+    }
+
+    fn checkpoint_due(&self, slot: &Slot, up: &Upkeep) -> bool {
+        let Some(graph) = slot.graph.get() else {
+            return false;
+        };
+        let dirty = slot.dirty.load(Ordering::Relaxed);
+        let since = up.last.elapsed();
+        // Pichhla checkpoint lamba tha to agla utna hi door.
+        if dirty == 0 || since < up.took.saturating_mul(MIN_REST) {
+            return false;
+        }
+        let interval = Duration::from_millis(self.policy.interval_ms.load(Ordering::Relaxed));
+        dirty >= self.every_for(rd(graph).hnsw.nodes()) || since >= interval
+    }
+
+    // ---- checkpoint
+
+    /// Is index ka checkpoint abhi. `false` = graph nahi bana ya khaali hai.
+    pub(crate) fn checkpoint(&self, id: u32) -> Result<bool> {
+        let Some(slot) = rd(&self.indexes).get(&id).cloned() else {
+            return Ok(false);
+        };
+        let mut up = lock(&slot.upkeep);
+        self.checkpoint_slot(id, &slot, &mut up)
+    }
+
+    // Caller `slot.upkeep` pakde hai: ek waqt mein ek checkpoint, aur beech mein cleanup graph nahi badalta.
+    fn checkpoint_slot(&self, id: u32, slot: &Arc<Slot>, up: &mut Upkeep) -> Result<bool> {
+        let (Some(graph), Some(vc)) = (slot.graph.get(), slot.vc.get()) else {
+            return Ok(false);
+        };
+        let started = Instant::now();
+        std::fs::create_dir_all(&self.dir)?;
+        let n = self.policy.next_tmp.fetch_add(1, Ordering::Relaxed);
+        let tmp = self.dir.join(format!("{id}.{n}.tmp"));
+        let before = slot.file_ts.load(Ordering::Acquire);
+        let dirty = AtomicUsize::new(0);
+        let written = self.write_file(id, slot, (graph, vc), &tmp, &dirty);
+        if !matches!(written, Ok(true)) {
+            // Purani file (ho to) ab bhi disk par hai: log usi ke hisaab se bachao.
+            slot.file_ts.store(before, Ordering::Release);
+            slot.dirty
+                .fetch_add(dirty.load(Ordering::Relaxed), Ordering::Relaxed);
+            // Hook laga ho to test crash ki nakal kar raha hai: tmp file waisi hi chhodo.
+            if lock(&self.policy.hook).is_none() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+            return written;
+        }
+        up.last = Instant::now();
+        up.took = started.elapsed();
+        self.policy.checkpoints.fetch_add(1, Ordering::Relaxed);
+        tracing::debug!(
+            index_id = id,
+            ms = millis(up.took),
+            "ann graph checkpoint hua"
+        );
+        // Ab file tak ka log bekaar. Fail ho to bhi checkpoint safal hai: agla step phir koshish karega.
+        loop {
+            let mut maint = lock(&slot.maint);
+            let below = rd(graph).indexed_ts.min(slot.hold_ts()).saturating_add(1);
+            if !self.trim(id, slot, &mut maint, below, 1).unwrap_or(false) {
+                break;
+            }
+            maint.untrimmed = 0;
+        }
+        Ok(true)
+    }
+
+    // `false` = likhne ko kuch nahi, ya is beech index hata diya gaya.
+    fn write_file(
+        &self,
+        id: u32,
+        slot: &Arc<Slot>,
+        (graph, vc): (&RwLock<AnnIndex>, &VectorColDef),
+        tmp: &std::path::Path,
+        dirty: &AtomicUsize,
+    ) -> Result<bool> {
+        // Kadam 1: `maint` ke saath koi likhne wala nahi, isliye read lock poore hisse par bhi search ko nahi rokta.
+        let (mut w, nodes, ts) = {
+            let _maint = lock(&slot.maint);
+            let g = rd(graph);
+            let ts = g.indexed_ts;
+            let nodes = g.hnsw.nodes();
+            if nodes == 0 && slot.file_ts.load(Ordering::Acquire) == u64::MAX {
+                return Ok(false);
+            }
+            // `maint` ke andar hi: agla trim is ts ke baad ka log chhodega. Purani file ho to uska (chhota) ts hi rahe.
+            slot.file_ts.fetch_min(ts, Ordering::AcqRel);
+            dirty.store(slot.dirty.swap(0, Ordering::Relaxed), Ordering::Relaxed);
+            let mut w = Writer::create(tmp, &g.meta(vc))?;
+            g.hnsw.write_graph(&mut w)?;
+            g.write_keys(&mut w)?;
+            (w, nodes, ts)
+        };
+        self.hook("graph")?;
+
+        // Kadam 2: vectors. Naye nodes `nodes` ke baad judte hain, purane kabhi nahi badalte.
+        let each = usize::from(vc.dim) * 4;
+        let step = (COPY_BYTES / each).max(1);
+        let mut buf = Vec::with_capacity(step.min(nodes) * each);
+        w.begin(tag::VECTORS, (nodes * each) as u64)?;
+        for from in (0..nodes).step_by(step) {
+            if self.stopping.load(Ordering::Relaxed) {
+                return Err(stopped());
+            }
+            buf.clear();
+            rd(graph)
+                .hnsw
+                .copy_vectors(from, nodes.min(from + step), &mut buf);
+            w.put(&buf)?; // disk ka kaam lock ke bahar
+        }
+        w.end()?;
+        w.finish()?;
+        // Kadam 3: file ke saare commits WAL mein bhi pakke hon, tabhi file dikhe.
+        self.manager
+            .engine()
+            .inner()
+            .sync()
+            .map_err(wisedb_txn::TxnError::from)?;
+        self.hook("written")?;
+        let _gate = lock(&self.trim_gate);
+        if !self.registered(id, slot) {
+            return Ok(false); // table hat gayi / restore hua: ye file kisi kaam ki nahi
+        }
+        ann_file::publish(tmp, &ann_file::path_of(&self.dir, id))?;
+        slot.file_ts.store(ts, Ordering::Release);
+        Ok(true)
+    }
+
+    // ---- cleanup
+
+    /// Deleted nodes 20% se zyada hon to graph dobara bana kar badlo. `false` = zaroorat nahi.
+    pub(crate) fn clean(&self, id: u32) -> Result<bool> {
+        let Some(slot) = rd(&self.indexes).get(&id).cloned() else {
+            return Ok(false);
+        };
+        let _up = lock(&slot.upkeep);
+        self.clean_slot(id, &slot)
+    }
+
+    // Caller `slot.upkeep` pakde hai.
+    fn clean_slot(&self, id: u32, slot: &Arc<Slot>) -> Result<bool> {
+        let (Some(graph), Some(vc)) = (slot.graph.get(), slot.vc.get()) else {
+            return Ok(false);
+        };
+        {
+            let g = rd(graph);
+            if !needs_cleaning(g.hnsw.nodes(), g.hnsw.dead()) {
+                return Ok(false);
+            }
+        }
+        {
+            // Naye graph ka snapshot isse purana nahi hoga: iske baad ka log barabari tak bachao.
+            let _maint = lock(&slot.maint);
+            slot.clean_ts.store(rd(graph).indexed_ts, Ordering::Release);
+        }
+        let swapped = self.rebuild_and_swap(id, slot, graph, vc);
+        slot.clean_ts.store(u64::MAX, Ordering::Release);
+        let old = swapped?;
+        drop(old); // bada `drop` saare locks ke bahar
+        self.policy.cleanups.fetch_add(1, Ordering::Relaxed);
+        Ok(true)
+    }
+
+    // Naya graph bana kar rakho, purana lautao.
+    fn rebuild_and_swap(
+        &self,
+        id: u32,
+        slot: &Arc<Slot>,
+        graph: &RwLock<AnnIndex>,
+        vc: &VectorColDef,
+    ) -> Result<AnnIndex> {
+        // Aadhe cores: baaki commits aur searches ke liye.
+        let threads = (all_cores() / 2).max(1);
+        let live = rd(graph).len();
+        let fresh = RwLock::new(self.build(vc, live, threads, &self.stopping)?);
+        let dim = usize::from(vc.dim);
+        let mut resume = None;
+        // Build ke dauran aaye commits, pehle bina kisi lock ke.
+        while self.apply_batch(&fresh, id, dim, &mut resume)?.more {
+            if self.stopping.load(Ordering::Relaxed) {
+                return Err(stopped());
+            }
+        }
+        // Phir `maint` ke andar aakhri tukda: ab purane graph par koi nahi likh raha.
+        let mut maint = lock(&slot.maint);
+        while slot.tuning.load(Ordering::Acquire) > 0 {
+            // `ef` tune purane graph ke node numbers se chal raha hai: poora hone do, indexer ko roke bina.
+            drop(maint);
+            if self.stopping.load(Ordering::Relaxed) {
+                return Err(stopped());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            maint = lock(&slot.maint);
+        }
+        while self.apply_batch(&fresh, id, dim, &mut resume)?.more {}
+        let fresh = fresh.into_inner().unwrap_or_else(PoisonError::into_inner);
+        let indexed = fresh.indexed_ts;
+        slot.bytes.store(fresh.memory_bytes(), Ordering::Relaxed);
+        let old = {
+            let mut g = wr(graph);
+            // Data wahi hai, to chuna hua `ef` bhi wahi.
+            for (new, old) in [
+                (&fresh.tuned_ef, &g.tuned_ef),
+                (&fresh.tuned_rows, &g.tuned_rows),
+            ] {
+                new.store(old.load(Ordering::Relaxed), Ordering::Relaxed);
+            }
+            std::mem::replace(&mut *g, fresh)
+        };
+        maint.resume = None; // purane graph ka aadha padha batch: naya graph usse aage hai
+        drop(maint);
+        slot.drain_backlog(indexed);
+        // Disk par abhi bhi deleted nodes wali file hai: agla checkpoint jaldi.
+        slot.dirty.fetch_add(old.hnsw.nodes(), Ordering::Relaxed);
+        Ok(old)
+    }
+}

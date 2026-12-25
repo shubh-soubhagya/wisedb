@@ -311,6 +311,7 @@ struct LayerPlan {
 
 /// [`Hnsw::plan_insert`] ka nateeja: insert ka saara hisaab, bas likhna baaki.
 #[derive(Debug)]
+#[must_use = "`finish_insert` ke bina vector graph mein nahi jaata"]
 pub(crate) struct PlannedInsert {
     idx: u32,
     level: usize,

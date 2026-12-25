@@ -40,6 +40,9 @@ pub enum ModelError {
     /// Query ke buffers `work_mem` se bade (Day 44).
     #[error(transparent)]
     WorkMem(#[from] wisedb_storage::WorkMemOverflow),
+    /// Vector graph ki checkpoint file likhne/padhne ka error (data par asar nahi: graph dobara ban sakta hai).
+    #[error("ann graph file: {0}")]
+    GraphFile(#[from] std::io::Error),
 }
 
 /// Model layer ka `Result`.
