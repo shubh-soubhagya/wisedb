@@ -112,3 +112,84 @@ Flat (exact): recall@10 1.0000, 13 QPS (1 thread), 30 QPS (12), p99 88811.3 us.
 - FAISS ek thread par isi recall par SIFT1M mein ~3x, DBpedia mein ~2x tez: Day 59 ka target.
 - GloVe par `M=16` se recall 0.95 tak pahunchta hi nahi (ef=640 par 0.937): Day 60 mein bade `M` se dekhna hai.
 - SIFT1M `ef=320` ka p99 (28 ms) aur `ef=40` (3.4 ms > `ef=80`) machine noise lagte hain; un do points par bharosa kam.
+
+## Day 59: low-level speed (memory layout, SIMD, visited list, prefetch)
+
+**Hypothesis:** graph badle bina, memory layout + SIMD + prefetch se same recall par QPS kaafi badhega.
+
+**Setup aur ye numbers kis par hain:** ablation **subsets** par hai: SIFT ke pehle 200k (L2, 2000 queries) aur DBpedia ke
+pehle 50k (1536d cosine, 973 queries), ground truth brute force se. Graph **ek baar** banta hai aur har config sirf layout /
+flags badal kar usi par naapa jaata hai (`Hnsw::relayout`), 3 runs mein configs baari-baari (seedha, ulta, ...). Isliye
+build time column mein sab ki ek hi value hai (base graph ka), aur recall sab mein same. Poore dataset ka before/after Day 60
+section mein hai.
+
+Ek pehli koshish (har config ka apna build, ek ke baad ek) **phenk di**: usi waqt doosra agent compile kar raha tha aur
+numbers aapas mein nahi milte the.
+
+Seema: relayout se bana "legacy" nested layout lagataar allocate hota hai (asli purane graph ke bikhre `Vec` se behtar
+locality), to flat layout ka fayda yahan kam dikh sakta hai.
+
+`legacy` = saare flags band, `legacy+X` = sirf X, `all` = default flags, `all-X` = X hata kar.
+
+### SIFT 200k (128d, L2)
+
+| config | QPS@0.95 1t | QPS@0.99 1t | QPS@0.95 all | QPS@0.99 all | p99 us (recall>=0.95) | bytes/vec | build s |
+|---|---|---|---|---|---|---|---|
+| all | 6289 | 3851 | 30270 | 15226 | 286.1 | 689 | 111.9 |
+| all+sorted | 7086 | 3795 | 26530 | 17324 | 269.9 | 689 | 111.9 |
+| all-prefetch | 4749 | 2862 | 26099 | 12235 | 417.6 | 689 | 111.9 |
+| legacy | 2924 | 1569 | 18464 | 12540 | 558.9 | 757 | 111.9 |
+| legacy+links | 3055 | 1618 | 17686 | 9547 | 599.9 | 713 | 111.9 |
+| legacy+pool | 2620 | 1474 | 14716 | 9638 | 674.2 | 757 | 111.9 |
+| legacy+prefetch | 3949 | 2205 | 18981 | 11090 | 514.7 | 757 | 111.9 |
+| legacy+simd | 3273 | 1764 | 17651 | 12002 | 650.5 | 757 | 111.9 |
+| legacy+sorted | 2870 | 1577 | 21296 | 11305 | 664.8 | 757 | 111.9 |
+| legacy+vec | 3894 | 2141 | 23723 | 11570 | 515.0 | 733 | 111.9 |
+
+![sift200k](vector-results/day59/sift200k.svg)
+
+### DBpedia 50k (1536d, cosine)
+
+| config | QPS@0.95 1t | QPS@0.99 1t | QPS@0.95 all | QPS@0.99 all | p99 us (recall>=0.95) | bytes/vec | build s |
+|---|---|---|---|---|---|---|---|
+| all | 1686 | 806 | 5950 | 2335 | 1074.3 | 6321 | 179.9 |
+| all+f16 | 980 | 343 | 4953 | 1780 | 2011.0 | 3249 | 179.9 |
+| all+sorted | 1663 | 809 | 5869 | 2343 | 1066.4 | 6321 | 179.9 |
+| all-norm | 1141 | 546 | 5543 | 2196 | 1561.8 | 6321 | 179.9 |
+| all-prefetch | 1548 | 719 | 5795 | 2319 | 1146.9 | 6321 | 179.9 |
+| legacy | 1013 | 415 | 4546 | 2127 | 1847.4 | 6389 | 179.9 |
+| legacy+links | 1042 | 428 | 5056 | 2192 | 1650.5 | 6345 | 179.9 |
+| legacy+norm | 1223 | 503 | 5376 | 2202 | 1470.2 | 6389 | 179.9 |
+| legacy+pool | 1034 | 421 | 4700 | 2170 | 1799.5 | 6389 | 179.9 |
+| legacy+prefetch | 1090 | 454 | 5009 | 2177 | 1616.1 | 6389 | 179.9 |
+| legacy+simd | 1072 | 443 | 4605 | 2133 | 1671.9 | 6389 | 179.9 |
+| legacy+sorted | 990 | 424 | 4586 | 2148 | 1884.5 | 6389 | 179.9 |
+| legacy+vec | 1097 | 463 | 5004 | 2187 | 1769.2 | 6365 | 179.9 |
+
+![dbpedia50k](vector-results/day59/dbpedia50k.svg)
+
+### Visited pool aur sorted queue: alag se 5 runs (SIFT 200k, sab flags ke saath)
+
+| config | QPS@0.95 1t | QPS@0.99 1t | QPS@0.95 all | QPS@0.99 all | p99 us (recall>=0.95) | bytes/vec | build s |
+|---|---|---|---|---|---|---|---|
+| all | 7363 | 3899 | 26575 | 17915 | 254.8 | 689 | 112.0 |
+| all+sorted | 7097 | 3967 | 23070 | 16566 | 267.9 | 689 | 112.0 |
+| all+sorted-pool | 7178 | 3928 | 32408 | 19276 | 258.7 | 689 | 112.0 |
+| all-pool | 7233 | 3891 | 25233 | 16727 | 279.2 | 689 | 112.0 |
+
+**Faisla:**
+
+| Change | Akela (recall 0.95, 1 thread) SIFT / DBpedia | Faisla |
+|---|---|---|
+| Flat aligned vectors | +33% / +8% | **default** |
+| Flat layer-0 links | +4% / +3% | default (fayda chhota; 44 bytes/vec bachata hai, aur neighbour-list prefetch isi par chalta hai) |
+| Visited pool (u16 epoch) | -10% / +2% | default: sab ke saath 1 thread par barabar (2% ke andar), 12 threads par chhote ef par behtar, aur search mein sirf jawab ka allocation (test). Akela u16 array bitset se 16 guna bada hai, isliye cache mein bhaari |
+| SIMD AVX2+FMA | +12% / +6% | **default** |
+| Cosine normalize + dot | n/a / +21%; SIMD ke saath +48% (`all` vs `all-norm`) | **default** |
+| Prefetch | +35% / +8%; sab ke saath +32% / +9% | **default** |
+| Sorted small-ef queue | -2% / -2%; `all` ke upar +13% pehli baar, 5 runs mein dobara nahi dikha | flag, default band |
+| f16 storage (feature `vec-f16`) | - / `all` se -42% QPS, memory 6321 -> 3249 bytes/vec, recall@10 thoda kam (0.985 -> 0.981 ef=80) | flag |
+| **Sab saath** | **+115% / +66%** (0.99 par +145% / +94%) | |
+
+**Nahi naapa:** AVX-512 (is CPU par nahi; kernel compile hota hai, chala kabhi nahi) aur NEON (aarch64 target nahi: na
+compile, na chalaya). Int8 kernels Day 62 ke saath.

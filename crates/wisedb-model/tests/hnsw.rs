@@ -242,7 +242,16 @@ proptest! {
         prop_assert_eq!(h.len(), flat.len());
         let got = h.search(&q, k, 64, None).unwrap();
         let want = flat.search(&q, k, None).unwrap();
-        prop_assert_eq!(got, want);
+        // Distances 1-2 ULP alag ho sakte hain (HNSW normalize + SIMD se jodta hai), isliye barabari wale neighbours ka
+        // kram bhi badal sakta hai: har jagah ka distance milao, aur har id ka asli distance bhi.
+        prop_assert_eq!(got.len(), want.len());
+        let mut seen = HashSet::new();
+        for ((id, d), (_, wd)) in got.iter().zip(&want) {
+            prop_assert!((d - wd).abs() <= 1e-5, "{} vs {}", d, wd);
+            prop_assert!(seen.insert(*id) && flat.search(&q, 100, Some(&|x| x == *id)).unwrap().len() == 1);
+            let own = wisedb_model::vector::distance(metric, &q, &vecs[*id as usize]);
+            prop_assert!((d - own).abs() <= 1e-5, "id {}: {} vs {}", id, d, own);
+        }
     }
 
     // Bade graph par: nateeje sorted, duplicate-free, live ids hi, <= k, distances sahi.
@@ -263,7 +272,7 @@ proptest! {
             prop_assert!(seen.insert(*id));
             prop_assert!(!id.is_multiple_of(3), "deleted id {} aaya", id);
             let want = wisedb_model::vector::distance(Metric::L2, &q, &vs[*id as usize]);
-            prop_assert_eq!(*d, want);
+            prop_assert!((d - want).abs() <= 1e-5 * want.max(1.0), "{} vs {}", d, want);
         }
     }
 }

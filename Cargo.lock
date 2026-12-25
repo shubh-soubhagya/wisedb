@@ -2541,6 +2541,7 @@ name = "wisedb-model"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "half",
  "proptest",
  "serde",
  "serde_json",

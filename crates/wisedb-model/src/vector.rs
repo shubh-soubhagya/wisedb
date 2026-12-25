@@ -4,36 +4,15 @@
 //! - `Cosine`: `1 - cos(a, b)`; koi zero vector ho to `1.0` (angle tay nahi, "bilkul nazdeek nahi").
 //! - `Dot`: `-dot(a, b)` (bada dot product = zyada milta-julta, isliye ulta).
 //!
-//! Accumulation f32 mein, 8 lanes mein bantke (SIMD-friendly). Pehle f64 tha: Day 19 par HNSW build bahut dheema nikla.
+//! Accumulation f32 mein. Kernels (AVX2 / AVX-512 / NEON / portable) `simd.rs` mein, CPU dekh kar chune jaate hain.
 
 use crate::error::{ModelError, Result};
 use crate::schema::Metric;
+use crate::simd::{self, Kernels, Kind};
 
-// 8 alag accumulators: compiler inhe SIMD lanes mein badal deta hai (ek hi accumulator hone par har add pichhle par
-// nirbhar hota hai, vectorize nahi hota). f64 se f32 par aane se HNSW build ~kai guna tez hua (Day 19 naap).
+// (dot, |a|^2, |b|^2) ek hi pass mein: SIMD kernel na ho to cosine isi se (teen alag pass se tez).
 const LANES: usize = 8;
 
-fn sum_sq_diff(a: &[f32], b: &[f32]) -> f32 {
-    let n = a.len().min(b.len());
-    let (a, b) = (&a[..n], &b[..n]);
-    let (ca, ta) = a.as_chunks::<LANES>();
-    let (cb, tb) = b.as_chunks::<LANES>();
-    let mut acc = [0f32; LANES];
-    for (x, y) in ca.iter().zip(cb) {
-        for i in 0..LANES {
-            let d = x[i] - y[i];
-            acc[i] += d * d;
-        }
-    }
-    let mut sum: f32 = acc.iter().sum();
-    for (x, y) in ta.iter().zip(tb) {
-        let d = x - y;
-        sum += d * d;
-    }
-    sum
-}
-
-// (dot, |a|^2, |b|^2) ek hi pass mein.
 fn dot_norms(a: &[f32], b: &[f32]) -> (f32, f32, f32) {
     let n = a.len().min(b.len());
     let (a, b) = (&a[..n], &b[..n]);
@@ -60,22 +39,29 @@ fn dot_norms(a: &[f32], b: &[f32]) -> (f32, f32, f32) {
     (d, p, q)
 }
 
-/// `a` aur `b` ke beech distance. Dono ki length barabar honi chahiye (caller check karta hai; warna chhota wala).
-pub fn distance(metric: Metric, a: &[f32], b: &[f32]) -> f32 {
-    match metric {
-        Metric::L2 => sum_sq_diff(a, b).sqrt(),
-        Metric::Dot => -dot_norms(a, b).0,
-        Metric::Cosine => {
-            let (dot, na, nb) = dot_norms(a, b);
-            if na == 0.0 || nb == 0.0 {
-                return 1.0;
-            }
-            // Rounding se cos ke [-1, 1] se bahar jaane se bachao.
-            1.0 - (dot / (na.sqrt() * nb.sqrt())).clamp(-1.0, 1.0)
-        }
+// Bina normalize kiye vectors ka cosine distance, diye hue kernel se.
+pub(crate) fn score_cosine(k: &Kernels, a: &[f32], b: &[f32]) -> f32 {
+    let (dot, na, nb) = if k.kind == Kind::Portable {
+        dot_norms(a, b)
+    } else {
+        ((k.dot)(a, b), (k.dot)(a, a), (k.dot)(b, b))
+    };
+    if na == 0.0 || nb == 0.0 {
+        return 1.0;
     }
+    // Rounding se cos ke [-1, 1] se bahar jaane se bachao.
+    1.0 - (dot / (na.sqrt() * nb.sqrt())).clamp(-1.0, 1.0)
 }
 
+/// `a` aur `b` ke beech distance. Dono ki length barabar honi chahiye (caller check karta hai; warna chhota wala).
+pub fn distance(metric: Metric, a: &[f32], b: &[f32]) -> f32 {
+    let k = simd::detect();
+    match metric {
+        Metric::L2 => (k.l2sq)(a, b).sqrt(),
+        Metric::Dot => -(k.dot)(a, b),
+        Metric::Cosine => score_cosine(k, a, b),
+    }
+}
 /// Vector ko storage bytes mein (f32 little-endian, koi header nahi: length = bytes / 4).
 pub fn encode_vector(v: &[f32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(v.len() * 4);

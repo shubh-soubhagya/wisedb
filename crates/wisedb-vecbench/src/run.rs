@@ -150,6 +150,49 @@ pub fn measure(
     p
 }
 
+/// CSV ki ek line ([`HEADER`] ke kram mein).
+#[allow(clippy::too_many_arguments)]
+pub fn csv_line(
+    cfg: &Config,
+    variant: &str,
+    (m, efc, ef): (usize, usize, usize),
+    base: &Matrix,
+    queries: usize,
+    p: &Point,
+    build_s: f64,
+    bytes_per_vec: usize,
+) -> String {
+    format!(
+        "{variant},{m},{efc},{ef},{},{},{queries},{:.4},{:.4},{:.4},{:.0},{:.0},{},{:.1},{:.1},{:.0},{:.0},{:.0},{build_s:.1},{bytes_per_vec},{}",
+        base.len(),
+        base.dim,
+        p.recall1,
+        p.recall10,
+        p.recall100,
+        p.qps_1t,
+        p.qps_mt,
+        cfg.threads,
+        p.p50_us,
+        p.p99_us,
+        p.dist,
+        p.visited,
+        p.heap,
+        peak_rss_bytes() / (1 << 20),
+    )
+}
+
+/// Kai runs ke points: QPS aur latency ka median; recall / counters pehle run ke (deterministic).
+pub fn median_points(points: &[Point]) -> Point {
+    let pick = |f: fn(&Point) -> f64| median(points.iter().map(f).collect());
+    Point {
+        qps_1t: pick(|p| p.qps_1t),
+        qps_mt: pick(|p| p.qps_mt),
+        p50_us: pick(|p| p.p50_us),
+        p99_us: pick(|p| p.p99_us),
+        ..points.first().copied().unwrap_or_default()
+    }
+}
+
 /// Poora sweep. Har (variant, params) ki CSV `out/<dataset>/<variant>/M<m>_efc<efc>.csv` mein.
 pub fn sweep(cfg: &Config, base: &Matrix, queries: &Matrix, gt: &[Vec<u32>]) -> io::Result<()> {
     let pool = rayon::ThreadPoolBuilder::new()
@@ -206,24 +249,15 @@ pub fn sweep(cfg: &Config, base: &Matrix, queries: &Matrix, gt: &[Vec<u32>]) -> 
                 };
                 for &ef in efs {
                     let p = measure(index.as_ref(), queries, gt, nq, ef, cfg, &pool);
-                    let line = format!(
-                        "{variant},{m},{efc},{ef},{},{},{},{:.4},{:.4},{:.4},{:.0},{:.0},{},{:.1},{:.1},{:.0},{:.0},{:.0},{build_s:.1},{},{}",
-                        base.len(),
-                        base.dim,
+                    let line = csv_line(
+                        cfg,
+                        variant,
+                        (m, efc, ef),
+                        base,
                         nq.min(queries.len()),
-                        p.recall1,
-                        p.recall10,
-                        p.recall100,
-                        p.qps_1t,
-                        p.qps_mt,
-                        cfg.threads,
-                        p.p50_us,
-                        p.p99_us,
-                        p.dist,
-                        p.visited,
-                        p.heap,
+                        &p,
+                        build_s,
                         index.memory_bytes() / base.len().max(1),
-                        peak_rss_bytes() / (1 << 20),
                     );
                     writeln!(file, "{line}")?;
                     file.flush()?;

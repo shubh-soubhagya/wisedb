@@ -14,13 +14,20 @@
 //! - Randomness **seeded** (splitmix64): same seed + same inserts = same graph; tests reproducible.
 //! - Mutation `&mut self`, search `&self`: concurrency ka locking upar ka layer sambhalega.
 
+//!
+//! # Speed (Day 59)
+//! Memory layout `hnsw_store.rs` mein, distance kernels `simd.rs` mein. Har optimization [`HnswOptions`] ka ek flag hai,
+//! taaki A/B naapa ja sake (nateeje `docs/vector-research.md`).
+
+use std::cell::Cell;
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BinaryHeap, HashMap};
 
 use crate::error::{ModelError, Result};
+use crate::hnsw_store::{Links, Vectors};
 use crate::schema::Metric;
-use crate::vector::{distance, is_finite};
-
+use crate::simd::{self, Kernels, Kind};
+use crate::vector::{distance, is_finite, score_cosine};
 /// Graph ke parameters.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HnswParams {
@@ -92,19 +99,189 @@ impl Rng {
     }
 }
 
+/// Day 59 ke speed flags. Default = jo naap mein jeete; [`HnswOptions::legacy`] = Day 58 wala purana raasta.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HnswOptions {
+    /// Saare vectors ek 64-byte aligned buffer mein.
+    pub flat_vectors: bool,
+    /// Layer-0 neighbours pakke slots wale ek `Vec<u32>` mein.
+    pub flat_links: bool,
+    /// Thread-local visited list (epoch) aur heaps dobara use: search mein sirf jawab ka allocation.
+    pub visited_pool: bool,
+    /// CPU ka sabse tez distance kernel (AVX2 / AVX-512 / NEON); `false` = portable.
+    pub simd: bool,
+    /// Cosine: insert aur query par normalize, phir sirf dot.
+    pub normalize_cosine: bool,
+    /// Agle padosiyon ke vectors pehle se cache mein mangwao.
+    pub prefetch: bool,
+    /// `ef <= 64` par results ke liye `BinaryHeap` ki jagah sorted array.
+    pub sorted_queue: bool,
+    /// Vectors half precision (f16) mein rakho (memory aadhi, thoda recall kam). Cargo feature `vec-f16` chahiye.
+    pub f16: bool,
+}
+
+impl Default for HnswOptions {
+    fn default() -> Self {
+        Self {
+            flat_vectors: true,
+            flat_links: true,
+            visited_pool: true,
+            simd: true,
+            normalize_cosine: true,
+            prefetch: true,
+            sorted_queue: false,
+            f16: false,
+        }
+    }
+}
+
+impl HnswOptions {
+    /// Saare flags band: Day 58 wala behaviour (benchmark ka "pehle").
+    pub fn legacy() -> Self {
+        Self {
+            flat_vectors: false,
+            flat_links: false,
+            visited_pool: false,
+            simd: false,
+            normalize_cosine: false,
+            prefetch: false,
+            sorted_queue: false,
+            f16: false,
+        }
+    }
+}
+
+// Sorted-array results sirf itne tak ke `ef` par.
+const SORTED_MAX_EF: usize = 64;
+// Prefetch: abhi wale se itne aage ke padosi ka vector mangwao.
+const PREFETCH_AHEAD: usize = 3;
+
+// Ek search ki "kaapi": buffers jo har query par dobara use hote hain.
+#[derive(Default)]
+struct Scratch {
+    // Visited: node `n` dekha gaya agar `stamp[n] == epoch`. Nayi search = epoch + 1, poora array saaf nahi karna.
+    stamp: Vec<u16>,
+    epoch: u16,
+    // Purana raasta: har search par naya bitset.
+    bits: Vec<u64>,
+    cands: BinaryHeap<Reverse<Cand>>, // sabse nazdeek pehle
+    heap: BinaryHeap<Cand>,           // results: sabse door upar
+    sorted: Vec<Cand>,                // results: ascending (small ef)
+    todo: Vec<u32>,                   // is expansion ke naye padosi
+    found: Vec<Cand>,                 // search_layer ka jawab (ascending)
+    query: Vec<f32>,                  // normalize kiya hua query
+    decode: Vec<f32>,                 // f16 -> f32
+}
+
+impl Scratch {
+    // Nayi layer-search: `n` nodes ke liye visited khaali.
+    fn begin(&mut self, n: usize, pooled: bool) {
+        if pooled {
+            if self.stamp.len() < n {
+                self.stamp.resize(n, 0);
+            }
+            self.epoch = self.epoch.wrapping_add(1);
+            if self.epoch == 0 {
+                // u16 ghoom gaya: purane stamps naye epoch jaise dikh sakte hain, isliye ek baar saaf.
+                self.stamp.fill(0);
+                self.epoch = 1;
+            }
+        } else {
+            self.bits = vec![0u64; n.div_ceil(64)];
+        }
+    }
+
+    // Node ko dekha mark karo; pehle se dekha tha to `true`.
+    #[inline]
+    fn seen(&mut self, n: u32, pooled: bool) -> bool {
+        if pooled {
+            let s = &mut self.stamp[n as usize];
+            let was = *s == self.epoch;
+            *s = self.epoch;
+            was
+        } else {
+            let (w, b) = (n as usize / 64, n % 64);
+            let was = self.bits[w] >> b & 1 == 1;
+            self.bits[w] |= 1 << b;
+            was
+        }
+    }
+}
+
+thread_local! {
+    // Har thread ki apni kaapi: lock nahi, aur sab `Hnsw` isi ko share karte hain.
+    static SCRATCH: Cell<Option<Box<Scratch>>> = const { Cell::new(None) };
+}
+
+// `take`/`set`: `f` ke andar dobara search ho (filter closure se) to use nayi kaapi milti hai, panic nahi.
+fn with_scratch<T>(pooled: bool, f: impl FnOnce(&mut Scratch) -> T) -> T {
+    let mut s = if pooled {
+        SCRATCH.with(Cell::take).unwrap_or_default()
+    } else {
+        Box::default()
+    };
+    let out = f(&mut s);
+    if pooled {
+        SCRATCH.with(|c| c.set(Some(s)));
+    }
+    out
+}
+
+// Beam ke results: sabse achhe `ef` candidates.
+struct Results<'a> {
+    heap: &'a mut BinaryHeap<Cand>,
+    sorted: &'a mut Vec<Cand>,
+    use_sorted: bool,
+    ef: usize,
+}
+
+impl Results<'_> {
+    fn len(&self) -> usize {
+        if self.use_sorted {
+            self.sorted.len()
+        } else {
+            self.heap.len()
+        }
+    }
+
+    fn worst(&self) -> Option<Cand> {
+        if self.use_sorted {
+            self.sorted.last().copied()
+        } else {
+            self.heap.peek().copied()
+        }
+    }
+
+    // Jodo; `ef` se zyada ho to sabse door wala bahar.
+    fn push(&mut self, c: Cand) {
+        if self.use_sorted {
+            let at = self.sorted.partition_point(|x| *x < c);
+            self.sorted.insert(at, c);
+            self.sorted.truncate(self.ef);
+        } else {
+            self.heap.push(c);
+            if self.heap.len() > self.ef {
+                self.heap.pop();
+            }
+        }
+    }
+}
+
 /// Approximate nearest-neighbour graph.
 #[derive(Debug)]
 pub struct Hnsw {
     params: HnswParams,
+    options: HnswOptions,
     metric: Metric,
     dim: usize,
+    kernels: &'static Kernels,
     // Node `i` ka sab kuch: external id, vector, soft-delete flag, aur har layer ke neighbours.
     ids: Vec<u64>,
-    vectors: Vec<Vec<f32>>,
+    vectors: Vectors,
     deleted: Vec<bool>,
-    neighbours: Vec<Vec<Vec<u32>>>, // neighbours[node][layer]
-    by_id: HashMap<u64, u32>,       // external id -> abhi ka (live) node
-    entry: Option<(u32, usize)>,    // (node, top layer)
+    links: Links,
+    by_id: HashMap<u64, u32>,    // external id -> abhi ka (live) node
+    entry: Option<(u32, usize)>, // (node, top layer)
     live: usize,
     rng_state: u64,
     // Graph ki RAM ka andaaza, har insert par badhta hai (soft delete se ghat-ta nahi: node RAM mein rehta hai).
@@ -114,20 +291,48 @@ pub struct Hnsw {
 impl Hnsw {
     /// Khaali graph. `m >= 2`, `ef_construction >= m`, `dim >= 1` chahiye.
     pub fn new(dim: usize, metric: Metric, params: HnswParams) -> Result<Self> {
+        Self::with_options(dim, metric, params, HnswOptions::default())
+    }
+
+    /// [`Self::new`], apne speed flags ke saath.
+    pub fn with_options(
+        dim: usize,
+        metric: Metric,
+        params: HnswParams,
+        options: HnswOptions,
+    ) -> Result<Self> {
         if dim == 0 || params.m < 2 || params.ef_construction < params.m {
             return Err(ModelError::InvalidSchema(
                 "hnsw params: dim>=1, m>=2, ef_construction>=m".into(),
             ));
         }
+        #[allow(unused_mut)] // feature ke bina badalta nahi
+        let mut vectors = Vectors::new(options.flat_vectors, dim);
+        if options.f16 {
+            #[cfg(feature = "vec-f16")]
+            {
+                vectors = Vectors::F16(Vec::new(), dim);
+            }
+            #[cfg(not(feature = "vec-f16"))]
+            return Err(ModelError::InvalidSchema(
+                "f16 storage ke liye cargo feature `vec-f16` chahiye".into(),
+            ));
+        }
+        let kernels = match simd::kernels(Kind::Portable) {
+            Some(k) if !options.simd => k,
+            _ => simd::detect(),
+        };
         Ok(Self {
             rng_state: params.seed,
+            links: Links::new(options.flat_links, params.m * 2),
             params,
+            options,
             metric,
             dim,
+            kernels,
             ids: Vec::new(),
-            vectors: Vec::new(),
+            vectors,
             deleted: Vec::new(),
-            neighbours: Vec::new(),
             by_id: HashMap::new(),
             entry: None,
             live: 0,
@@ -148,6 +353,11 @@ impl Hnsw {
     /// Graph RAM mein lagbhag kitne bytes leta hai (soft-deleted nodes samet).
     pub fn memory_bytes(&self) -> usize {
         self.bytes
+    }
+
+    /// Kaunsa distance kernel chal raha hai.
+    pub fn kernel(&self) -> Kind {
+        self.kernels.kind
     }
 
     /// Is id ka live vector hai?
@@ -171,26 +381,70 @@ impl Hnsw {
         ((-u.ln() * ml).floor() as usize).min(32)
     }
 
-    fn dist_to(&self, q: &[f32], n: u32) -> f32 {
-        distance(self.metric, q, &self.vectors[n as usize])
+    // Cosine ko dot bana sakte hain?
+    fn normalizes(&self) -> bool {
+        self.metric == Metric::Cosine && self.options.normalize_cosine
     }
 
-    fn dist_nodes(&self, a: u32, b: u32) -> f32 {
-        distance(
-            self.metric,
-            &self.vectors[a as usize],
-            &self.vectors[b as usize],
-        )
+    // Andar ka score (chhota = nazdeek). L2 yahan squared hai: order wahi, sqrt bahar jaate waqt.
+    #[inline]
+    fn score(&self, a: &[f32], b: &[f32]) -> f32 {
+        match self.metric {
+            Metric::L2 => (self.kernels.l2sq)(a, b),
+            Metric::Dot => -(self.kernels.dot)(a, b),
+            // Dono unit length: cos = dot. Zero vector ka dot 0, to distance 1.0 (purana niyam).
+            Metric::Cosine if self.options.normalize_cosine => {
+                1.0 - (self.kernels.dot)(a, b).clamp(-1.0, 1.0)
+            }
+            Metric::Cosine => score_cosine(self.kernels, a, b),
+        }
+    }
+
+    // Query / naya vector -> andar wala roop: (cosine ho to) unit length.
+    fn prepare(&self, v: &[f32], out: &mut Vec<f32>) {
+        out.clear();
+        out.extend_from_slice(v);
+        if self.normalizes() {
+            let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            if norm > 0.0 {
+                out.iter_mut().for_each(|x| *x /= norm);
+            }
+        }
+    }
+
+    // Query se node `n` ka score.
+    #[inline]
+    fn score_to(&self, q: &[f32], n: u32, decode: &mut Vec<f32>) -> f32 {
+        self.score(q, self.vectors.get(n, decode))
+    }
+
+    fn score_nodes(&self, a: u32, b: u32) -> f32 {
+        match (self.vectors.slice(a), self.vectors.slice(b)) {
+            (Some(x), Some(y)) => self.score(x, y),
+            // f16: dono ko pehle f32 banao (sirf build ke waqt, allocation chalega).
+            _ => {
+                let (mut x, mut y) = (Vec::new(), Vec::new());
+                let x = self.vectors.get(a, &mut x);
+                self.score(x, self.vectors.get(b, &mut y))
+            }
+        }
     }
 
     // Layer `layer` par greedy: jab tak koi closer neighbour mile, wahan jao.
-    fn greedy(&self, q: &[f32], mut cur: Cand, layer: usize, st: &mut SearchStats) -> Cand {
+    fn greedy(
+        &self,
+        q: &[f32],
+        mut cur: Cand,
+        layer: usize,
+        st: &mut SearchStats,
+        decode: &mut Vec<f32>,
+    ) -> Cand {
         loop {
             let mut best = cur;
-            for &nb in &self.neighbours[cur.n as usize][layer] {
+            for &nb in self.links.get(cur.n, layer) {
                 st.distance_computations += 1; // har padosi ka ek distance
                 let c = Cand {
-                    d: self.dist_to(q, nb),
+                    d: self.score_to(q, nb, decode),
                     n: nb,
                 };
                 if c < best {
@@ -204,7 +458,9 @@ impl Hnsw {
         }
     }
 
-    // Layer par beam search. `accept` batata hai ki node nateeje mein ginna hai ya nahi (traverse sab hote hain).
+    // Layer par beam search; jawab `sc.found` mein (ascending). `accept` batata hai ki node nateeje mein ginna hai ya
+    // nahi (traverse sab hote hain).
+    #[allow(clippy::too_many_arguments)]
     fn search_layer(
         &self,
         q: &[f32],
@@ -213,59 +469,93 @@ impl Hnsw {
         layer: usize,
         accept: &dyn Fn(u32) -> bool,
         st: &mut SearchStats,
-    ) -> Vec<Cand> {
-        let mut visited = vec![0u64; self.ids.len().div_ceil(64)];
-        let mut seen = |n: u32| -> bool {
-            let (w, b) = (n as usize / 64, n % 64);
-            let was = visited[w] >> b & 1 == 1;
-            visited[w] |= 1 << b;
-            was
+        sc: &mut Scratch,
+    ) {
+        let pooled = self.options.visited_pool;
+        sc.begin(self.ids.len(), pooled);
+        // Buffers scratch se nikalte hain (borrow alag rahe), kaam ke baad wapas rakhte hain.
+        let mut cands = std::mem::take(&mut sc.cands);
+        let mut heap = std::mem::take(&mut sc.heap);
+        let mut sorted = std::mem::take(&mut sc.sorted);
+        let mut todo = std::mem::take(&mut sc.todo);
+        let mut decode = std::mem::take(&mut sc.decode);
+        cands.clear();
+        heap.clear();
+        sorted.clear();
+        let mut results = Results {
+            heap: &mut heap,
+            sorted: &mut sorted,
+            use_sorted: self.options.sorted_queue && ef <= SORTED_MAX_EF,
+            ef,
         };
-        let mut cands: BinaryHeap<Reverse<Cand>> = BinaryHeap::new(); // sabse nazdeek pehle
-        let mut results: BinaryHeap<Cand> = BinaryHeap::new(); // sabse door upar
         for &ep in eps {
-            if !seen(ep.n) {
+            if !sc.seen(ep.n, pooled) {
                 st.nodes_visited += 1;
                 st.heap_ops += 1; // candidate push
                 cands.push(Reverse(ep));
                 if accept(ep.n) {
                     results.push(ep);
-                    if results.len() > ef {
-                        results.pop();
-                    }
                 }
             }
         }
         while let Some(Reverse(c)) = cands.pop() {
             st.heap_ops += 1; // candidate pop
-            if results.len() >= ef && results.peek().is_some_and(|worst| c > *worst) {
+            if results.len() >= ef && results.worst().is_some_and(|worst| c > worst) {
                 break; // baaki sab candidates results ke sabse door se bhi door hain
             }
-            for &nb in &self.neighbours[c.n as usize][layer] {
-                if seen(nb) {
-                    continue;
+            // Pehle sirf naye padosi chhaanto, taaki prefetch unhi ka ho jinka distance nikalna hai.
+            todo.clear();
+            for &nb in self.links.get(c.n, layer) {
+                if !sc.seen(nb, pooled) {
+                    todo.push(nb);
+                }
+            }
+            if self.options.prefetch {
+                for &nb in todo.iter().take(PREFETCH_AHEAD) {
+                    self.vectors.prefetch(nb);
+                }
+            }
+            for (i, &nb) in todo.iter().enumerate() {
+                if self.options.prefetch {
+                    if let Some(&ahead) = todo.get(i + PREFETCH_AHEAD) {
+                        self.vectors.prefetch(ahead);
+                    }
                 }
                 st.nodes_visited += 1;
                 st.distance_computations += 1;
                 let cand = Cand {
-                    d: self.dist_to(q, nb),
+                    d: self.score_to(q, nb, &mut decode),
                     n: nb,
                 };
                 let full = results.len() >= ef;
-                if !full || results.peek().is_some_and(|worst| cand < *worst) {
+                if !full || results.worst().is_some_and(|worst| cand < worst) {
                     st.heap_ops += 1;
                     cands.push(Reverse(cand));
                     if accept(nb) {
                         st.heap_ops += 1;
                         results.push(cand);
-                        if results.len() > ef {
-                            results.pop();
-                        }
                     }
                 }
             }
+            // Agla expansion shayad yahi hoga: uski neighbour list abhi se mangwa lo.
+            if self.options.prefetch && layer == 0 {
+                if let Some(Reverse(next)) = cands.peek() {
+                    self.links.prefetch(next.n);
+                }
+            }
         }
-        results.into_sorted_vec()
+        sc.found.clear();
+        if results.use_sorted {
+            sc.found.extend_from_slice(results.sorted);
+        } else {
+            sc.found.extend(results.heap.drain());
+            sc.found.sort_unstable(); // `Cand` ka order total hai, to unstable bhi deterministic
+        }
+        sc.cands = cands;
+        sc.heap = heap;
+        sc.sorted = sorted;
+        sc.todo = todo;
+        sc.decode = decode;
     }
 
     // Heuristic (paper ka Algorithm 4): candidate tabhi lo jab wo query ke, pehle chune hue sabhi se zyada nazdeek ho.
@@ -278,7 +568,7 @@ impl Hnsw {
             if chosen.len() >= m {
                 break;
             }
-            if chosen.iter().all(|s| self.dist_nodes(c.n, s.n) > c.d) {
+            if chosen.iter().all(|s| self.score_nodes(c.n, s.n) > c.d) {
                 chosen.push(c);
             } else {
                 pruned.push(c);
@@ -316,16 +606,16 @@ impl Hnsw {
         let level = self.random_level();
         let idx = u32::try_from(self.ids.len())
             .map_err(|_| ModelError::InvalidSchema("hnsw: 2^32 nodes se zyada".into()))?;
-        // Node ka andaaza: vector, har layer ki neighbour list (layer 0 par 2m, upar m), aur maps/flags ka overhead.
-        let m = self.params.m;
-        self.bytes += vector.len() * std::mem::size_of::<f32>()
-            + (2 * m + level * m) * std::mem::size_of::<u32>()
-            + (level + 1) * std::mem::size_of::<Vec<u32>>()
-            + 64;
+        let mut q = Vec::new();
+        self.prepare(&vector, &mut q);
+        // Node ka andaaza: vector, neighbour lists, aur maps/flags ka overhead.
+        self.bytes += self.vectors.bytes_per_node(self.dim)
+            + self.links.bytes_per_node(level, self.params.m)
+            + 40;
         self.ids.push(id);
-        self.vectors.push(vector);
+        self.vectors.push(&q);
         self.deleted.push(false);
-        self.neighbours.push(vec![Vec::new(); level + 1]);
+        self.links.push_node(level);
         self.by_id.insert(id, idx);
         self.live += 1;
 
@@ -333,60 +623,68 @@ impl Hnsw {
             self.entry = Some((idx, level));
             return Ok(());
         };
-        let q = self.vectors[idx as usize].clone();
-        // Upar ki layers (jahan naya node nahi hai): sirf greedy.
-        let mut cur = Cand {
-            d: self.dist_to(&q, entry),
-            n: entry,
-        };
-        let mut st = SearchStats::default(); // insert ke counters koi nahi padhta
-        for layer in ((level + 1)..=top).rev() {
-            cur = self.greedy(&q, cur, layer, &mut st);
-        }
-        // Jahan naya node hai: beam search + link.
-        let mut eps = vec![cur];
-        for layer in (0..=level.min(top)).rev() {
-            // Naye node ko apne aap se na milao.
-            let found = self.search_layer(
-                &q,
-                &eps,
-                self.params.ef_construction,
-                layer,
-                &|n| n != idx,
-                &mut st,
-            );
-            let chosen = self.select(&found, self.params.m);
-            self.neighbours[idx as usize][layer] = chosen.iter().map(|c| c.n).collect();
-            for c in &chosen {
-                self.link_back(c.n, idx, layer);
-            }
-            eps = found;
-        }
+        with_scratch(self.options.visited_pool, |sc| {
+            self.connect(idx, level, &q, (entry, top), sc);
+        });
         if level > top {
             self.entry = Some((idx, level));
         }
         Ok(())
     }
 
+    // Naye node `idx` ko graph mein jodo.
+    fn connect(
+        &mut self,
+        idx: u32,
+        level: usize,
+        q: &[f32],
+        (entry, top): (u32, usize),
+        sc: &mut Scratch,
+    ) {
+        let mut st = SearchStats::default(); // insert ke counters koi nahi padhta
+                                             // Upar ki layers (jahan naya node nahi hai): sirf greedy.
+        let mut cur = Cand {
+            d: self.score_to(q, entry, &mut sc.decode),
+            n: entry,
+        };
+        for layer in ((level + 1)..=top).rev() {
+            cur = self.greedy(q, cur, layer, &mut st, &mut sc.decode);
+        }
+        // Jahan naya node hai: beam search + link.
+        let mut eps = vec![cur];
+        for layer in (0..=level.min(top)).rev() {
+            // Naye node ko apne aap se na milao.
+            let ef = self.params.ef_construction;
+            self.search_layer(q, &eps, ef, layer, &|n| n != idx, &mut st, sc);
+            std::mem::swap(&mut eps, &mut sc.found);
+            let chosen = self.select(&eps, self.params.m);
+            let list: Vec<u32> = chosen.iter().map(|c| c.n).collect();
+            self.links.set(idx, layer, &list);
+            for c in &chosen {
+                self.link_back(c.n, idx, layer);
+            }
+        }
+    }
+
     // `from` ki layer-list mein `to` jodo; list `max_links` se bade ho jaye to heuristic se chhota karo.
     fn link_back(&mut self, from: u32, to: u32, layer: usize) {
         let max = self.max_links(layer);
-        if self.neighbours[from as usize][layer].contains(&to) {
+        if self.links.get(from, layer).contains(&to) || self.links.push(from, layer, to, max) {
             return;
         }
-        self.neighbours[from as usize][layer].push(to);
-        if self.neighbours[from as usize][layer].len() > max {
-            let mut sorted: Vec<Cand> = self.neighbours[from as usize][layer]
-                .iter()
-                .map(|&n| Cand {
-                    d: self.dist_nodes(from, n),
-                    n,
-                })
-                .collect();
-            sorted.sort();
-            let kept = self.select(&sorted, max);
-            self.neighbours[from as usize][layer] = kept.iter().map(|c| c.n).collect();
-        }
+        let mut sorted: Vec<Cand> = self
+            .links
+            .get(from, layer)
+            .iter()
+            .chain([&to])
+            .map(|&n| Cand {
+                d: self.score_nodes(from, n),
+                n,
+            })
+            .collect();
+        sorted.sort();
+        let kept: Vec<u32> = self.select(&sorted, max).iter().map(|c| c.n).collect();
+        self.links.set(from, layer, &kept);
     }
 
     /// Soft delete: nateejon se hatao (graph mein raaste ke liye rehta hai). Tha to `true`.
@@ -431,52 +729,99 @@ impl Hnsw {
         if k == 0 || self.live == 0 {
             return Ok(Vec::new());
         }
-        let mut cur = Cand {
-            d: self.dist_to(query, entry),
-            n: entry,
-        };
-        st.distance_computations += 1; // entry point ka distance
-        for layer in (1..=top).rev() {
-            cur = self.greedy(query, cur, layer, st);
-        }
         let accept =
             |n: u32| !self.deleted[n as usize] && filter.is_none_or(|f| f(self.ids[n as usize]));
-        let found = self.search_layer(query, &[cur], ef.max(k), 0, &accept, st);
-        let mut out: Vec<(u64, f32)> = found
-            .into_iter()
-            .map(|c| (self.ids[c.n as usize], c.d))
-            .collect();
-        out.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
-        out.truncate(k);
+        Ok(with_scratch(self.options.visited_pool, |sc| {
+            let mut q = std::mem::take(&mut sc.query);
+            self.prepare(query, &mut q);
+            let mut cur = Cand {
+                d: self.score_to(&q, entry, &mut sc.decode),
+                n: entry,
+            };
+            st.distance_computations += 1; // entry point ka distance
+            for layer in (1..=top).rev() {
+                cur = self.greedy(&q, cur, layer, st, &mut sc.decode);
+            }
+            self.search_layer(&q, &[cur], ef.max(k), 0, &accept, st, sc);
+            sc.query = q;
+            // Jawab ka yahi ek allocation.
+            let mut out: Vec<(u64, f32)> = Vec::with_capacity(sc.found.len());
+            out.extend(sc.found.iter().map(|c| {
+                let d = if self.metric == Metric::L2 {
+                    c.d.sqrt()
+                } else {
+                    c.d
+                };
+                (self.ids[c.n as usize], d)
+            }));
+            out.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+            out.truncate(k);
+            out
+        }))
+    }
+
+    /// **Wahi graph**, doosre speed flags / layout ke saath (A/B naapne ke liye: build dobara nahi). Stored vectors se
+    /// banta hai, isliye normalize ho chuke graph se bina-normalize wala nahi ban sakta.
+    pub fn relayout(&self, options: HnswOptions) -> Result<Self> {
+        if self.normalizes() && !options.normalize_cosine {
+            return Err(ModelError::InvalidSchema(
+                "normalize hue vectors se asli vectors wapas nahi bante".into(),
+            ));
+        }
+        let mut out = Self::with_options(self.dim, self.metric, self.params, options)?;
+        let (mut decode, mut v) = (Vec::new(), Vec::new());
+        for n in 0..self.ids.len() as u32 {
+            out.prepare(self.vectors.get(n, &mut decode), &mut v);
+            out.vectors.push(&v);
+            let level = self.links.level(n);
+            out.links.push_node(level);
+            out.bytes += out.vectors.bytes_per_node(out.dim)
+                + out.links.bytes_per_node(level, out.params.m)
+                + 40;
+        }
+        // Lists tab jab saare nodes maujood hon.
+        for n in 0..self.ids.len() as u32 {
+            for l in 0..=self.links.level(n) {
+                out.links.set(n, l, self.links.get(n, l));
+            }
+        }
+        out.ids = self.ids.clone();
+        out.deleted = self.deleted.clone();
+        out.by_id = self.by_id.clone();
+        out.entry = self.entry;
+        out.live = self.live;
+        out.rng_state = self.rng_state;
         Ok(out)
     }
 
     /// Testing: graph ke niyam (link valid, layer ke andar, degree limit, self-link nahi).
     #[doc(hidden)]
     pub fn check_invariants(&self) -> std::result::Result<(), String> {
-        for (i, layers) in self.neighbours.iter().enumerate() {
-            for (l, list) in layers.iter().enumerate() {
+        let count = self.links.len();
+        if count != self.ids.len() {
+            return Err(format!("links {count} nodes ke, ids {}", self.ids.len()));
+        }
+        let mut highest = 0;
+        for i in 0..count as u32 {
+            highest = highest.max(self.links.level(i));
+            for l in 0..=self.links.level(i) {
+                let list = self.links.get(i, l);
                 if list.len() > self.max_links(l) {
                     return Err(format!("node {i} layer {l}: {} links > max", list.len()));
                 }
                 for &n in list {
-                    if n as usize == i {
+                    if n == i {
                         return Err(format!("node {i}: self-link"));
                     }
-                    if self
-                        .neighbours
-                        .get(n as usize)
-                        .is_none_or(|nl| nl.len() <= l)
-                    {
+                    if n as usize >= count || self.links.level(n) < l {
                         return Err(format!("node {i} layer {l}: link {n} us layer mein nahi"));
                     }
                 }
             }
         }
         match self.entry {
-            Some((e, top)) if self.neighbours[e as usize].len() == top + 1 => {
-                let max = self.neighbours.iter().map(Vec::len).max().unwrap_or(0);
-                if max == top + 1 {
+            Some((e, top)) if self.links.level(e) == top => {
+                if highest == top {
                     Ok(())
                 } else {
                     Err("entry sabse oonche layer par nahi".into())
@@ -487,7 +832,6 @@ impl Hnsw {
         }
     }
 }
-
 /// Exact (brute-force) index: HNSW ki recall naapne ka ground truth, aur chhote filtered sets ke liye.
 #[derive(Debug)]
 pub struct FlatIndex {
