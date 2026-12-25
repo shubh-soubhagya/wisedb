@@ -35,9 +35,12 @@ fn run(name: &str, strategy: CompactionStrategy, writes: u64, keys: u64) {
     let mut rng = Rng(0x5EED);
 
     let started = Instant::now();
+    // Kaunsi keys sach mein likhi gayin: space amp inke data ke muqable naapna hai.
+    let mut live = vec![false; keys as usize];
     for _ in 0..writes {
-        db.put(key(rng.next_u64() % keys), value.clone())
-            .expect("put");
+        let n = rng.next_u64() % keys;
+        live[n as usize] = true;
+        db.put(key(n), value.clone()).expect("put");
     }
     db.flush().expect("flush");
     let write_secs = started.elapsed().as_secs_f64();
@@ -52,11 +55,16 @@ fn run(name: &str, strategy: CompactionStrategy, writes: u64, keys: u64) {
     let stats = db.family_stats();
     let family = &stats[1];
     let files: usize = family.level_table_ids.iter().map(Vec::len).sum();
+    // Space amp = disk par saari SSTables / zinda key+value bytes. Teeno strategies par ek hi paimana
+    // (`FamilyStats::space_amp` sirf andaaza hai).
+    let live_keys = live.iter().filter(|&&l| l).count() as u64;
+    let live_bytes = live_keys * (key(0).len() + value.len()) as u64;
+    let space_amp = family.level_bytes.iter().sum::<u64>() as f64 / live_bytes.max(1) as f64;
     println!(
         "{name:12} writes/s {:>10.0}  write-amp {:>5.2}  space-amp {:>5.2}  files {files:>4}  get us {read_micros:>7.2}",
         writes as f64 / write_secs,
         family.write_amp(),
-        family.space_amp(),
+        space_amp,
     );
 }
 

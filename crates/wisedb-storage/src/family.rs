@@ -104,6 +104,12 @@ impl FamilyStats {
     }
 }
 
+// Leveled family mein space amp ka base = sabse **bhaari** level. Sabse gehri level lena galat tha: nayi bani level mein
+// pehli chhoti file aate hi ratio 10x+ dikhta tha, jabki data utna phoola nahi hota.
+pub(crate) fn leveled_base_bytes(level_bytes: &[u64]) -> u64 {
+    level_bytes.iter().copied().max().unwrap_or(0)
+}
+
 // `prefix` se shuru hone wali saari keys ke baad ki sabse chhoti key (`None` = koi upper bound nahi).
 pub(crate) fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
     let mut end = prefix.to_vec();
@@ -175,6 +181,14 @@ impl Routes {
 
 #[cfg(test)]
 mod tests {
+
+    // Abhi-abhi bani chhoti bottom level space amp ka base nahi banti.
+    #[test]
+    fn a_new_small_bottom_level_is_not_the_space_amp_base() {
+        assert_eq!(super::leveled_base_bytes(&[10, 63, 8, 0]), 63);
+        assert_eq!(super::leveled_base_bytes(&[10, 63, 700, 0]), 700);
+        assert_eq!(super::leveled_base_bytes(&[]), 0);
+    }
     use super::*;
 
     // Routing: prefix match, warna default; scan sirf zaroori families.

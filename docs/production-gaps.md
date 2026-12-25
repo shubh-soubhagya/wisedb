@@ -78,3 +78,6 @@ Note: list ke claims code padh kar the; P0 ke teeno maine pehle verify/reproduce
 
 ## Suggested order
 1. P0 (ho gaya). 2. Security (TLS + auth, Raft alag port, server-generated session ids). 3. Txn throughput + Raft apply batching. 4. Storage scale. 5. Snapshot + membership. 6. Query. 7. Vector. 8. Operations.
+
+- [ ] **Hot row par row lock sirf ~253 txn/s** (`bench_locks`). Wajah ka andaaza: lockers fsync ke peechhe ek-ek karke; profile karna hai.
+- [ ] **`FamilyStats::space_amp` sirf andaaza hai** (non-leveled mein base = sabse purana run).
