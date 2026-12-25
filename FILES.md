@@ -221,6 +221,9 @@ Docs intent ke hisaab se folders mein baante gaye hain. Index: [docs/README.md](
 | [crates/wisedb-bench/src/bin/bench_locks.rs](crates/wisedb-bench/src/bin/bench_locks.rs) | Hot row benchmark. | Bench. |
 | [docs/daily-log/day-42-row-locks.md](docs/daily-log/day-42-row-locks.md) | Day 42 record. | Roz ka record. |
 | [docs/decisions/0040-row-locks.md](docs/decisions/0040-row-locks.md) | Row lock faisle. | Docs. |
+| [crates/wisedb-storage/src/leveled_tests.rs](crates/wisedb-storage/src/leveled_tests.rs) | Leveled compaction, tombstone/merge safety, model tests. | Test. |
+| [docs/daily-log/day-47-48-leveled-compaction.md](docs/daily-log/day-47-48-leveled-compaction.md) | Day 47-48 record. | Roz ka record. |
+| [docs/decisions/0041-leveled-compaction.md](docs/decisions/0041-leveled-compaction.md) | Leveled compaction faisle. | Docs. |
 | [docs/daily-log/day-43-streaming-cursors.md](docs/daily-log/day-43-streaming-cursors.md) | Day 43 record. | Roz ka record. |
 | [docs/decisions/0029-streaming-cursors.md](docs/decisions/0029-streaming-cursors.md) | Streaming/cursor faisle. | Docs. |
 | [crates/wisedb-exec/src/stream.rs](crates/wisedb-exec/src/stream.rs) | `execute_stream` aur `Cursor`. | Bade nateeje chunks mein. |
