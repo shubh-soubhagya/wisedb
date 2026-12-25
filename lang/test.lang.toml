@@ -45,20 +45,23 @@ nullable = "kw_maybe"
 
 [commands.create_table]
 op = "CreateTable"
-pattern = "kw_make kw_tbl <name:ident> ( <cols:coldefs> ) [ kw_key ( <keys:ident_list> ) ] [ kw_durable <durability:durability> ]"
+pattern = "kw_make kw_tbl <name:ident> ( <cols:coldefs> ) [ kw_key ( <keys:ident_list> ) ] [ kw_durable <durability:durability> ] [ kw_compact <compaction:compaction> ] [ kw_window <window:int> ]"
 levels = { strict = "lv_strict", async = "lv_async" }
+strategies = { leveled = "kw_leveled", size_tiered = "kw_tiered", time_window = "kw_timewin" }
 
 [commands.create_wide]
 op = "CreateTable"
 model = "wide_column"
-pattern = "kw_make kw_wide <name:ident> ( <cols:coldefs> ) kw_part ( <partition:ident_list> ) [ kw_clust ( <clustering:ident_list> ) ] [ kw_durable <durability:durability> ]"
+pattern = "kw_make kw_wide <name:ident> ( <cols:coldefs> ) kw_part ( <partition:ident_list> ) [ kw_clust ( <clustering:ident_list> ) ] [ kw_durable <durability:durability> ] [ kw_compact <compaction:compaction> ] [ kw_window <window:int> ]"
 levels = { strict = "lv_strict", async = "lv_async" }
+strategies = { leveled = "kw_leveled", size_tiered = "kw_tiered", time_window = "kw_timewin" }
 
 [commands.create_doc]
 op = "CreateTable"
 model = "document"
-pattern = "kw_make kw_doc <name:ident> [ kw_durable <durability:durability> ]"
+pattern = "kw_make kw_doc <name:ident> [ kw_durable <durability:durability> ] [ kw_compact <compaction:compaction> ] [ kw_window <window:int> ]"
 levels = { strict = "lv_strict", async = "lv_async" }
+strategies = { leveled = "kw_leveled", size_tiered = "kw_tiered", time_window = "kw_timewin" }
 
 [commands.drop_table]
 op = "DropTable"

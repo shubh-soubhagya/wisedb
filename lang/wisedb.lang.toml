@@ -56,20 +56,23 @@ nullable = "{{KW_NULLABLE}}"        # column ke baad likho to us column mein nul
 
 [commands.create_table]
 op = "CreateTable"
-pattern = "{{KW_CREATE_TABLE}} <name:ident> ( <cols:coldefs> ) [ {{KW_KEY}} ( <keys:ident_list> ) ] [ {{KW_DURABILITY}} <durability:durability> ]"
+pattern = "{{KW_CREATE_TABLE}} <name:ident> ( <cols:coldefs> ) [ {{KW_KEY}} ( <keys:ident_list> ) ] [ {{KW_DURABILITY}} <durability:durability> ] [ {{KW_COMPACTION}} <compaction:compaction> ] [ {{KW_WINDOW}} <window:int> ]"
 levels = { strict = "{{KW_STRICT}}", async = "{{KW_ASYNC}}" }
+strategies = { leveled = "{{KW_LEVELED}}", size_tiered = "{{KW_SIZE_TIERED}}", time_window = "{{KW_TIME_WINDOW}}" }
 
 [commands.create_wide_table]
 op = "CreateTable"
 model = "wide_column"
-pattern = "{{KW_CREATE_WIDE_TABLE}} <name:ident> ( <cols:coldefs> ) {{KW_PARTITION}} ( <partition:ident_list> ) [ {{KW_CLUSTERING}} ( <clustering:ident_list> ) ] [ {{KW_DURABILITY}} <durability:durability> ]"
+pattern = "{{KW_CREATE_WIDE_TABLE}} <name:ident> ( <cols:coldefs> ) {{KW_PARTITION}} ( <partition:ident_list> ) [ {{KW_CLUSTERING}} ( <clustering:ident_list> ) ] [ {{KW_DURABILITY}} <durability:durability> ] [ {{KW_COMPACTION}} <compaction:compaction> ] [ {{KW_WINDOW}} <window:int> ]"
 levels = { strict = "{{KW_STRICT}}", async = "{{KW_ASYNC}}" }
+strategies = { leveled = "{{KW_LEVELED}}", size_tiered = "{{KW_SIZE_TIERED}}", time_window = "{{KW_TIME_WINDOW}}" }
 
 [commands.create_collection]
 op = "CreateTable"
 model = "document"
-pattern = "{{KW_CREATE_COLLECTION}} <name:ident> [ {{KW_DURABILITY}} <durability:durability> ]"
+pattern = "{{KW_CREATE_COLLECTION}} <name:ident> [ {{KW_DURABILITY}} <durability:durability> ] [ {{KW_COMPACTION}} <compaction:compaction> ] [ {{KW_WINDOW}} <window:int> ]"
 levels = { strict = "{{KW_STRICT}}", async = "{{KW_ASYNC}}" }
+strategies = { leveled = "{{KW_LEVELED}}", size_tiered = "{{KW_SIZE_TIERED}}", time_window = "{{KW_TIME_WINDOW}}" }
 
 [commands.drop_table]
 op = "DropTable"

@@ -1292,6 +1292,7 @@ fn unsafe_compaction_jobs_are_refused() {
             input.force.then(|| CompactionJob {
                 inputs: (self.0)(input),
                 output_level: 1,
+                score: 1.0,
             })
         }
     }
