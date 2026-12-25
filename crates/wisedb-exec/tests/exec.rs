@@ -221,10 +221,12 @@ fn documents() {
     assert!(e
         .run("kw_put posts ( id, doc ) kw_rows (3, 'nahi json')")
         .is_err());
-    assert!(matches!(
-        e.run("kw_chg posts kw_set n == 1 kw_when id == 1"),
-        Err(ExecError::Unsupported(_))
-    ));
+    // Day 54: document modify ab partial update hai (baaki fields waise hi)
+    e.ok("kw_chg posts kw_set n == 1 kw_when id == 1");
+    assert_eq!(
+        e.rows("kw_get title, n kw_from posts kw_when id == 1"),
+        vec![vec![t("hi"), i(1)]]
+    );
     assert_eq!(
         e.ok("kw_del kw_from posts kw_when n < 6"),
         QueryResult::Affected(1)

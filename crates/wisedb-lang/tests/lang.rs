@@ -353,6 +353,9 @@ fn unfilled_template_fails_and_lists_every_placeholder() {
         "KW_DESC",
         "KW_UNIQUE",
         "KW_ORDER_BY",
+        "PATH_SEP",
+        "OP_CONTAINS",
+        "OP_EXISTS",
     ] {
         assert!(
             list.iter().any(|p| p == must),
@@ -610,6 +613,8 @@ fn print(e: &Expr) -> String {
         Expr::And(a, b) => format!("( {} ) kw_and ( {} )", print(a), print(b)),
         Expr::Or(a, b) => format!("( {} ) kw_or ( {} )", print(a), print(b)),
         Expr::Not(a) => format!("kw_not ( {} )", print(a)),
+        // generator ye nahi banata (inke apne tests tests/paths.rs mein)
+        Expr::PathCmp { .. } | Expr::Contains { .. } | Expr::Exists { .. } => unreachable!(),
     }
 }
 
