@@ -968,6 +968,7 @@ impl Hnsw {
                 st,
                 sc,
             );
+            let scale = q.scale.unwrap_or(1.0);
             sc.query = q;
             // Jawab ka yahi ek allocation.
             let mut out: Vec<(u64, f32)> = Vec::with_capacity(sc.found.len());
@@ -975,7 +976,7 @@ impl Hnsw {
                 let d = if self.metric == Metric::L2 {
                     c.d.max(0.0).sqrt() // code ka andaaza 0 se neeche ja sakta hai
                 } else {
-                    c.d
+                    c.d / scale // wapas asli query ke paimane par
                 };
                 (self.ids[c.n as usize], d)
             }));

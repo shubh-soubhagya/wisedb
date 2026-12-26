@@ -166,3 +166,106 @@ fn operations_that_need_f32_are_refused() {
     g.insert(1, vec![1.0; 4]).unwrap();
     assert!(g.quantize(Quantization::Sq8, 1).is_err());
 }
+
+// Query data se bahut badi / chhoti ho sakti hai (dot mein aam; L2 mein door ki query). Codec ka range data se seekha
+// hai: query ko usi range mein thoosne par uski jaankari kho jaati, aur rerank wo candidates wapas nahi la sakta.
+#[test]
+fn queries_on_another_scale_than_the_data_keep_their_recall() {
+    let data: Vec<Vec<f32>> = (0..2_000).map(vector).collect();
+    std::thread::scope(|scope| {
+        for metric in [Metric::Dot, Metric::L2] {
+            for kind in KINDS {
+                let data = &data;
+                scope.spawn(move || scales_keep_recall(metric, kind, data));
+            }
+        }
+    });
+}
+
+fn scales_keep_recall(metric: Metric, kind: Quantization, data: &[Vec<f32>]) {
+    let mut g = build(metric, data.len() as u64);
+    let queries = |scale: f32| {
+        (0..40).map(move |q| -> Vec<f32> {
+            let q = vector(1_000_000 + q);
+            q.iter().map(|x| x * scale).collect()
+        })
+    };
+    // `take` candidates, asli vectors se rerank, exact top-10 mein se kitne mile.
+    let found = |g: &Hnsw, scale: f32, take: usize| -> usize {
+        let one = |q: Vec<f32>| {
+            let top = |ids: &mut dyn Iterator<Item = u64>| {
+                let far = |i: u64| distance(metric, &q, &data[i as usize]);
+                let mut all: Vec<(f32, u64)> = ids.map(|i| (far(i), i)).collect();
+                all.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+                all.truncate(10);
+                all
+            };
+            let truth = top(&mut (0..data.len() as u64));
+            let hits = g.search(&q, take, 80, None).unwrap();
+            if metric == Metric::Dot && kind == Quantization::Sq8 {
+                // Andaaza asli query ke paimane par lautta hai.
+                let (id, d) = hits[0];
+                let real = distance(metric, &q, &data[id as usize]);
+                assert!((d - real).abs() < real.abs() * 0.05, "{d} vs {real}");
+            }
+            let got = top(&mut hits.iter().map(|h| h.0));
+            got.iter().filter(|x| truth.contains(x)).count()
+        };
+        queries(scale).map(one).sum()
+    };
+    let scales = [0.001, 1.0, 1_000.0];
+    let exact = scales.map(|scale| found(&g, scale, 10));
+    g.quantize(kind, 1).unwrap();
+    for (scale, exact) in scales.into_iter().zip(exact) {
+        let coded = found(&g, scale, kind.candidates(10, 80));
+        println!("{metric:?} {kind:?} x{scale}: f32 {exact} coded {coded} / 400");
+        let allowed = if kind == Quantization::Binary { 60 } else { 12 };
+        assert!(
+            coded + allowed >= exact,
+            "{metric:?} {kind:?} x{scale}: {coded} vs {exact}"
+        );
+    }
+}
+
+// Dot mein query aur data alag-alag jagah ke ho sakte hain (jaise do alag models): yahan data ke saare components
+// positive hain aur query ke aadhe negative. Sq8 ka range sirf data se hai, to query us mein kat kar galat ho jaati.
+#[test]
+fn dot_queries_outside_the_data_range_keep_their_recall() {
+    let data: Vec<Vec<f32>> = (0..2_000)
+        .map(|i| vector(i).iter().map(|x| x.abs()).collect())
+        .collect();
+    std::thread::scope(|scope| {
+        for kind in KINDS {
+            let data = &data;
+            scope.spawn(move || {
+                let mut g = Hnsw::new(DIM, Metric::Dot, HnswParams::default()).unwrap();
+                let items = data.iter().cloned().enumerate();
+                g.insert_bulk(items.map(|(i, v)| (i as u64, v)).collect(), 1)
+                    .unwrap();
+                let found = |g: &Hnsw, take: usize| -> usize {
+                    let one = |q: u64| {
+                        let q: Vec<f32> = vector(1_000_000 + q).iter().map(|x| x - 0.2).collect();
+                        let top = |ids: &mut dyn Iterator<Item = u64>| {
+                            let far = |i: u64| distance(Metric::Dot, &q, &data[i as usize]);
+                            let mut all: Vec<(f32, u64)> = ids.map(|i| (far(i), i)).collect();
+                            all.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+                            all.truncate(10);
+                            all
+                        };
+                        let truth = top(&mut (0..data.len() as u64));
+                        let hits = g.search(&q, take, 80, None).unwrap();
+                        let got = top(&mut hits.iter().map(|h| h.0));
+                        got.iter().filter(|x| truth.contains(x)).count()
+                    };
+                    (0..40).map(one).sum()
+                };
+                let exact = found(&g, 10);
+                g.quantize(kind, 1).unwrap();
+                let coded = found(&g, kind.candidates(10, 80));
+                println!("{kind:?} alag range: f32 {exact} coded {coded} / 400");
+                let allowed = if kind == Quantization::Binary { 60 } else { 12 };
+                assert!(coded + allowed >= exact, "{kind:?}: {coded} vs {exact}");
+            });
+        }
+    });
+}

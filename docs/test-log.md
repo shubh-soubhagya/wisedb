@@ -31530,3 +31530,6 @@ Merged tree par cargo test --workspace 3 poore pass: har run passed=704 failed=0
 cargo test --workspace 1 run: passed=723 failed=1 ignored=8. Fail: `range.rs` ka catalog test version 5 ko "anjaana" maan raha
 tha, jo ab quantization ka format hai; test ab 6 use karta hai, aur `range` + `hnsw_quant` dobara chala kar paas (sirf test files
 badli, isliye poora run dobara nahi). fmt, clippy aur doc -D warnings saaf.
+
+Review fix (dot query ko data ke paimane par laana) ke baad cargo test --workspace 1 poora run: passed=727 failed=0 ignored=8.
+fmt, clippy aur doc -D warnings saaf.
