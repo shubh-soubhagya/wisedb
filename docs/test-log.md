@@ -31524,3 +31524,9 @@ cargo test --workspace 3 runs: har run passed=686 failed=0 ignored=8. fmt, clipp
 Merged tree par cargo test --workspace 3 poore pass: har run passed=704 failed=0 ignored=8. Usse pehle ek run
 `client_disconnect_mid_stream...` par fail hua: background auto-analyze ka snapshot dheemi machine par 20 s se lamba chala
 (60 s delay se dohraya). Test ab auto-analyze ka intezaar karta hai. fmt, clippy aur doc -D warnings saaf.
+
+## Day 62: vector quantization + rerank
+
+cargo test --workspace 1 run: passed=723 failed=1 ignored=8. Fail: `range.rs` ka catalog test version 5 ko "anjaana" maan raha
+tha, jo ab quantization ka format hai; test ab 6 use karta hai, aur `range` + `hnsw_quant` dobara chala kar paas (sirf test files
+badli, isliye poora run dobara nahi). fmt, clippy aur doc -D warnings saaf.

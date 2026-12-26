@@ -54,36 +54,42 @@ fn recall(g: &Hnsw, metric: Metric, n: u64, take: usize) -> f64 {
 
 #[test]
 fn rerank_recovers_recall_for_every_metric_and_quantizer() {
-    const N: u64 = 2_000;
-    for metric in [Metric::L2, Metric::Cosine, Metric::Dot] {
-        let full = recall(&build(metric, N), metric, N, 10);
-        for kind in KINDS {
-            // Aadhe vectors compress hone ke baad jude: inserts codes par padosi chunte hain.
-            let mut g = build(metric, N / 2);
-            let before = g.memory_bytes();
-            g.quantize(kind, 3).unwrap();
-            assert_eq!(g.quantization(), kind);
-            if kind != Quantization::Pq {
-                assert!(g.memory_bytes() < before, "{kind:?}");
-            }
-            for i in N / 2..N {
-                g.insert(i, vector(i)).unwrap();
-            }
-            g.check_invariants().unwrap();
-            let raw = recall(&g, metric, N, 10);
-            let reranked = recall(&g, metric, N, kind.candidates(10, 80));
-            println!("{metric:?} {kind:?}: full {full:.3} raw {raw:.3} rerank {reranked:.3}");
-            let loss = if kind == Quantization::Binary {
-                0.12
-            } else {
-                0.03
-            };
-            assert!(
-                reranked >= full - loss,
-                "{metric:?} {kind:?}: {reranked} vs {full}"
-            );
-            assert!(reranked >= raw);
+    std::thread::scope(|scope| {
+        for metric in [Metric::L2, Metric::Cosine, Metric::Dot] {
+            scope.spawn(move || rerank_recovers(metric));
         }
+    });
+}
+
+fn rerank_recovers(metric: Metric) {
+    const N: u64 = 2_000;
+    let full = recall(&build(metric, N), metric, N, 10);
+    for kind in KINDS {
+        // Aadhe vectors compress hone ke baad jude: inserts codes par padosi chunte hain.
+        let mut g = build(metric, N / 2);
+        let before = g.memory_bytes();
+        g.quantize(kind, 3).unwrap();
+        assert_eq!(g.quantization(), kind);
+        if kind != Quantization::Pq {
+            assert!(g.memory_bytes() < before, "{kind:?}");
+        }
+        for i in N / 2..N {
+            g.insert(i, vector(i)).unwrap();
+        }
+        g.check_invariants().unwrap();
+        let raw = recall(&g, metric, N, 10);
+        let reranked = recall(&g, metric, N, kind.candidates(10, 80));
+        println!("{metric:?} {kind:?}: full {full:.3} raw {raw:.3} rerank {reranked:.3}");
+        let loss = if kind == Quantization::Binary {
+            0.12
+        } else {
+            0.03
+        };
+        assert!(
+            reranked >= full - loss,
+            "{metric:?} {kind:?}: {reranked} vs {full}"
+        );
+        assert!(reranked >= raw);
     }
 }
 
