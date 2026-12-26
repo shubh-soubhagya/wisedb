@@ -7,11 +7,12 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use wisedb_model::catalog::{decode_schema, encode_schema};
+use wisedb_model::merge::check_merge;
 use wisedb_model::vector::distance;
 use wisedb_model::{
     prefilter_threshold, CheckedOptions, ColType, ColumnDef, DataModel, Datum, Filter,
-    FilterEstimate, HnswSettings, HybridHit, HybridOptions, HybridStrategy, Metric, ModelDb,
-    ModelError, ModelTxn, Quantization, TableSchema, VectorColDef,
+    FilterEstimate, HnswSettings, HybridHit, HybridOptions, HybridStrategy, MergeKind, Metric,
+    ModelDb, ModelError, ModelTxn, Quantization, TableSchema, VectorColDef,
 };
 use wisedb_storage::{MvccDb, WorkMem};
 use wisedb_txn::TxnManager;
@@ -325,6 +326,32 @@ fn a_partition_follows_every_write_and_survives_restarts() {
     assert_eq!(steps(&db), [true, false, false], "cleanup");
     assert_eq!(db.ann_len(index), Some(201));
 
+    // Doosre column ka partition: purane column wali file bilkul sahi hai, par is index ki nahi.
+    let old_file = std::fs::read(&path).unwrap();
+    let mut t = db.begin();
+    let settings = HnswSettings {
+        m: Some(8),
+        partition: Some(N),
+        ..HnswSettings::default()
+    };
+    let by_n = t.enable_ann("docs", "emb", settings).unwrap();
+    t.commit().unwrap();
+    drop(db);
+    let index = by_n.vector_cols[0].index_id;
+    let path = dir.path().join("ann").join(format!("{index}.hnsw"));
+    std::fs::write(&path, old_file).unwrap();
+    let db = open(dir.path());
+    let ask = Ask {
+        q: &far,
+        k: 3,
+        partition: Some(Datum::Int(50)),
+        share: 1.0,
+    };
+    let fifty = |r: &[Datum]| r[N] == Datum::Int(50);
+    let (_, got) = checked(&db.begin(), &by_n, &ask, &fifty).unwrap();
+    assert_eq!(got.len(), 2, "450 aur 550");
+    assert_eq!(db.ann_stats().rejected_files, 1);
+
     // Partition hata do: purani file aur graph bekaar, aam index chalta hai, aur partition wala sawaal haar maanta hai.
     let mut t = db.begin();
     let plain = t
@@ -411,6 +438,7 @@ fn far_and_rare_filters_give_up_and_still_get_full_answers() {
         }
         println!("{metric:?} {kind:?}: {same}, {gave_up}, {walked:?}");
         assert_eq!(gave_up, 8);
+        assert!(walked.contains("Acorn"), "door wale par raasta nahi badla");
         // 8 sawaal x (10 + 10 + 10 + 6)
         assert!(same >= 270, "{metric:?} {kind:?}: {same} / 288");
     }
@@ -522,4 +550,23 @@ fn partition_settings_are_checked_and_stored_as_version_6() {
         let mut t = db.begin();
         assert!(t.enable_ann("docs", "emb", settings).is_err(), "{what}");
     }
+    // Merge poori row nahi likhta, to vector apna group nahi badal paata: saaf mana.
+    let mut by_n = s.clone();
+    let hnsw = by_n.vector_cols[0].hnsw.as_mut().unwrap();
+    hnsw.partition = Some(N);
+    let add = |s: &TableSchema| check_merge(s, N, MergeKind::AddInt, &Datum::Int(1));
+    assert!(add(&s).is_ok());
+    assert!(add(&by_n).is_err());
+    // Planner ke liye partition column ke stats bhi bante hain.
+    put(
+        &db,
+        &s,
+        (0..100).map(|i| row(i, team(i), vector(0, i as u64, 1.0))),
+    );
+    let mut t = db.begin();
+    t.analyze(&s).unwrap();
+    t.commit().unwrap();
+    let stats = db.table_stats(&s).unwrap();
+    let big = stats.columns[&TEAM].eq_fraction(&text("big"), stats.rows);
+    assert!((big - 0.6).abs() < 0.01, "{big}");
 }
