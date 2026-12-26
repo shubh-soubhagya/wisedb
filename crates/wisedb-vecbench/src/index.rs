@@ -1,6 +1,9 @@
 //! `VectorIndex` trait aur variants ki registry. Aage ke din (Day 62-65) bas naya variant yahan register karenge.
 
-use wisedb_model::{FlatIndex, Hnsw, HnswOptions, HnswParams, Metric, Reorder, SearchStats};
+use wisedb_model::{
+    default_nlist, FlatIndex, Hnsw, HnswOptions, HnswParams, Ivf, IvfParams, Metric, Reorder,
+    SearchStats,
+};
 
 use crate::data::Matrix;
 
@@ -40,7 +43,7 @@ pub struct BuildParams {
 pub trait VectorIndex: Send + Sync {
     /// Saare vectors se index banao.
     fn build(&mut self, base: &Matrix) -> Result<(), String>;
-    /// Top-`k` ids (nazdeek pehle). `ef` graph wale index ki beam hai (flat ise ignore karta hai).
+    /// Top-`k` ids (nazdeek pehle). `ef` graph wale index ki beam, IVF ka `nprobe` (flat ise ignore karta hai).
     fn search(&self, q: &[f32], k: usize, ef: usize, st: &mut SearchStats) -> Vec<u32>;
     /// Index ki RAM (vectors samet) ka andaaza.
     fn memory_bytes(&self) -> usize;
@@ -201,11 +204,88 @@ impl VectorIndex for Prebuilt {
     }
 }
 
-/// Variant banao. `None` = abhi implement nahi hua (report mein "n/a"). `hnsw_flat@<spec>` = [`parse_options`].
+// IVF-Flat; `ef` = `nprobe`.
+struct IvfFlat {
+    params: BuildParams,
+    lists: Lists,
+    index: Option<Ivf>,
+}
+
+/// `ivf_flat@<spec>`: kitni lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lists {
+    /// Library ka default ([`default_nlist`]).
+    Auto,
+    /// `x4` = `4 * sqrt(n)`.
+    PerRoot(usize),
+    /// Seedhi ginti.
+    Fixed(usize),
+}
+
+impl Lists {
+    /// `all` / `x<guna>` / ginti.
+    pub fn parse(spec: &str) -> Option<Self> {
+        Some(match (spec, spec.strip_prefix('x')) {
+            ("all", _) => Self::Auto,
+            (_, Some(times)) => Self::PerRoot(times.parse().ok()?),
+            _ => Self::Fixed(spec.parse().ok()?),
+        })
+    }
+
+    /// `n` vectors ke liye ginti.
+    pub fn count(self, n: usize) -> usize {
+        match self {
+            Self::Auto => default_nlist(n),
+            Self::PerRoot(times) => (times as f64 * (n as f64).sqrt()) as usize,
+            Self::Fixed(count) => count,
+        }
+    }
+}
+
+impl VectorIndex for IvfFlat {
+    fn build(&mut self, base: &Matrix) -> Result<(), String> {
+        let params = IvfParams {
+            nlist: self.lists.count(base.len()),
+            ..IvfParams::default()
+        };
+        let mut ivf = Ivf::new(base.dim, self.params.metric, params).map_err(|e| e.to_string())?;
+        let items = (0..base.len())
+            .map(|i| (i as u64, base.row(i).to_vec()))
+            .collect();
+        ivf.insert_bulk(items, self.params.threads)
+            .map_err(|e| e.to_string())?;
+        self.index = Some(ivf);
+        Ok(())
+    }
+    fn search(&self, q: &[f32], k: usize, ef: usize, st: &mut SearchStats) -> Vec<u32> {
+        let Some(ivf) = &self.index else {
+            return Vec::new();
+        };
+        ivf.search_with_stats(q, k, ef, None, st)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(id, _)| id as u32)
+            .collect()
+    }
+    fn memory_bytes(&self) -> usize {
+        self.index.as_ref().map_or(0, Ivf::memory_bytes)
+    }
+    fn tune_ef(&self, target: f64) -> Option<usize> {
+        Some(self.index.as_ref()?.tune_nprobe(target, 10, 200, 1))
+    }
+}
+
+/// Variant banao. `None` = abhi implement nahi hua (report mein "n/a"). `hnsw_flat@<spec>` = [`parse_options`],
+/// `ivf_flat@<spec>` = [`Lists::parse`].
 pub fn make(variant: &str, params: &BuildParams, dim: usize) -> Option<Box<dyn VectorIndex>> {
     let (name, spec) = variant.split_once('@').unwrap_or((variant, "all"));
     match name {
         "flat" => Some(Box::new(Flat(FlatIndex::new(dim, params.metric), 0))),
+        "ivf_flat" => Some(Box::new(IvfFlat {
+            params: params.clone(),
+            lists: Lists::parse(spec)?,
+            index: None,
+        })),
         "hnsw_flat" => {
             let (options, reorder) = parse_spec(spec)?;
             Some(Box::new(HnswFlat {

@@ -5,6 +5,7 @@ use wisedb_vecbench::data::{read_fvecs, recall, synthetic, write_fvecs};
 use wisedb_vecbench::index::{make, BuildParams};
 use wisedb_vecbench::quant;
 use wisedb_vecbench::run::{sweep, Config};
+use wisedb_vecbench::{drift, index::Lists};
 
 #[test]
 fn recall_counts_only_the_first_k() {
@@ -51,7 +52,9 @@ fn synthetic_sweep_end_to_end() {
     let cfg = Config {
         dataset: "syn".into(),
         metric: Metric::L2,
-        variants: vec!["flat".into(), "hnsw_flat".into(), "ivf_pq".into()],
+        variants: ["flat", "hnsw_flat", "ivf_flat@x1", "ivf_pq"]
+            .map(String::from)
+            .to_vec(),
         ms: vec![8],
         efcs: vec![60],
         efs: vec![10, 80],
@@ -85,6 +88,16 @@ fn synthetic_sweep_end_to_end() {
     let tune = read("hnsw_flat/tune_M8_efc60.csv");
     let line: Vec<&str> = tune.lines().nth(1).expect("row").split(',').collect();
     assert!(line[2].parse::<f64>().expect("recall") > 0.8, "{tune}");
+    // IVF: 100 lists; 80 dekhne par lagbhag sab milta hai, 10 dekhne par kam kaam.
+    let lists = read("ivf_flat@x1/lists.csv");
+    let rows: Vec<Vec<&str>> = lists
+        .lines()
+        .skip(1)
+        .map(|l| l.split(',').collect())
+        .collect();
+    let num = |r: usize, c: usize| rows[r][c].parse::<f64>().expect("number");
+    assert!(num(1, 8) > 0.99 && num(0, 8) > 0.9, "recall: {lists}");
+    assert!(num(0, 15) < num(1, 15) / 3.0, "distance counter: {lists}");
     // Jo variant bana nahi wo n/a, crash nahi.
     assert!(read("ivf_pq/na.csv").contains("n/a"));
     // Chart banta hai.
@@ -129,6 +142,64 @@ fn option_spec_parsing() {
     for bad in ["", "al", "all+warp", "all+", "legacy-"] {
         assert_eq!(parse_options(bad), None, "{bad}");
     }
+}
+
+// Khiska hua data: purane centroids par wahi `nprobe` kam laata hai, retrain ke baad wapas.
+#[test]
+fn drift_sweep_shows_what_a_retrain_gives_back() {
+    assert_eq!(Lists::parse("x4").map(|l| l.count(10_000)), Some(400));
+    assert_eq!(Lists::parse("50").map(|l| l.count(10_000)), Some(50));
+    assert_eq!(Lists::parse("xx"), None);
+    let base = synthetic(4_000, 16, 40, 7);
+    let queries = synthetic(40, 16, 40, 7);
+    let mut flat = FlatIndex::new(16, Metric::L2);
+    for i in 0..base.len() {
+        flat.insert(i as u64, base.row(i).to_vec()).expect("insert");
+    }
+    let gt: Vec<Vec<u32>> = (0..queries.len())
+        .map(|q| {
+            let hits = flat.search(queries.row(q), 10, None).expect("search");
+            hits.into_iter().map(|h| h.0 as u32).collect()
+        })
+        .collect();
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cfg = Config {
+        dataset: "syn".into(),
+        metric: Metric::L2,
+        variants: vec![],
+        ms: vec![],
+        efcs: vec![],
+        efs: vec![4, 60],
+        threads: 2,
+        runs: 1,
+        flat_queries: 0,
+        recall100: false,
+        out: dir.path().to_path_buf(),
+        build_threads: 2,
+        targets: vec![],
+    };
+    drift::sweep(&cfg, 60, &base, &queries, &gt).expect("sweep");
+    let text = std::fs::read_to_string(dir.path().join("syn/drift.csv")).expect("csv");
+    let cell = |order: &str, state: &str, nprobe: &str, at: usize| -> f64 {
+        let line = text.lines().find(|l| {
+            let c: Vec<&str> = l.split(',').collect();
+            (c[0], c[1], c[3]) == (order, state, nprobe)
+        });
+        let line = line.expect("row");
+        line.split(',')
+            .nth(at)
+            .expect("cell")
+            .parse()
+            .expect("number")
+    };
+    for order in ["random", "shifted"] {
+        for state in ["inserted", "split", "retrained"] {
+            assert_eq!(cell(order, state, "60", 4), 1.0, "saari lists: {text}");
+        }
+        assert_eq!(cell(order, "retrained", "4", 9), 1.0, "{text}");
+    }
+    // Khiska hua data centroids se door hota hai.
+    assert!(cell("shifted", "inserted", "4", 9) > cell("random", "inserted", "4", 9));
 }
 
 #[test]
