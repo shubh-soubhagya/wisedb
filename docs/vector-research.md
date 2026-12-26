@@ -840,3 +840,49 @@ Aadhe data par training, baaki aadha ek-ek karke daala. "Bejod": koi bhi aadha. 
   utni hi `nprobe` par QPS 4-5 guna girti hai.
 - Split sasta hai aur raftaar lauta deta hai, par recall retrain se 2-4% neeche. Isliye retrain default, split flag ke peeche.
 - Bejod inserts par retrain se kuch khaas nahi milta.
+
+### DBpedia (1536d, cosine): sirf 50k ka **subset**, 500 queries
+
+Laptop battery par tha (SIFT1M charger par), isliye poora 100k nahi; ek hi table ke andar tulna theek, SIFT ke numbers se nahi.
+
+| index | build s | bytes/vector | recall 0.90 | 0.95 | 0.99 |
+|---|---|---|---|---|---|
+| ivf x1 (nlist 224) | 11.5 | 6206 | 786 / 1749 / 2.0 | 349 / 768 / 4.3 | 137 / 274 / 10.5 |
+| ivf x4 (nlist 894) | 10.0 | 6290 | 924 / 2161 / 1.6 | 451 / 971 / 3.1 | `nprobe` 128 par 0.977 |
+| ivf x16 | 33.7 | 6626 | 547 / 1269 / 2.5 | 368 / 852 / 3.6 | nahi pahuncha |
+| hnsw f32 | 36.5 | 6321 | 3162 / 8828 / 0.6 | 2046 / 5620 / 0.8 | 772 / 2117 / 2.1 |
+| hnsw sq8, rerank x4 | 36.5 | 1718 + f32 rerank ke liye | (0.965 par 2853 / 9175 / 0.5) | | 1289 / 4685 / 1.2 |
+| flat | | 6192 | | | exact: 25 / 87 / 45.6 |
+
+Default `nprobe` 64 par yahan recall sirf 0.945: recall chahiye to target do. Drift (ek run), `nprobe` 32 par recall / QPS: hata hua insert ke baad
+0.930 / 388, retrain (8.5 s) ke baad 0.911 / 855. SIFT jaisa hi, thoda halka (imbalance 32).
+
+### DB ke andar (`bench_ann_ivf`): SIFT 50k, 1 thread, ek run, battery par
+
+90% rows par build, phir 10% (5,000) aur commit.
+
+| index | build + tune s | RAM bytes/vector | file MB | load s | 5,000 naye index mein s |
+|---|---|---|---|---|---|
+| hnsw f32 | 3.3 | 817 | 30.2 | 0.14 | 2.4 |
+| hnsw sq8 | 3.6 | 433 | 12.9 | 0.10 | 1.9 |
+| ivf | 1.1 | 684 | 24.5 | 0.08 | 0.2 |
+
+| `ef` / `nprobe` | hnsw f32: recall, QPS, p99 ms | hnsw sq8 | ivf |
+|---|---|---|---|
+| 20 / 16 | 0.944, 3545, 0.4 | 0.982, 1940, 0.8 | 0.887, 4800, 0.4 |
+| 40 / 32 | 0.983, 1719, 0.9 | 0.982, 1804, 0.9 | 0.960, 3755, 0.5 |
+| 80 / 64 | 0.997, 909, 1.7 | 0.997, 1767, 1.0 | 0.993, 2589, 0.8 |
+| 160 / 128 | 1.000, 461, 3.1 | 1.000, 1479, 1.0 | 0.999, 1657, 0.9 |
+
+- Yahan IVF f32 HNSW se **aage** hai, sirf-index wali naap ke ulta. HNSW f32 har `ef` candidate ko storage se jaanchta hai, IVF sirf
+  `k` ko. HNSW ka ye raasta sudhar sakta hai (sirf aakhri `k` jaanchna); is din nahi chhua.
+- 1M rows par DB ke andar naapa nahi: wahan IVF ka list scan (~1 ms) khud mehnga hai.
+- Target 0.95 par khud chuna `nprobe` 22: test recall 0.925 (HNSW `ef` 21: 0.947).
+
+### HNSW pehle jaisa hi
+
+Day 63 (d921577) aur ab, `ef` 80. SIFT 50k, ulta-seedha kram (ABBA), 4 + 4 baar: pehle 5089-5335 aur ek baar 4844, ab 5003-5298; median 5152 -> 5180 QPS,
+recall aur distance ginti wahi. SIFT 200k (3 + 3, "ab" hamesha baad mein): 3553 -> 3373 QPS (-5%), graph ka kaam bilkul wahi; ABBA mein
+farq nahi dikha, isliye wajah kram / garmi lagti hai, pakka nahi. DB raasta (SIFT 20k, 2 + 2): farq shor ke andar.
+
+**Naapa nahi:** GloVe-100, poora DBpedia 100k, DB ke andar 1M rows aur kai threads, `k` 10 ke alawa, filter ke saath IVF ki raftaar, IVF-PQ (bana nahi).
