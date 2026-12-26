@@ -2,7 +2,7 @@
 //!
 //! Aise graph mein f32 vectors hain hi nahi, isliye f32 graph wala tune (`hnsw/tune.rs`) yahan nahi chalta. Yahan
 //! ground truth **storage** ke vectors ke ek scan se nikalta hai, aur recall theek usi raaste ka naapa jaata hai jisse
-//! DB search karta hai: codes par beam, `candidates(k)` nateeje, storage ke asli vectors se rerank, top-`k`.
+//! DB search karta hai: codes par beam, `candidates` nateeje, storage ke asli vectors se rerank, top-`k`.
 //!
 //! Pehla tune graph banate waqt; baad ke (data do guna, ya codec dobara train) upkeep thread par, `slot.upkeep` lock ke
 //! andar: tab tak graph badla nahi ja sakta, aur band hote waqt beech mein ruk jaata hai.
@@ -75,7 +75,7 @@ impl Indexer {
         let k = TUNE_K;
         let mut txn = self.manager.begin();
         txn.set_read_tracking(false);
-        let (picked, end, take) = {
+        let (picked, end) = {
             let g = rd(graph);
             let end = g.hnsw.nodes();
             let step = (g.len() / TUNE_SAMPLES).max(1);
@@ -87,7 +87,7 @@ impl Indexer {
                 .filter_map(|(n, (id, _))| Some((n, id, g.rev.get(&id)?.clone())))
                 .collect();
             // Naye node ids hamesha badhte hain: `next_node` se aage wale tune ke baad jude.
-            (picked, (end as u32, g.next_node), g.candidates(k))
+            (picked, (end as u32, g.next_node))
         };
         let mut samples = Vec::with_capacity(picked.len());
         for (node, id, pk) in picked {
@@ -106,6 +106,7 @@ impl Indexer {
                 let started = Instant::now();
                 let cand: Vec<(u64, Vec<u8>)> = {
                     let g = rd(graph);
+                    let take = g.candidates(k, ef);
                     let ids = g.hnsw.search_without(&s.v, (s.node, end.0), take, ef);
                     ids.into_iter()
                         .filter_map(|id| Some((id, g.rev.get(&id)?.clone())))
@@ -122,8 +123,9 @@ impl Indexer {
             }
             Ok(found)
         };
-        // Beam `take` se chhoti ho hi nahi sakti, isliye wahin se shuru.
-        smallest_ef(take, target * wanted as f64, true, hits)
+        // Rerank ki gehraai se chhoti beam hoti hi nahi, isliye wahin se shuru.
+        let from = rd(graph).candidates(k, k);
+        smallest_ef(from, target * wanted as f64, hits)
     }
 
     // Snapshot se ek asli vector (`None` = row ab nahi, ya expire).

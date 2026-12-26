@@ -4,5 +4,6 @@ pub mod ab;
 pub mod chart;
 pub mod data;
 pub mod index;
+pub mod quant;
 pub mod run;
 pub mod sys;

@@ -5,6 +5,7 @@
 //!              [--ef 10,20,40] [--threads N] [--runs 3] [--limit N] [--flat-queries 100] [--recall100]
 //!              [--out results] [--build-threads 1] [--targets 0.9,0.95]
 //! vecbench run ... --base all --variants legacy,legacy+simd,all   # ek build, kai layouts (A/B)
+//! vecbench run ... --quant none,sq8,pq,pq16,binary --rerank 1,2,4,8,16,beam   # ek graph, kai quantizers (Day 62)
 //! vecbench chart <out.svg> <title> <label=file.csv>... [--col qps_1t|qps_mt]
 //! ```
 //! `<dir>` mein `base.fvecs`, `query.fvecs`, `gt.ivecs`. `--limit` se base chhota karo to ground truth yahin
@@ -20,7 +21,7 @@ use wisedb_vecbench::ab::ab;
 use wisedb_vecbench::data::{read_fvecs, read_ivecs, Matrix};
 use wisedb_vecbench::index::ALL_VARIANTS;
 use wisedb_vecbench::run::{sweep, Config};
-use wisedb_vecbench::{chart, sys};
+use wisedb_vecbench::{chart, quant, sys};
 
 // "10,20" -> [10, 20].
 fn list(s: &str) -> Result<Vec<usize>, String> {
@@ -121,10 +122,18 @@ fn run(args: &[String]) -> Result<(), String> {
         base.dim,
         queries.len()
     );
-    match opt.get("base") {
+    match (opt.get("quant"), opt.get("base")) {
+        (Some(codecs), _) => {
+            let codecs: Vec<String> = codecs.split(',').map(str::to_string).collect();
+            // `beam` = beam ke saare candidates.
+            let reranks =
+                get("rerank", "1,2,4,8,16,beam").replace("beam", &quant::BEAM.to_string());
+            let reranks = list(&reranks)?;
+            quant::sweep(&cfg, &codecs, &reranks, &base, &queries, &gt).map_err(io)?;
+        }
         // `--base <spec>`: ek graph, `--variants` wale specs baari-baari usi par.
-        Some(spec) => ab(&cfg, spec, &cfg.variants, &base, &queries, &gt).map_err(io)?,
-        None => sweep(&cfg, &base, &queries, &gt).map_err(io)?,
+        (None, Some(spec)) => ab(&cfg, spec, &cfg.variants, &base, &queries, &gt).map_err(io)?,
+        (None, None) => sweep(&cfg, &base, &queries, &gt).map_err(io)?,
     }
     println!("peak RSS {} MB", sys::peak_rss_bytes() >> 20);
     Ok(())

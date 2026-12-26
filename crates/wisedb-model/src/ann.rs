@@ -161,10 +161,10 @@ impl AnnIndex {
         }
     }
 
-    /// `k` nateejon ke liye graph se kitne candidates maange jaayein (baad mein asli vectors se rerank).
-    pub(crate) fn candidates(&self, k: usize) -> usize {
+    /// `k` nateejon ke liye `ef` wali beam se kitne candidates maange jaayein (baad mein asli vectors se rerank).
+    pub(crate) fn candidates(&self, k: usize, ef: usize) -> usize {
         if self.hnsw.is_quantized() {
-            self.quantization.candidates(k)
+            self.quantization.candidates(k, ef)
         } else {
             k
         }
@@ -1234,10 +1234,14 @@ impl ModelTxn {
         let hits = loop {
             // Candidates: graph ke nateeje + graph mein na lage commits + is transaction ke apne (uncommitted) upserts.
             let (mut cand, indexed_ts, wider) = self.db.with_graph(&slot, |g| {
-                // f32 graph: beam ke saare candidates verify hote hain. Quantized: sirf sabse paas ke
-                // `candidates(want)`, neeche storage ke asli vectors se rerank.
+                // f32 graph: beam ke saare candidates verify hote hain. Quantized: sabse paas ke `candidates`, neeche
+                // storage ke asli vectors se rerank.
                 let quantized = g.hnsw.is_quantized();
-                let take = if quantized { g.candidates(want) } else { beam };
+                let take = if quantized {
+                    g.candidates(want, beam)
+                } else {
+                    beam
+                };
                 let found: Vec<Vec<u8>> = g
                     .hnsw
                     .search(query, take, beam, None)?
