@@ -354,39 +354,24 @@ pub(crate) fn tune_on<L: Lend>(
             .sum()
     };
     let hits = |ef: usize| Ok::<_, std::convert::Infallible>(hits(ef));
-    match smallest_ef(k, target * (truth.len() * k) as f64, false, hits) {
+    match smallest_ef(k, target * (truth.len() * k) as f64, hits) {
         Ok(ef) => ef,
         Err(never) => match never {},
     }
 }
 
 /// `from` se upar ka sabse chhota `ef` jispar `hits(ef) >= want`; koi na mile to upari seema (4096).
-///
-/// `plateau`: `ef` dugna karne par bhi hits na badhein to wahin ruko aur chhota wala lo. Rerank wali search ka recall
-/// rerank ki gehraai par atak sakta hai; tab bada `ef` sirf dheema karta hai.
 pub(crate) fn smallest_ef<E>(
     from: usize,
     want: f64,
-    plateau: bool,
     mut hits: impl FnMut(usize) -> std::result::Result<usize, E>,
 ) -> std::result::Result<usize, E> {
     // Pehle upar ki seema dhoondo (dugna karte hue), phir beech mein binary search.
     let (mut low, mut high) = (from, from);
-    let mut last = None;
-    loop {
-        let got = hits(high)?;
-        if got as f64 >= want {
-            break;
-        }
-        if let Some((ef, before)) = last.filter(|_| plateau) {
-            if got <= before {
-                return Ok(ef);
-            }
-        }
+    while (hits(high)? as f64) < want {
         if high >= MAX_EF {
-            return Ok(MAX_EF.max(from));
+            return Ok(MAX_EF);
         }
-        last = Some((high, got));
         low = high + 1;
         high = (high * 2).min(MAX_EF);
     }

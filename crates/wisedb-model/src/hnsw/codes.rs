@@ -1,7 +1,7 @@
 //! Day 62: graph ke nodes ke f32 vectors ki jagah compressed codes ([`crate::quant`]).
 //!
 //! [`Hnsw::quantize`] ke baad **graph mein f32 vectors nahi rehte**: raasta codes se, aur search ke nateeje andaaze wale
-//! distance ke hain. Sahi jawab ke liye caller ko `Quantization::candidates(k)` candidates maang kar unhe asli vectors
+//! distance ke hain. Sahi jawab ke liye caller ko `Quantization::candidates` jitne candidates maang kar unhe asli vectors
 //! se dobara score karna hota hai (DB unhe storage se padhta hai).
 //!
 //! Graph pehle poore f32 par banta hai, phir compress: isliye links utne hi achhe jitne bina quantization ke. Baad mein
@@ -17,9 +17,9 @@ use crate::simd::prefetch;
 
 // Training ke liye itne vectors tak (saare index se barabar doori par).
 const TRAIN_SAMPLE: usize = 100_000;
-// Har itne-wan vector training se bahar: drift ka base unhi se naapa jaata hai. Training wale vectors ka error (khaaskar
-// PQ mein, thode data par) nakli taur par chhota hota hai aur bina drift ke retrain kara deta.
-const HOLD_OUT: usize = 10;
+// Lagbhag har itne mein se ek vector training se bahar: drift ka base unhi se naapa jaata hai. Training wale vectors
+// ka error (khaaskar PQ mein, thode data par) nakli taur par chhota hota hai aur bina drift ke retrain kara deta.
+const HOLD_OUT: u64 = 10;
 // Ek thread ek baar mein itne vectors encode karta hai.
 const ENCODE_CHUNK: usize = 1024;
 // Drift: training ke baad kam se kam itne naye vectors, aur unka average error training wale se itna guna.
@@ -250,7 +250,12 @@ impl Hnsw {
             return refuse("cosine ke liye `normalize_cosine` chahiye");
         }
         let every = nodes.div_ceil(TRAIN_SAMPLE).max(1);
-        let held_out = |n: usize| nodes >= HOLD_OUT && n % HOLD_OUT == HOLD_OUT - 1;
+        // Kram se nahi, hash se: data mein koi dohraav (jaise id ke hisaab se guchhe) ho to bhi chunaav barabar.
+        let held_out = |n: usize| {
+            let hash = (n as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32;
+            n > 0 && hash % HOLD_OUT == 0
+        };
+        let held = (0..nodes).filter(|&n| held_out(n)).count();
         let sample: Option<Vec<&[f32]>> = (0..nodes)
             .filter(|&n| !held_out(n))
             .step_by(every)
@@ -277,7 +282,7 @@ impl Hnsw {
                 let n = c * ENCODE_CHUNK + i;
                 if let Some(v) = self.vectors.slice(n as u32) {
                     let error = codes.encode(v, row);
-                    if nodes < HOLD_OUT || held_out(n) {
+                    if held == 0 || held_out(n) {
                         sum += f64::from(error);
                     }
                 }
@@ -293,7 +298,7 @@ impl Hnsw {
             .sum();
         codes.drift = Drift {
             trained: nodes as u64,
-            base: total / if nodes < HOLD_OUT { nodes } else { nodes / HOLD_OUT } as f64,
+            base: total / if held == 0 { nodes } else { held } as f64,
             ..Drift::default()
         };
         codes.data = data;

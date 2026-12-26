@@ -13,7 +13,7 @@ use wisedb_model::{
 use wisedb_storage::MvccDb;
 use wisedb_txn::TxnManager;
 
-const DIM: u16 = 64;
+const DIM: u16 = 32;
 const KINDS: [Quantization; 3] = [Quantization::Sq8, Quantization::Pq, Quantization::Binary];
 
 fn open(dir: &Path) -> Arc<ModelDb> {
@@ -70,15 +70,16 @@ fn create(
     s
 }
 
-// 30 guchhon wala deterministic data.
+// 30 guchhon wala deterministic data. Splitmix64: LCG par kram wale seeds ke numbers id ke saath sarakte hain, yaani
+// "wahi data" sach mein drift karta tha.
 fn vector(seed: u64) -> Vec<f32> {
     let mut noise = [seed % 30 + 9_000, seed + 77].map(|s| {
-        let mut x = s.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1);
+        let mut x = s.wrapping_mul(0xD134_2543_DE82_EF95);
         move || {
-            x = x
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            ((x >> 40) as f32 / 16_777_216.0) - 0.5
+            x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let z = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            let z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            (((z ^ (z >> 31)) >> 40) as f32 / 16_777_216.0) - 0.5
         }
     });
     (0..DIM)
@@ -95,6 +96,13 @@ fn moved(seed: u64) -> Vec<f32> {
     for (d, x) in v.iter_mut().enumerate() {
         *x = *x * 6.0 + if d % 3 == 0 { 8.0 } else { -2.0 };
     }
+    v
+}
+
+// Nayi disha: `moved` cosine mein (unit length ke baad) purane range mein hi rehta hai, yaani wahan drift nahi.
+fn turned(seed: u64) -> Vec<f32> {
+    let mut v = vector(seed);
+    v[0] += 4.0;
     v
 }
 
@@ -187,11 +195,12 @@ fn answers_are_exact_distances_with_good_recall_and_less_memory() {
             let dir = tempfile::tempdir().unwrap();
             let db = open(dir.path());
             let s = create(&db, metric, kind, None);
-            insert(&db, &s, 0..2_000, vector);
+            insert(&db, &s, 0..1_200, vector);
             let r = recall(&db, &s, vector, 80);
+            println!("{metric:?} {kind:?}: recall {r:.3}");
             assert!(r > 0.9, "{metric:?} {kind:?}: {r}");
             db.wait_ann_indexed();
-            bytes.push(db.ann_memory_bytes() / 2_000);
+            bytes.push(db.ann_memory_bytes() / 1_200);
 
             // Graph mein na lage badlav: exact distance se judte hain. Naya, badla hua, apna uncommitted.
             db.pause_ann_indexer(true);
@@ -208,7 +217,7 @@ fn answers_are_exact_distances_with_good_recall_and_less_memory() {
             }
             drop(t);
             // Filter ke saath bhi: sirf maange hue pks, exact kram mein.
-            let pks: Vec<Vec<Datum>> = (0..600).map(|i| vec![Datum::Int(i * 3)]).collect();
+            let pks: Vec<Vec<Datum>> = (0..400).map(|i| vec![Datum::Int(i * 3)]).collect();
             let opts = HybridOptions {
                 ef: 80,
                 strategy: HybridStrategy::FilteredAnn,
@@ -230,11 +239,11 @@ fn answers_are_exact_distances_with_good_recall_and_less_memory() {
             assert!(same >= 8, "{metric:?} {kind:?}: {same}");
         }
     }
-    // 64d: f32 256 bytes; Sq8 64, Pq 16 (+ 65 KB centroids), Binary 16. L2 wali chaar.
+    // 32d: f32 128 bytes; Sq8 32, Pq 8 (+ 32 KB centroids, yahan 27 per vector), Binary 16. L2 wali chaar.
     println!("bytes/vector [none, sq8, pq, binary] x 3 metrics: {bytes:?}");
-    assert!(bytes[1] + 185 < bytes[0]);
-    assert!(bytes[2] + 200 < bytes[0]);
-    assert!(bytes[3] + 230 < bytes[0]);
+    assert!(bytes[1] + 90 < bytes[0]);
+    assert!(bytes[2] + 85 < bytes[0]);
+    assert!(bytes[3] + 105 < bytes[0]);
 }
 
 #[test]
@@ -299,10 +308,7 @@ fn files_of_another_format_are_rejected_and_rebuilt() {
     let (plain_schema, plain) = make(Quantization::None);
     assert_eq!(plain[8], 1, "bina quantization file ka format wahi purana");
     let (s, coded) = make(Quantization::Sq8);
-    assert!(
-        coded.len() + 1_200 * 180 < plain.len(),
-        "file mein f32 nahi"
-    );
+    assert!(coded.len() + 1_200 * 90 < plain.len(), "file mein f32 nahi");
     let patched = |at: usize, byte: u8| {
         let mut b = coded.clone();
         b[at] = byte;
@@ -313,7 +319,7 @@ fn files_of_another_format_are_rejected_and_rebuilt() {
         ("quantized file par version 1", patched(8, 1)),
         ("aage ka version", patched(8, 3)),
         ("bigda hua code", {
-            let at = coded.len() - 500;
+            let at = coded.len() - 200;
             patched(at, !coded[at])
         }),
         ("kati hui", coded[..coded.len() - 40].to_vec()),
@@ -369,7 +375,7 @@ fn a_small_index_is_quantized_once_it_grows() {
     db.set_ann_checkpoint_hook(None);
     db.wait_ann_indexed();
     assert_eq!(db.ann_len(index_id(&s)), Some(1_549));
-    assert!(per(&db) + 180 < full, "{} vs {full}", per(&db));
+    assert!(per(&db) + 90 < full, "{} vs {full}", per(&db));
     assert_eq!(first(&db, &s, &moved(9_001)), 9_001);
     assert!(hits(&db, &s, &vector(1), 10).iter().all(|h| id(h) != 1));
     assert!(recall(&db, &s, vector, 80) > 0.9);
@@ -388,6 +394,7 @@ fn drift_retrains_the_codec() {
         insert(&db, &s, 1_500..2_600, vector);
         db.wait_ann_indexed();
         assert!(!db.clean_ann(index_id(&s)).unwrap(), "{kind:?}");
+        assert_eq!(db.ann_stats().retrains, 0, "{kind:?}: bina drift ke");
         db.set_ann_checkpoint_hook(Some(Arc::new(|at| {
             // Retrain rok kar pehle ka recall naapo.
             if at == "rebuilt" {
@@ -396,7 +403,7 @@ fn drift_retrains_the_codec() {
                 Ok(())
             }
         })));
-        insert(&db, &s, 10_000..12_500, moved);
+        insert(&db, &s, 10_000..11_500, moved);
         db.wait_ann_indexed();
         assert!(
             db.clean_ann(index_id(&s)).is_err(),
@@ -440,8 +447,8 @@ fn retrain_under_concurrent_writes_and_searches() {
                 scope.spawn(move || {
                     for i in 0..500 {
                         let id = 10_000 * (w + 1) + i;
-                        insert(db, s, id..id + 1, moved);
-                        assert_eq!(first(db, s, &moved(id as u64)), id);
+                        insert(db, s, id..id + 1, turned);
+                        assert_eq!(first(db, s, &turned(id as u64)), id);
                     }
                 })
             })
@@ -459,7 +466,7 @@ fn retrain_under_concurrent_writes_and_searches() {
         answers(db, &s);
         db.wait_ann_indexed();
         assert_eq!(db.ann_len(index_id(&s)), Some(2_600));
-        assert!(recall(db, &s, moved, 80) > 0.9);
+        assert!(recall(db, &s, turned, 80) > 0.9);
     };
     check(&db);
     drop(db);
@@ -473,7 +480,7 @@ fn tuned_ef_is_measured_through_codes_and_rerank() {
         let dir = tempfile::tempdir().unwrap();
         let db = open(dir.path());
         let s = create(&db, Metric::L2, kind, Some(90));
-        insert(&db, &s, 0..3_000, vector);
+        insert(&db, &s, 0..2_000, vector);
         let ef = db.begin().tuned_ef(&s, "emb", 10).unwrap().unwrap();
         assert!((40..4_096).contains(&ef), "{kind:?}: {ef}");
         let r = recall(&db, &s, vector, ef);

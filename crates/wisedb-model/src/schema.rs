@@ -107,17 +107,24 @@ impl Quantization {
         *self == Self::None
     }
 
-    /// Rerank: `k` nateejon ke liye code se chune itne candidates asli f32 vectors se dobara score hote hain. f32
-    /// graph mein `k` hi (uska distance pehle se asli hai).
-    pub fn candidates(&self, k: usize) -> usize {
+    /// Rerank: `k` nateejon ke liye, `ef` chaudi beam se, itne sabse paas ke candidates asli f32 vectors se dobara
+    /// score hote hain. Kam se kam `k * RERANK_FACTOR`.
+    ///
+    /// - `None`: `k` hi (graph ka distance pehle se asli hai).
+    /// - `Sq8`: andaaza itna sahi hai ki `4k` ke aage kuch nahi milta.
+    /// - `Pq` / `Binary`: poori beam. Inka andaaza mota hai: `4k` par recall ek jagah atak jaata, chahe `ef` kitna bhi
+    ///   badhao. Poori beam rerank karne se `ef` hi (haath se ya auto-tune se) recall ka control rehta hai.
+    pub fn candidates(&self, k: usize, ef: usize) -> usize {
+        let least = k.saturating_mul(RERANK_FACTOR);
         match self {
             Self::None => k,
-            _ => k.saturating_mul(RERANK_FACTOR),
+            Self::Sq8 => least,
+            Self::Pq | Self::Binary => least.max(ef),
         }
     }
 }
 
-/// [`Quantization::candidates`] ka guna.
+/// [`Quantization::candidates`] ka kam se kam guna.
 pub const RERANK_FACTOR: usize = 4;
 
 /// HNSW (ANN) index ke settings. `None` fields = default.

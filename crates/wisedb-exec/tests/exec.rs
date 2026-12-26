@@ -519,3 +519,45 @@ fn vector_index_recall_target_picks_ef_itself() {
         assert!(matches!(e.run(bad), Err(ExecError::BadValue(_))), "{bad}");
     }
 }
+
+// Day 62: `kw_quant` DDL se index sach mein codes rakhta hai (RAM ghatti hai), aur distance phir bhi exact.
+#[test]
+fn vector_index_quantization_from_ddl() {
+    let dir = TempDir::new().unwrap();
+    let mgr = TxnManager::open(Arc::new(MvccDb::open(dir.path()).unwrap())).unwrap();
+    let db = ModelDb::new(mgr);
+    let mut e = Env {
+        _dir: dir,
+        lang: Language::from_toml(include_str!("../../../lang/test.lang.toml")).unwrap(),
+        ex: Executor::new(Arc::clone(&db)).with_default_metric(Metric::L2),
+        s: Session::new(),
+    };
+    e.ok("kw_make kw_tbl pts ( id t_int, emb t_vec(32) ) kw_key ( id )");
+    let point = |i: u64| {
+        let x = |d: u64| (i.wrapping_mul(d * 2 + 3).wrapping_mul(0x9E37_79B9) >> 7) % 100;
+        let coords: Vec<String> = (0..32).map(|d| x(d).to_string()).collect();
+        format!("[{}]", coords.join(","))
+    };
+    for chunk in 0..3u64 {
+        let rows: Vec<String> = (chunk * 500..(chunk + 1) * 500)
+            .map(|i| format!("({i}, {})", point(i)))
+            .collect();
+        e.ok(&format!(
+            "kw_put pts ( id, emb ) kw_rows {}",
+            rows.join(",")
+        ));
+    }
+    let mut bytes = Vec::new();
+    for kind in ["kw_full", "kw_sq", "kw_pq", "kw_bits"] {
+        e.ok(&format!("kw_make kw_ann pts.emb kw_ef 100 kw_quant {kind}"));
+        let text = format!("kw_near 1 kw_in pts.emb kw_to {}", point(700));
+        let QueryResult::Scored { rows, .. } = e.ok(&text) else {
+            panic!("Scored chahiye")
+        };
+        // Apna hi vector: distance theek 0 (code ka andaaza nahi).
+        assert_eq!((rows[0].0[0].clone(), rows[0].1), (i(700), 0.0), "{kind}");
+        db.wait_ann_indexed();
+        bytes.push(db.ann_memory_bytes());
+    }
+    assert!(bytes[1..].iter().all(|&b| b < bytes[0]), "{bytes:?}");
+}

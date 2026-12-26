@@ -3,6 +3,7 @@
 use wisedb_model::{FlatIndex, Metric, SearchStats};
 use wisedb_vecbench::data::{read_fvecs, recall, synthetic, write_fvecs};
 use wisedb_vecbench::index::{make, BuildParams};
+use wisedb_vecbench::quant;
 use wisedb_vecbench::run::{sweep, Config};
 
 #[test]
@@ -128,4 +129,60 @@ fn option_spec_parsing() {
     for bad in ["", "al", "all+warp", "all+", "legacy-"] {
         assert_eq!(parse_options(bad), None, "{bad}");
     }
+}
+
+#[test]
+fn quant_sweep_shows_what_rerank_gives_back() {
+    let base = synthetic(3_000, 32, 40, 7);
+    let queries = synthetic(40, 32, 40, 7);
+    let mut flat = FlatIndex::new(32, Metric::L2);
+    for i in 0..base.len() {
+        flat.insert(i as u64, base.row(i).to_vec()).expect("insert");
+    }
+    let gt: Vec<Vec<u32>> = (0..queries.len())
+        .map(|q| {
+            let hits = flat.search(queries.row(q), 10, None).expect("search");
+            hits.into_iter().map(|h| h.0 as u32).collect()
+        })
+        .collect();
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cfg = Config {
+        dataset: "syn".into(),
+        metric: Metric::L2,
+        variants: vec![],
+        ms: vec![8],
+        efcs: vec![60],
+        efs: vec![100],
+        threads: 2,
+        runs: 1,
+        flat_queries: 0,
+        recall100: false,
+        out: dir.path().to_path_buf(),
+        build_threads: 2,
+        targets: vec![],
+    };
+    let codecs = ["none", "sq8", "pq8", "binary"].map(String::from);
+    let run = |codecs: &[String]| quant::sweep(&cfg, codecs, &[0, 8], &base, &queries, &gt);
+    assert!(run(&["pq0x".into()]).is_err(), "galat naam");
+    run(&codecs).expect("sweep");
+    let read = |p: &str| std::fs::read_to_string(dir.path().join("syn").join(p)).expect(p);
+    let recall = |p: &str| -> f64 {
+        let text = read(p);
+        let row: Vec<&str> = text.lines().nth(1).expect("row").split(',').collect();
+        row[8].parse().expect("recall")
+    };
+    let exact = recall("none_x0.csv");
+    assert!(exact > 0.95, "f32: {exact}");
+    // Binary akele kamzor, rerank se wapas.
+    let (raw, reranked) = (recall("binary_x0.csv"), recall("binary_x8.csv"));
+    assert!(reranked > raw + 0.1, "binary: {raw} -> {reranked}");
+    assert!(recall("sq8_x8.csv") > exact - 0.02);
+    // Bytes: har quantizer f32 se chhota.
+    let sizes: Vec<usize> = read("quantize.csv")
+        .lines()
+        .skip(1)
+        .map(|l| l.rsplit(',').next().expect("bytes").parse().expect("n"))
+        .collect();
+    assert_eq!(sizes.len(), 4);
+    assert!(sizes[1..].iter().all(|&b| b < sizes[0]), "{sizes:?}");
 }

@@ -197,7 +197,7 @@ impl ModelTxn {
                             };
                             let found = g.hnsw.search(
                                 query,
-                                g.candidates(want), // quantized: zyada candidates, neeche asli vectors se rerank
+                                g.candidates(want, ef), // quantized: zyada candidates, neeche asli vectors se rerank
                                 ef,
                                 if set.is_some() { Some(&accept) } else { None },
                             )?;

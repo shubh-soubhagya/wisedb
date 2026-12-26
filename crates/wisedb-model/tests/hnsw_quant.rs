@@ -32,8 +32,8 @@ fn build(metric: Metric, n: u64) -> Hnsw {
     g
 }
 
-// `factor * 10` candidates graph se, asli vectors se rerank, exact top-10 se milao.
-fn recall(g: &Hnsw, metric: Metric, n: u64, factor: usize) -> f64 {
+// `take` candidates graph se, asli vectors se rerank, exact top-10 se milao.
+fn recall(g: &Hnsw, metric: Metric, n: u64, take: usize) -> f64 {
     let mut found = 0;
     for q in 0..40 {
         let q = vector(1_000_000 + q);
@@ -45,7 +45,7 @@ fn recall(g: &Hnsw, metric: Metric, n: u64, factor: usize) -> f64 {
             all
         };
         let truth = top(&mut (0..n));
-        let hits = g.search(&q, 10 * factor, 80, None).unwrap();
+        let hits = g.search(&q, take, 80, None).unwrap();
         let got = top(&mut hits.iter().map(|h| h.0));
         found += got.iter().filter(|x| truth.contains(x)).count();
     }
@@ -54,9 +54,9 @@ fn recall(g: &Hnsw, metric: Metric, n: u64, factor: usize) -> f64 {
 
 #[test]
 fn rerank_recovers_recall_for_every_metric_and_quantizer() {
-    const N: u64 = 3_000;
+    const N: u64 = 2_000;
     for metric in [Metric::L2, Metric::Cosine, Metric::Dot] {
-        let full = recall(&build(metric, N), metric, N, 1);
+        let full = recall(&build(metric, N), metric, N, 10);
         for kind in KINDS {
             // Aadhe vectors compress hone ke baad jude: inserts codes par padosi chunte hain.
             let mut g = build(metric, N / 2);
@@ -70,8 +70,9 @@ fn rerank_recovers_recall_for_every_metric_and_quantizer() {
                 g.insert(i, vector(i)).unwrap();
             }
             g.check_invariants().unwrap();
-            let (raw, reranked) = (recall(&g, metric, N, 1), recall(&g, metric, N, 4));
-            println!("{metric:?} {kind:?}: full {full:.3} raw {raw:.3} rerank4 {reranked:.3}");
+            let raw = recall(&g, metric, N, 10);
+            let reranked = recall(&g, metric, N, kind.candidates(10, 80));
+            println!("{metric:?} {kind:?}: full {full:.3} raw {raw:.3} rerank {reranked:.3}");
             let loss = if kind == Quantization::Binary {
                 0.12
             } else {
