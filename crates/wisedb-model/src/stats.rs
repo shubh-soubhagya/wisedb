@@ -146,7 +146,7 @@ pub struct TableStats {
     pub rows: u64,
     /// Ek row ka average size (bytes).
     pub avg_row_bytes: f64,
-    /// Indexed columns (primary key + secondary index) ke stats, column number se.
+    /// Indexed columns (primary key + secondary index + vector partition) ke stats, column number se.
     pub columns: BTreeMap<usize, ColumnStats>,
     /// Inverted indexes ke stats, index id se.
     #[serde(default)]
@@ -394,6 +394,8 @@ fn collect(txn: &Txn, schema: &TableSchema) -> Result<TableStats> {
                 .iter()
                 .copied()
                 .chain(schema.indexes.iter().flat_map(|ix| ix.columns()))
+                // vector index ka partition column (Day 63)
+                .chain(schema.vector_cols.iter().filter_map(|v| v.partition()))
                 .map(|c| (c, ColumnBuilder::new()))
                 .collect();
             for item in ModelStore::scan_rows_iter(txn, schema, None)? {

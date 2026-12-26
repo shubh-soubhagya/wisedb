@@ -1,10 +1,13 @@
 //! Hybrid query: relational filter + vector nearest-neighbour, **ek snapshot par**.
 //!
-//! Do strategies, `Auto` matching rows ki ginti dekhkar chunta hai:
+//! Raaste (kaun sa kab: [`FilterEstimate::choose`], numbers `docs/decisions/0054`):
 //! - **PreFilter**: filter (index se) pehle, jo pks mile sirf unpar **exact** distance. Matching kam hon to tez aur
 //!   bilkul sahi; graph banane ki zaroorat bhi nahi.
 //! - **FilteredAnn**: matching zyada hon to HNSW search mein filter closure (node -> pk matching set mein hai?);
-//!   `k` nateeje na milein to `ef` double karke dobara.
+//!   `k` nateeje na milein to `ef` double karke dobara. Matching rows query se door hon to **Acorn**: sirf matching
+//!   nodes par 2-hop walk.
+//! - **PostFilter** / **Partition** ([`ModelTxn::checked_search`]): matching rows ki list banaye bina, graph (ya us
+//!   partition ke graph) ke nazdeeki rows par seedha filter.
 //!
 //! Filter ka matching set is transaction ke snapshot se (apni likhi hui samet) aata hai, aur har nateeje ka vector
 //! bhi wahin se verify hota hai (dekho `ann.rs`).
@@ -19,7 +22,7 @@ use crate::encoding::{decode_key, encode_key};
 use crate::error::{ModelError, Result};
 use crate::hnsw::SearchStats;
 use crate::keys::vector_prefix;
-use crate::schema::TableSchema;
+use crate::schema::{Quantization, TableSchema};
 use crate::store::ModelStore;
 use crate::vector::{decode_vector, distance};
 
@@ -42,7 +45,7 @@ pub enum Filter {
 /// Strategy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HybridStrategy {
-    /// Matching ki ginti se khud chuno.
+    /// Matching ki ginti se `PreFilter` ya `FilteredAnn`.
     Auto,
     /// Filter pehle, matching rows par exact.
     PreFilter,
@@ -101,6 +104,71 @@ pub struct HybridResult {
 const SEEDS: usize = 8;
 // `PostFilter`: `k` matching milne ko jitne nodes ki ummeed hai, beam usse itna guna.
 const POST_MARGIN: f64 = 3.0;
+
+// Planner ki kimat, microsecond mein (Day 63, `bench_ann_filter`: 1 thread, garam cache). Asal waqt machine aur vector
+// ki lambai ke saath badalta hai; chunaav sirf inke aapsi anupaat se hota hai.
+// Storage se ek row / vector padhna + exact distance.
+const ROW_US: f64 = 30.0;
+// Filter wale graph walk mein ek node.
+const NODE_US: f64 = 0.6;
+/// Secondary index se ek matching primary key nikaalna (µs).
+pub const LIST_KEY_US: f64 = 2.0;
+/// Poori table scan karke filter karna, har row (µs).
+pub const SCAN_ROW_US: f64 = 5.0;
+
+// `matched / rows` filter ke saath graph walk ka kharch. Beam ko `ef` maanne wale chahiye, to dekhe gaye nodes
+// lagbhag `(ef / hissa)^0.7` se badhte hain; `rows` se zyada kabhi nahi.
+fn walk_us(rows: f64, matched: f64, ef: usize) -> f64 {
+    NODE_US * (60.0 * (ef as f64 * rows / matched.max(1.0)).powf(0.7)).min(rows)
+}
+
+/// Itni ya kam matching rows ho to sab par exact distance (`PreFilter`) graph walk se sasta hai. `rows` = table ki rows.
+pub fn prefilter_threshold(rows: u64, ef: usize) -> usize {
+    // `ROW_US * m = walk_us(m)` ka hal. `ef` se kam rows par graph ko bhi lagbhag sab dekhne padte hain.
+    let rows = rows as f64;
+    let bend = (NODE_US * 60.0 / ROW_US * (ef as f64 * rows).powf(0.7)).powf(1.0 / 1.7);
+    (bend.min(NODE_US * rows / ROW_US) as usize).max(ef)
+}
+
+/// Filter wali search ke baare mein planner ko stats se kya pata hai.
+#[derive(Clone, Copy, Debug)]
+pub struct FilterEstimate {
+    /// Table ki rows.
+    pub rows: f64,
+    /// Kitna hissa (0..=1) poora filter maanega.
+    pub share: f64,
+    /// Filter `partition column == value` maangta ho to us partition ka hissa (0..=1).
+    pub partition: Option<f64>,
+    /// Matching rows ki list banane ka kharch (µs).
+    pub list_us: f64,
+}
+
+impl FilterEstimate {
+    /// Sabse sasta raasta: `Partition` / `PostFilter` ([`ModelTxn::checked_search`]), ya `Auto` = matching rows ki list
+    /// banao aur asli ginti se [`prefilter_threshold`] par `PreFilter` / `FilteredAnn`.
+    ///
+    /// `kind`: codes wale graph par `k` se zyada maanne wali rows padhni padti hain (rerank).
+    pub fn choose(&self, k: usize, ef: usize, kind: Quantization) -> HybridStrategy {
+        let rows = self.rows.max(1.0);
+        let matched = (rows * self.share).clamp(1.0, rows);
+        let k = kind.candidates(k, k * POST_MARGIN as usize) as f64;
+        // Itne maanne wale milne tak nazdeek ki rows padho; `within` rows mein se `matched` maante hain.
+        let checked = |within: f64| ROW_US * (k * within / matched).min(within);
+        let search = (ROW_US * matched).min(walk_us(rows, matched, ef) + ROW_US * k);
+        let mut best = (HybridStrategy::Auto, self.list_us + search);
+        let post = (HybridStrategy::PostFilter, checked(rows));
+        let own = self.partition.map(|p| {
+            let within = (rows * p).clamp(matched, rows);
+            (HybridStrategy::Partition, checked(within))
+        });
+        for way in own.into_iter().chain([post]) {
+            if way.1 < best.1 {
+                best = way;
+            }
+        }
+        best.0
+    }
+}
 
 /// [`ModelTxn::checked_search`] kahan aur kitna dhoondhe.
 #[derive(Clone, Debug)]

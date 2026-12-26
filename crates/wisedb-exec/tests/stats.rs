@@ -244,29 +244,124 @@ fn a_selective_inverted_index_beats_a_common_secondary_index() {
     assert_eq!(ids, [0, 200, 400, 600, 800]);
 }
 
+// Nearest ka jawab: (id, distance).
+fn near(env: &Env, text: &str) -> Vec<(i64, f32)> {
+    let QueryResult::Scored { rows, .. } = env.auto(text) else {
+        panic!("Scored chahiye")
+    };
+    rows.iter()
+        .map(|(row, d)| match row[0] {
+            Datum::Int(i) => (i, *d),
+            ref other => panic!("{other:?}"),
+        })
+        .collect()
+}
+
+// Bikhra hua 4d point.
+fn point(i: i64) -> String {
+    let x = |m: i64| (i * m + 13) % 101;
+    format!("[{}, {}, {}, {}]", x(37), x(59), x(71), x(89))
+}
+
 #[test]
 fn hybrid_strategy_follows_selectivity() {
     let env = Env::new(&[
-        "kw_make kw_tbl v (id t_int, n t_int, e t_vec(4)) kw_key (id)",
-        "kw_make kw_ann v . e",
+        "kw_make kw_tbl v (id t_int, n t_int, c t_int, e t_vec(4)) kw_key (id)",
+        "kw_make kw_idx v . c",
+        // wahi data, bina vector index: hamesha exact
+        "kw_make kw_tbl w (id t_int, n t_int, c t_int, e t_vec(4)) kw_key (id)",
     ]);
-    env.fill("kw_put v (id, n, e)", 2000, |i| {
-        format!("({i}, {i}, [{}, {}, 1, 1])", i % 7, i % 11)
-    });
-    let near = |limit: i64| format!("kw_near 3 kw_in v . e kw_to [1, 1, 1, 1] kw_when n < {limit}");
-    // bina stats: tay seema (1000 rows)
-    assert!(env
-        .explain(&near(1200))
-        .0
-        .starts_with("Nearest[FilteredAnn]"));
+    for table in ["v", "w"] {
+        env.fill(&format!("kw_put {table} (id, n, c, e)"), 3000, |i| {
+            format!("({i}, {i}, {}, {})", i64::from(i % 300 == 0), point(i))
+        });
+    }
+    env.auto("kw_make kw_ann v . e");
+    // Plan dekho, aur saath mein jawab ko exact se milao.
+    let plan = |cond: &str| {
+        let ask = |table: &str| {
+            format!("kw_near 3 kw_in {table} . e kw_to [50, 50, 50, 50] kw_when {cond}")
+        };
+        let (got, want) = (near(&env, &ask("v")), near(&env, &ask("w")));
+        assert_eq!(got.len(), want.len(), "{cond}");
+        let far = |rows: &[(i64, f32)]| rows.last().map_or(0.0, |r| r.1);
+        assert!(far(&got) <= far(&want) * 1.2, "{cond}: {got:?} {want:?}");
+        env.explain(&ask("v")).0
+    };
+    // bina stats: matching rows ki list, phir asli ginti se
+    near(&env, "kw_near 3 kw_in v . e kw_to [1, 1, 1, 1]");
+    assert_eq!(plan("n < 1200"), "Nearest[FilteredAnn] filter=SeqScan");
+    assert_eq!(plan("n < 50"), "Nearest[PreFilter] filter=SeqScan");
     env.auto("kw_analyze v");
-    let (plan, _, actual) = env.explain(&near(1200));
-    assert_eq!(plan, "Nearest[PreFilter] filter=SeqScan");
-    assert_eq!(actual, 3);
-    assert!(env
-        .explain(&near(1900))
-        .0
-        .starts_with("Nearest[FilteredAnn]"));
+    // bahut rows maanti hain: list banana hi mehnga
+    assert_eq!(plan("n < 1200"), "Nearest[PostFilter] filter=RowCheck");
+    assert_eq!(plan("c == 0"), "Nearest[PostFilter] filter=RowCheck");
+    // kam rows, index se
+    assert_eq!(plan("c == 1"), "Nearest[PreFilter] filter=IndexScan(c)");
+    assert_eq!(plan("id < 20"), "Nearest[PreFilter] filter=PkRange");
+    // Purane stats: ab c == 1 wali ek bhi nahi bachi, aur sab n bade ho gaye. Jawab phir bhi poora.
+    env.auto("kw_del kw_from v kw_when n < 2990");
+    env.auto("kw_del kw_from w kw_when n < 2990");
+    plan("n < 2995");
+    plan("c == 0");
+    plan("c == 1");
+    // Galat filter ki galti har raaste par dikhe.
+    let mut s = Session::new();
+    for cond in ["nope == 1", "n == 'x'"] {
+        let ask = format!("kw_near 3 kw_in v . e kw_to [1, 1, 1, 1] kw_when {cond}");
+        assert!(env.run(&mut s, &ask).is_err(), "{cond}");
+    }
+}
+
+#[test]
+fn a_partitioned_vector_index_is_used_for_its_column() {
+    let env = Env::new(&[
+        "kw_make kw_tbl v (id t_int, team t_text, f t_float, n t_int, e t_vec(4)) kw_key (id)",
+        "kw_make kw_tbl w (id t_int, team t_text, f t_float, n t_int, e t_vec(4)) kw_key (id)",
+    ]);
+    for table in ["v", "w"] {
+        env.fill(&format!("kw_put {table} (id, team, f, n, e)"), 1500, |i| {
+            let team = if i % 3 == 0 { "a" } else { "b" };
+            format!("({i}, '{team}{}', {}.0, {i}, {})", i % 2, i % 4, point(i))
+        });
+    }
+    let ask = |table: &str, cond: &str| {
+        format!("kw_near 5 kw_in {table} . e kw_to [50, 50, 50, 50] kw_when {cond}")
+    };
+    let check = |conds: &[(&str, &str)]| {
+        for (cond, plan) in conds {
+            let (got, want) = (near(&env, &ask("v", cond)), near(&env, &ask("w", cond)));
+            assert_eq!(got, want, "{cond}");
+            let (used, _, _) = env.explain(&ask("v", cond));
+            assert!(used.starts_with(plan), "{cond}: {used}");
+        }
+    };
+    env.auto("kw_make kw_ann v . e kw_split_by team");
+    let teams = [
+        ("team == 'a0'", "Nearest[Partition]"),
+        ("team == 'b1' kw_and n < 700", "Nearest[Partition]"),
+        ("team == 'koi nahi'", "Nearest[Partition]"),
+        // do teams ek saath: ek partition kaafi nahi
+        ("team == 'a0' kw_or team == 'b1'", "Nearest["),
+        ("n < 700", "Nearest["),
+    ];
+    check(&teams); // bina stats
+    env.auto("kw_analyze v");
+    check(&teams);
+    // Float: 0.0 aur -0.0 barabar hain par alag groups; Int literal Float column par.
+    env.auto("kw_put v (id, team, f, n, e) kw_rows (9000, 'a0', -0.0, 1, [50, 50, 50, 50])");
+    env.auto("kw_put w (id, team, f, n, e) kw_rows (9000, 'a0', -0.0, 1, [50, 50, 50, 50])");
+    env.auto("kw_make kw_ann v . e kw_split_by f");
+    check(&[("f == 2", "Nearest[Partition]"), ("f == 0", "Nearest[")]);
+
+    let mut s = Session::new();
+    for bad in [
+        "kw_make kw_ann v . e kw_split_by nope",
+        "kw_make kw_ann v . e kw_split_by e",
+        "kw_make kw_ann v . e kw_recall 95 kw_split_by team",
+    ] {
+        assert!(env.run(&mut s, bad).is_err(), "{bad}");
+    }
 }
 
 #[test]

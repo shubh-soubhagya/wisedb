@@ -16,9 +16,9 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use wisedb_model::vector::distance;
 use wisedb_model::{
-    CheckedOptions, ColType, ColumnDef, DataModel, Datum, Durability, Filter, HnswSettings,
-    HybridOptions, HybridStrategy, Metric, ModelDb, ModelError, ModelTxn, Quantization,
-    TableSchema, VectorColDef,
+    CheckedOptions, ColType, ColumnDef, DataModel, Datum, Durability, Filter, FilterEstimate,
+    HnswSettings, HybridOptions, HybridStrategy, Metric, ModelDb, ModelError, ModelTxn,
+    Quantization, TableSchema, VectorColDef, LIST_KEY_US, SCAN_ROW_US,
 };
 use wisedb_storage::{MvccDb, WorkMem};
 use wisedb_txn::TxnManager;
@@ -306,10 +306,43 @@ fn main() {
             at.elapsed().as_secs_f64(),
             db.ann_memory_bytes() / n
         );
+        let at = Instant::now();
+        for q in &queries {
+            t.vector_search_ann(&s, "emb", q, K, 64).expect("search");
+        }
+        let us = at.elapsed().as_secs_f64() * 1e6 / queries.len() as f64;
+        println!("# bina filter, ef 64: {us:.0} us");
         s
     };
     println!("# rows={n} dim={dim} queries={}", queries.len());
     println!("case,share,mode,ef,recall10,qps_1t,mean_us,gave_up");
+    // Bina index ke filter ko poori table padhni padti hai: planner ka `SCAN_ROW_US`.
+    let at = Instant::now();
+    let seen = db.begin().scan_rows(&s, None).expect("scan").len();
+    println!(
+        "# scan: {:.2} us har row",
+        at.elapsed().as_secs_f64() * 1e6 / seen as f64
+    );
+    // Planner in cases mein kya chunega (index wala filter / bina index ka / partition).
+    for case in &cases {
+        let pick = |list_us: f64, partition: Option<f64>| {
+            let known = FilterEstimate {
+                rows: n as f64,
+                share: case.share,
+                partition,
+                list_us,
+            };
+            known.choose(K, 64, quantization)
+        };
+        let rows = n as f64;
+        println!(
+            "# planner {}: index {:?}, scan {:?}, partition {:?}",
+            case.name,
+            pick(LIST_KEY_US * rows * case.share, None),
+            pick(SCAN_ROW_US * rows, None),
+            pick(LIST_KEY_US * rows * case.share, Some(case.share)),
+        );
+    }
     let s = index(None);
     let all: Vec<&Case> = cases.iter().collect();
     let modes = [

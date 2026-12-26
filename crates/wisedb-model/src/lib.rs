@@ -36,7 +36,10 @@ pub use encoding::{
 pub use error::{ModelError, Result};
 pub use family::TableFamilySpec;
 pub use hnsw::{FlatIndex, Hnsw, HnswOptions, HnswParams, Reorder, SearchStats};
-pub use hybrid::{CheckedOptions, Filter, HybridHit, HybridOptions, HybridResult, HybridStrategy};
+pub use hybrid::{
+    prefilter_threshold, CheckedOptions, Filter, FilterEstimate, HybridHit, HybridOptions,
+    HybridResult, HybridStrategy, LIST_KEY_US, SCAN_ROW_US,
+};
 pub use indexer::{AnnStats, DEFAULT_MAX_DELTA};
 pub use inverted::{InvertedIndex, Probe};
 pub use json_path::{JsonPath, PathSeg, MAX_JSON_DEPTH};

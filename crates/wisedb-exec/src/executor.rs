@@ -12,16 +12,18 @@ use std::sync::Arc;
 use serde_json::Value;
 use wisedb_lang::{Expr, IndexKind, KeySpec, Op, OrderKey, PathAssign, Projection, ReadCheck};
 use wisedb_model::{
-    ColType, ColumnDef, ConflictMode, DataModel, Datum, Filter, HnswSettings, HybridOptions,
-    HybridStrategy, JsonPath, MergeKind, Metric, ModelDb, ModelTxn, PathSeg, TableSchema,
-    VectorColDef, MAX_JSON_DEPTH,
+    prefilter_threshold, CheckedOptions, ColType, ColumnDef, ConflictMode, DataModel, Datum,
+    Filter, FilterEstimate, HnswSettings, HybridOptions, HybridResult, HybridStrategy, IndexDef,
+    JsonPath, MergeKind, Metric, ModelDb, ModelTxn, PathSeg, TableSchema, VectorColDef,
+    LIST_KEY_US, MAX_JSON_DEPTH, SCAN_ROW_US,
 };
 use wisedb_storage::{Component, MemoryAccountant, MemoryUsage, Reservation, Ts, WorkMem};
 
 use crate::applier::{Applier, LocalApplier, PendingCommit};
+use crate::cost;
 use crate::error::{ExecError, Result};
 use crate::eval::{compare, eval, json_to_datum, RowView};
-use crate::plan::{sorted, Plan};
+use crate::plan::{column_bounds, conjuncts, sorted, Plan};
 use crate::session::{ExecLimits, QueryResult, Session};
 
 /// Jab index par `ef` nahi diya: search ka default beam.
@@ -1446,18 +1448,7 @@ impl Executor {
                 out
             }
             Some(f) => {
-                let plan = self.plan_filter(txn, schema, f, work)?;
-                let opts = HybridOptions {
-                    ef,
-                    // Index na ho to exact (matching rows par), warna Auto.
-                    strategy: if vc.hnsw.is_some() {
-                        HybridStrategy::Auto
-                    } else {
-                        HybridStrategy::PreFilter
-                    },
-                    prefilter_threshold: self.prefilter_threshold(schema, ef),
-                };
-                let found = txn.hybrid_search_bounded(schema, col, query, k, &plan, &opts, work)?;
+                let found = self.nearest_where(txn, schema, vc, query, k, ef, f, work)?;
                 used = Some(found.strategy);
                 found
                     .hits
@@ -1469,14 +1460,95 @@ impl Executor {
         Ok((QueryResult::Scored { cols, rows }, used))
     }
 
-    // Kitni matching rows tak PreFilter (exact) sasta hai? PreFilter `matched` distance naapta hai; FilteredAnn lagbhag
-    // `ef * M / selectivity`. Barabari `matched = sqrt(ef * M * rows)` par. Stats na hon to purana default.
-    fn prefilter_threshold(&self, schema: &TableSchema, ef: usize) -> usize {
-        const GRAPH_DEGREE: f64 = 16.0;
-        match self.db.table_stats(schema) {
-            Some(s) if s.rows > 0 => (ef as f64 * GRAPH_DEGREE * s.rows as f64).sqrt() as usize,
-            _ => HybridOptions::default().prefilter_threshold,
+    // Filter wali nearest search (Day 63). Stats se sabse sasta raasta; `checked_search` pakka jawab na de paaye (rows
+    // query se door, ya stats purane) to matching rows ki list wala raasta, jo hamesha chalta hai.
+    #[allow(clippy::too_many_arguments)]
+    fn nearest_where(
+        &self,
+        txn: &ModelTxn,
+        schema: &TableSchema,
+        vc: &VectorColDef,
+        query: &[f32],
+        k: usize,
+        ef: usize,
+        f: &Expr,
+        work: &mut WorkMem,
+    ) -> Result<HybridResult> {
+        let col = &schema.columns[vc.col].name;
+        let in_graph = self.db.ann_len(vc.index_id).map(|n| n as u64);
+        // Khaali table par bane stats se kuch pata nahi chalta.
+        let stats = self.db.table_stats(schema).filter(|s| s.rows > 0);
+        if let Some(hnsw) = vc.hnsw {
+            // Anjaan column jaisi galti yahin pakdi jaati hai, chahe koi row padhi jaaye ya nahi.
+            let source = self.plan_select(schema, Some(f), &[], None)?;
+            let mut conj = Vec::new();
+            conjuncts(f, &mut conj);
+            let value = vc.partition().and_then(|c| {
+                let value = column_bounds(schema.columns.get(c)?, &conj).eq?;
+                Some((c, value))
+            });
+            let (strategy, share) = match &stats {
+                Some(s) => {
+                    let share = (cost::estimate_rows(schema, s, Some(f)) / s.rows as f64).min(1.0);
+                    let partition = value.as_ref().map(|(c, v)| cost::eq_fraction(s, *c, v));
+                    let rows = s.rows.max(in_graph.unwrap_or(0)) as f64;
+                    let list_us = match indexed_eq(schema, f) {
+                        Some(_) => LIST_KEY_US * rows * share,
+                        None => {
+                            let part = cost::scan_share(schema, s, &source, share);
+                            SCAN_ROW_US * rows * part
+                        }
+                    };
+                    let known = FilterEstimate {
+                        rows,
+                        share,
+                        partition,
+                        list_us,
+                    };
+                    match (known.choose(k, ef, hnsw.quantization), partition) {
+                        (HybridStrategy::Partition, Some(p)) => {
+                            (HybridStrategy::Partition, (share / p).min(1.0))
+                        }
+                        (strategy, _) => (strategy, share),
+                    }
+                }
+                // Stats nahi: partition ka apna graph phir bhi achha daanv hai, baaki list se.
+                None if value.is_some() => {
+                    let alone = matches!(f, Expr::Cmp { .. });
+                    let share = if alone { 1.0 } else { cost::DEFAULT_EQ };
+                    (HybridStrategy::Partition, share)
+                }
+                None => (HybridStrategy::Auto, 0.0),
+            };
+            if strategy != HybridStrategy::Auto {
+                let opts = CheckedOptions {
+                    ef,
+                    share,
+                    partition: value
+                        .filter(|_| strategy == HybridStrategy::Partition)
+                        .map(|(_, v)| v),
+                };
+                let test = |row: &[Datum]| eval(f, &RowRef { schema, row }, true);
+                if let Some(found) = txn.checked_search(schema, col, query, k, &opts, test, work)? {
+                    return Ok(found);
+                }
+            }
         }
+        let plan = self.plan_filter(txn, schema, f, work)?;
+        let opts = HybridOptions {
+            ef,
+            // Index na ho to exact (matching rows par), warna Auto.
+            strategy: if vc.hnsw.is_some() {
+                HybridStrategy::Auto
+            } else {
+                HybridStrategy::PreFilter
+            },
+            prefilter_threshold: match in_graph.or(stats.map(|s| s.rows)) {
+                Some(rows) => prefilter_threshold(rows, ef),
+                None => HybridOptions::default().prefilter_threshold,
+            },
+        };
+        Ok(txn.hybrid_search_bounded(schema, col, query, k, &plan, &opts, work)?)
     }
 
     // ---- EXPLAIN (Day 56): statement chalao (sirf read), plan, andaazan rows (stats hon to) aur asli rows batao.
@@ -1516,6 +1588,11 @@ impl Executor {
                 let (out, used) =
                     self.nearest(txn, &schema, &col, &query, k, filter.as_ref(), work)?;
                 let plan = match (used, filter.as_ref()) {
+                    // In dono mein filter seedha nazdeeki rows par lagta hai, koi scan nahi.
+                    (
+                        Some(s @ (HybridStrategy::PostFilter | HybridStrategy::Partition)),
+                        Some(_),
+                    ) => format!("Nearest[{s:?}] filter=RowCheck"),
                     (Some(strategy), Some(f)) => {
                         let source = self.plan_select(&schema, Some(f), &[], None)?;
                         format!("Nearest[{strategy:?}] filter={}", source.describe())
@@ -1557,28 +1634,32 @@ impl Executor {
         f: &Expr,
         work: &mut WorkMem,
     ) -> Result<Filter> {
-        if let Expr::Cmp {
-            col,
-            op: wisedb_lang::CmpOp::Eq,
-            value,
-        } = f
-        {
-            if let Some(ix) = schema
-                .indexes
-                .iter()
-                .find(|ix| &schema.columns[ix.col].name == col)
-            {
-                return Ok(Filter::IndexEq {
-                    index: ix.name.clone(),
-                    value: coerce(&schema.columns[ix.col], value.clone())?,
-                });
-            }
+        if let Some((ix, value)) = indexed_eq(schema, f) {
+            return Ok(Filter::IndexEq {
+                index: ix.name.clone(),
+                value: coerce(&schema.columns[ix.col], value.clone())?,
+            });
         }
         let rows = self.select(txn, schema, Some(f), &[], None, work)?;
         Ok(Filter::PkIn(
             rows.iter().map(|r| pick(r, &schema.primary_key)).collect(),
         ))
     }
+}
+
+// Poora filter ek hi `indexed column == value` hai?
+fn indexed_eq<'a>(schema: &'a TableSchema, f: &'a Expr) -> Option<(&'a IndexDef, &'a Datum)> {
+    let Expr::Cmp {
+        col,
+        op: wisedb_lang::CmpOp::Eq,
+        value,
+    } = f
+    else {
+        return None;
+    };
+    let mut indexes = schema.indexes.iter();
+    let ix = indexes.find(|ix| &schema.columns[ix.col].name == col)?;
+    Some((ix, value))
 }
 
 // Likhe hue path ko (column, andar ka path) mein todo. Relational: pehla segment JSON column. Document: `doc.x` = `x`.

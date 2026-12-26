@@ -370,6 +370,6 @@ fn catalog_reads_v1_and_writes_v2_only_for_new_index_features() {
     // anjaana version ab bhi error
     s.name = "x".into();
     let mut out = encode_schema(&s).unwrap();
-    out[0] = 6; // 3 = inverted index (Day 55), 4 = recall target (Day 60), 5 = quantization (Day 62)
+    out[0] = 7; // 3 = inverted index (Day 55), 4 = recall target (Day 60), 5 = quantization (Day 62), 6 = partition (Day 63)
     assert!(decode_schema(&Bytes::from(out)).is_err());
 }
