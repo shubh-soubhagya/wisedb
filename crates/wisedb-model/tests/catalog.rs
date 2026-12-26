@@ -220,6 +220,7 @@ fn a_recall_target_bumps_the_schema_format_and_old_settings_still_decode() {
         ef: Some(50),
         recall: None,
         quantization: Quantization::None,
+        partition: None,
     };
     assert_eq!(schema.vector_cols[0].hnsw, Some(want));
     // Target na ho to purana version hi (purane binary padh sakein), aur JSON mein field nahi.
