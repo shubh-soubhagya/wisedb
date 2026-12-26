@@ -371,3 +371,96 @@ andar (transactions + snapshot verify samet), sirf ek hi `ef` (64): QPS curve na
 
 **Faisla:** default. Load build se 32-40x tez, recall barabar. Cleanup ke baad recall kam nahi hua. Bade dataset (1M, 1536d) aur
 thande page cache par naapa nahi.
+
+## Day 62: quantization (sq8 / pq / binary) + rerank
+
+**Hypothesis:** codes par raasta aur f32 se rerank: RAM 3-16 guna kam, recall lagbhag wahi, QPS barabar ya behtar.
+
+**Setup:** M=16, efC=200, 6 threads build, charger par. Har dataset par **ek** f32 graph, har quantizer usi ki links par.
+1000 queries (DBpedia 973), 3 runs ka median, `scripts/vecbench/quant.ps1`. `xN` = `N * 10` candidates par rerank (x0 = rerank
+nahi, graph ka apna kram; beam = saare `ef` candidates). Yahan rerank **RAM wale f32** se hai (sabse tez mumkin); "graph
+bytes" mein wo f32 **nahi** gine. DB ka asli raasta (storage se rerank) neeche alag hai. `>=` = sabse chhota beam hi target se
+upar. x0 aur x1 ek hi 10 nateeje dete hain, isliye recall@10 barabar.
+
+`pq` = dim/4 bytes, `pq16` / `pq192` = dim/8 bytes.
+
+### SIFT1M (128d, L2)
+
+QPS@0.95 1 thread; bracket = target nahi mila, sabse unchi recall:
+
+| quantizer | graph bytes/vec | train+encode s | x0 | x1 | x2 | x4 | x8 | x16 | xbeam |
+|---|---|---|---|---|---|---|---|---|---|
+| none | 689 | 0.0 | 3772 | - | - | - | - | - | - |
+| sq8 | 305 | 0.5 | 4635 | 4654 | 5041 | 4910 | >=3543 | >=2042 | 4750 |
+| pq | 209 | 7.1 | (0.698) | (0.698) | (0.890) | 4168 | >=3919 | >=2119 | 4604 |
+| pq16 | 193 | 5.4 | (0.533) | (0.533) | (0.730) | (0.874) | 1364 | >=2463 | 3417 |
+| binary | 201 | 0.8 | (0.262) | (0.262) | (0.387) | (0.526) | (0.675) | (0.804) | 699 |
+
+![sift1m](vector-results/day62/sift1m.svg)
+
+### DBpedia 100k (1536d, cosine)
+
+QPS@0.95 1 thread; bracket = target nahi mila, sabse unchi recall:
+
+| quantizer | graph bytes/vec | train+encode s | x0 | x1 | x2 | x4 | x8 | x16 | xbeam |
+|---|---|---|---|---|---|---|---|---|---|
+| none | 6321 | 0.0 | 1914 | - | - | - | - | - | - |
+| sq8 | 1717 | 0.6 | 2621 | 2709 | 2963 | >=2653 | >=1539 | >=900 | 2844 |
+| pq | 581 | 33.3 | (0.829) | (0.829) | 1105 | >=1307 | >=921 | >=546 | 1379 |
+| pq192 | 389 | 25.2 | (0.671) | (0.671) | (0.861) | 650 | >=1476 | >=895 | 1546 |
+| binary | 382 | 0.6 | (0.810) | (0.810) | 2830 | >=4077 | >=2526 | >=1504 | 4239 |
+
+![dbpedia100k](vector-results/day62/dbpedia100k.svg)
+
+### GloVe-100 (1.18M, 100d, cosine)
+
+QPS@0.9 1 thread; bracket = target nahi mila, sabse unchi recall:
+
+| quantizer | graph bytes/vec | train+encode s | x0 | x1 | x2 | x4 | x8 | x16 | xbeam |
+|---|---|---|---|---|---|---|---|---|---|
+| none | 625 | 0.0 | 766 | - | - | - | - | - | - |
+| sq8 | 281 | 0.4 | 653 | 635 | 982 | 999 | 957 | 988 | 915 |
+| pq | 206 | 6.3 | (0.506) | (0.506) | (0.669) | (0.797) | (0.875) | 687 | 807 |
+| binary | 205 | 0.8 | (0.334) | (0.334) | (0.459) | (0.594) | (0.709) | (0.799) | (0.890) |
+
+![glove100](vector-results/day62/glove100.svg)
+
+GloVe par target 0.90 hai: `M=16` par f32 bhi `ef` 640 tak 0.95 nahi pahunchta (0.940).
+
+### Recall@10, rerank ke saath aur bina (`ef` 160)
+
+| dataset | f32 | sq8 x0 | sq8 x4 | pq x0 | pq x4 | pq beam | binary x0 | binary x4 | binary beam |
+|---|---|---|---|---|---|---|---|---|---|
+| sift1m | 0.992 | 0.980 | 0.992 | 0.696 | 0.970 | 0.990 | 0.249 | 0.517 | 0.804 |
+| dbpedia100k | 0.988 | 0.977 | 0.988 | 0.824 | 0.986 | 0.987 | 0.804 | 0.984 | 0.987 |
+| glove100 | 0.856 | 0.833 | 0.855 | 0.485 | 0.743 | 0.828 | 0.333 | 0.583 | 0.753 |
+
+### DB ke andar (`bench_ann_quant`): rerank storage se, f32 RAM mein nahi
+
+100k rows, 1 thread, `ef` sweep ek process mein 3 runs ka median, block cache garam. SIFT 200 queries, DBpedia 100: recall mein
++-0.01 ka shor. "RAM/vec" = poora index: graph + codes + pk naksha. "file" = checkpoint file per vector. Storage mein f32
+(`dim * 4` bytes, disk par) har haal mein rehta hai: wahi source of truth hai.
+
+| dataset | quantizer | RAM/vec | file/vec | disk ke f32/vec | build+train+tune s | restart load s | tuned `ef` (0.95) | QPS us `ef` par (recall) | QPS `ef` 160 (recall) |
+|---|---|---|---|---|---|---|---|---|---|
+| sift1m | none | 817 | 672 | 512 | 7.5 | 0.28 | 33 | 1521 (0.970) | 347 (0.999) |
+| sift1m | sq8 | 433 | 288 | 512 | 8.4 | 0.26 | 40 | 2045 (0.980) | 1433 (0.999) |
+| sift1m | pq | 339 | 193 | 512 | 10.2 | 0.23 | 40 | 1997 (0.967) | 370 (0.999) |
+| sift1m | binary | 329 | 184 | 512 | 16.7 | 0.22 | 182 | 330 (0.938) | 351 (0.929) |
+| dbpedia100k | none | 6449 | 6304 | 6144 | 62.3 | 0.81 | 51 | 312 (0.974) | 112 (0.990) |
+| dbpedia100k | sq8 | 1845 | 1700 | 6144 | 66.3 | 0.31 | 50 | 417 (0.974) | 333 (0.988) |
+| dbpedia100k | pq | 709 | 563 | 6144 | 88.4 | 0.25 | 60 | 268 (0.975) | 112 (0.987) |
+| dbpedia100k | binary | 510 | 364 | 6144 | 69.2 | 0.23 | 52 | 354 (0.966) | 127 (0.992) |
+
+Baatein:
+- DB mein har candidate ka vector storage se padha jaata hai, aur wahi kharcha sabse bada hai. Isliye 0.95 ke paas QPS
+  lagbhag f32 jitna; `sq8` ka fayda bade `ef` par (sirf 40 candidates padhta hai, f32 / pq / binary poori beam).
+- Tuned `ef` graph ke vectors par chuna gaya hai, test queries par nahi. Binary SIFT par isi wajah se 0.95 se thoda neeche
+  (0.938) raha.
+- `sq8` ka rerank x4 se upar kuch nahi deta; x2 bhi lagbhag kaafi, par x4 ka kharcha chhota hai.
+
+**Faisla:** default `none` (format aur recall bilkul pehle jaisa). Quantization chahiye to `sq8` + rerank 4. Decision 0053.
+
+**Naapa nahi:** thanda cache / disk se rerank, 768d dataset, 1M rows DB ke andar, `M` aur `pq` ke `m` ka poora grid, bahut
+inserts ke baad codes par bani links ki recall (sirf chhote tests), NEON / AVX-512 hardware, `k` = 10 ke alawa. Peak RAM
+(build ke waqt f32) alag se nahi naapi.

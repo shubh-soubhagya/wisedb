@@ -260,3 +260,16 @@ auto-tune aur grid docs/vector-research.md "Day 60".
 | 30% delete: log lagana + cleanup | 7.75 s; graph 81.8 -> 57.3 MB | 0.9910 -> 0.9935 |
 
 Waqt = restart ke baad pehli search. Build aur cleanup ka ek-ek run. Ryzen 5 5500U, battery par (31%), OS page cache garam.
+
+## Day 62: vector quantization (`docs/vector-research.md` "Day 62")
+
+Graph + RAM wale f32 se rerank, 1 thread, recall 0.95 (GloVe 0.90). Bracket mein graph bytes/vector (rerank ke f32 alag).
+
+| dataset | f32 | sq8 x4 | pq beam | binary beam |
+|---|---|---|---|---|
+| SIFT1M, 128d L2 | 3772 (689) | 4910 (305) | 4604 (209) | 699 (201) |
+| DBpedia 100k, 1536d cosine | 1914 (6321) | >=2653 (1717) | 1379 (581) | 4239 (382) |
+| GloVe-100 1.18M, 100d | 766 (625) | 999 (281) | 807 (206) | 0.90 nahi mila (205) |
+
+DB ke andar rerank storage se hota hai: 100k rows, `ef` 160 par f32 -> sq8: SIFT 347 -> 1433 QPS (817 -> 433 bytes/vector RAM),
+DBpedia 112 -> 333 QPS (6449 -> 1845). Recall barabar. Ryzen 5 5500U, charger par, cache garam.
