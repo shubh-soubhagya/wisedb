@@ -96,7 +96,8 @@ pattern = "kw_make kw_inv <table:ident> [ . <path:path> ]"
 [commands.create_hnsw]
 op = "CreateIndex"
 index = "hnsw"
-pattern = "kw_make kw_ann <table:ident> . <col:ident> [ kw_m <m:int> ] [ kw_ef <ef:int> ] [ kw_recall <recall:int> ]"
+pattern = "kw_make kw_ann <table:ident> . <col:ident> [ kw_m <m:int> ] [ kw_ef <ef:int> ] [ kw_recall <recall:int> ] [ kw_quant <quantization:quantization> ]"
+quantizers = { none = "kw_full", sq8 = "kw_sq", pq = "kw_pq", binary = "kw_bits" }
 
 [commands.insert]
 op = "Insert"

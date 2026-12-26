@@ -6,7 +6,7 @@
 
 use std::io;
 
-use super::{Hnsw, HnswParams, MAX_LEVEL};
+use super::{Codes, Hnsw, HnswParams, MAX_LEVEL};
 use crate::ann_file::{bad, tag, Meta, Reader, Writer};
 use crate::schema::Metric;
 
@@ -79,8 +79,37 @@ impl Hnsw {
         w.end()
     }
 
-    /// Nodes `from..to` ke vectors ke bytes `out` mein jodo.
+    /// Vectors codes ke roop mein hain?
+    pub(crate) fn is_quantized(&self) -> bool {
+        self.codes.is_some()
+    }
+
+    /// QUANT section (quantized graph mein hi): codec ke parameters aur drift ka hisaab. `write_graph` ki tarah iske
+    /// dauran bhi graph nahi badalna chahiye.
+    pub(crate) fn write_codec(&self, w: &mut Writer) -> io::Result<()> {
+        let Some(codes) = &self.codes else {
+            return Ok(());
+        };
+        let bytes = codes.header();
+        w.begin(tag::QUANT, bytes.len() as u64)?;
+        w.put(&bytes)?;
+        w.end()
+    }
+
+    /// File mein vectors wale section ka tag, aur ek node ke bytes.
+    pub(crate) fn vector_section(&self) -> (u8, usize) {
+        match &self.codes {
+            None => (tag::VECTORS, self.dim * 4),
+            Some(codes) => (tag::CODES, codes.bytes_per_node()),
+        }
+    }
+
+    /// Nodes `from..to` ke vectors (ya codes) ke bytes `out` mein jodo.
     pub(crate) fn copy_vectors(&self, from: usize, to: usize, out: &mut Vec<u8>) {
+        if let Some(codes) = &self.codes {
+            out.extend_from_slice(codes.rows(from, to));
+            return;
+        }
         let mut decode = Vec::new();
         for n in from..to {
             for x in self.vectors.get(n as u32, &mut decode) {
@@ -110,7 +139,7 @@ impl Hnsw {
 
         expect(r.begin(tag::NODES)?, NODE_BYTES as usize)?;
         // Lambai file size ke andar hai, to itni jagah pehle se lena surakshit hai (beech mein dugna karke copy nahi).
-        g.reserve(count as usize);
+        g.reserve_graph(count as usize);
         for n in 0..count {
             let id = r.u64()?;
             let deleted = r.u8()? != 0;
@@ -121,7 +150,6 @@ impl Hnsw {
             g.ids.push(id);
             g.deleted.push(deleted);
             g.links.push_node(level);
-            g.count_node(level);
             if !deleted {
                 g.live += 1;
                 if g.by_id.insert(id, n).is_some() {
@@ -170,22 +198,40 @@ impl Hnsw {
 
         keys(r, &g)?;
 
-        let mut bytes = vec![0u8; dim * 4];
-        let mut vector = Vec::with_capacity(dim);
-        expect(r.begin(tag::VECTORS)?, bytes.len())?;
-        for _ in 0..count {
-            r.take(&mut bytes)?;
-            vector.clear();
-            vector.extend(
-                bytes
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|b| f32::from_le_bytes(*b)),
-            );
-            g.vectors.push(&vector); // file mein pehle se andar wala (normalize) roop
+        if meta.coded {
+            // Lambai file size ke andar hai, to itni memory maangna surakshit hai.
+            let mut header = vec![0u8; r.begin(tag::QUANT)? as usize];
+            r.take(&mut header)?;
+            r.end()?;
+            let mut codes = Codes::from_header(meta.quantization, dim, metric, &header)
+                .map_err(|e| bad(e.to_string()))?;
+            let len = r.begin(tag::CODES)?;
+            expect(len, codes.bytes_per_node())?;
+            let mut rows = vec![0u8; len as usize];
+            r.take(&mut rows)?;
+            r.end()?;
+            codes.set_rows(rows);
+            g.codes = Some(codes);
+        } else {
+            let mut bytes = vec![0u8; dim * 4];
+            let mut vector = Vec::with_capacity(dim);
+            expect(r.begin(tag::VECTORS)?, bytes.len())?;
+            g.vectors.reserve(count as usize);
+            for _ in 0..count {
+                r.take(&mut bytes)?;
+                vector.clear();
+                vector.extend(
+                    bytes
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|b| f32::from_le_bytes(*b)),
+                );
+                g.vectors.push(&vector); // file mein pehle se andar wala (normalize) roop
+            }
+            r.end()?;
         }
-        r.end()?;
+        g.recount();
 
         g.entry = (count > 0).then_some((meta.entry.0, meta.entry.1 as usize));
         g.rng_state = meta.rng_state;
@@ -199,10 +245,15 @@ impl Hnsw {
 
     /// `extra` aur nodes ke liye jagah: bharte waqt buffers baar-baar dugne hokar copy na hon.
     pub(crate) fn reserve(&mut self, extra: usize) {
+        self.reserve_graph(extra);
+        self.vectors.reserve(extra);
+    }
+
+    // Vectors ke siwa sab.
+    fn reserve_graph(&mut self, extra: usize) {
         self.ids.reserve(extra);
         self.deleted.reserve(extra);
         self.by_id.reserve(extra);
-        self.vectors.reserve(extra);
         self.links.reserve(extra);
     }
 }

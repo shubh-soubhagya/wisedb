@@ -174,7 +174,7 @@ impl VectorIndex for HnswFlat {
         self.graph.as_ref().map_or(0, Hnsw::memory_bytes)
     }
     fn tune_ef(&self, target: f64) -> Option<usize> {
-        self.graph.as_ref().map(|g| g.tune_ef(target, 10, 200))
+        self.graph.as_ref()?.tune_ef(target, 10, 200)
     }
 }
 
@@ -197,7 +197,7 @@ impl VectorIndex for Prebuilt {
         self.0.memory_bytes()
     }
     fn tune_ef(&self, target: f64) -> Option<usize> {
-        Some(self.0.tune_ef(target, 10, 200))
+        self.0.tune_ef(target, 10, 200)
     }
 }
 

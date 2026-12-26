@@ -422,6 +422,7 @@ fn tuned_ef_grows_with_k() {
         m: None,
         ef: None,
         recall: Some(1),
+        ..HnswSettings::default()
     };
     let s = t.enable_ann("items", "emb", settings).unwrap();
     t.commit().unwrap();
@@ -442,6 +443,7 @@ fn indexer_tunes_ef_after_inserts() {
         m: None,
         ef: None,
         recall: Some(1),
+        ..HnswSettings::default()
     };
     let s = t.enable_ann("items", "emb", settings).unwrap();
     t.commit().unwrap();

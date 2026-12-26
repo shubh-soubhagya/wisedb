@@ -3,6 +3,7 @@
 
 use wisedb_model::{
     ColumnDef, CompactionStrategy, ConflictMode, DataModel, Datum, Durability, JsonPath, MergeKind,
+    Quantization,
 };
 
 /// Table ki keys. Relational mein `primary`; wide-column mein `partition` + `clustering`.
@@ -49,6 +50,9 @@ pub enum IndexKind {
         /// Day 60: recall target percent (`None` = auto-tune band). Purane Raft entries mein field nahi = `None`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         recall: Option<usize>,
+        /// Day 62: vectors ka compressed roop (nahi diya = f32). Purane Raft entries mein field nahi.
+        #[serde(default, skip_serializing_if = "Quantization::is_none")]
+        quantization: Quantization,
     },
     // Day 55 (aakhir mein: purane Raft log entries ka encoding na badle).
     /// JSON ke andar ki values par inverted index. `Op::CreateIndex.col` khaali rehta hai.

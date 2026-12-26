@@ -17,6 +17,10 @@
 //! # Cleanup
 //! Deleted nodes 20% se upar: storage ke snapshot se naya graph banta hai jab purana search aur inserts sambhalta hai,
 //! phir log se barabari, phir swap. Tab tak RAM mein dono graphs hote hain.
+//!
+//! # Retrain (Day 62)
+//! Quantized index ka codec purana pad jaaye (naye vectors ka error 1.5 guna), ya index ab itna bada ho gaya ho ki codec
+//! train ho sake: wahi cleanup wala rasta, naya graph naye codec ke saath. Codes aur codec hamesha ek saath badalte hain.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -68,6 +72,7 @@ pub(super) struct Policy {
     pub(super) loads: AtomicU64,
     pub(super) rejected: AtomicU64,
     pub(super) cleanups: AtomicU64,
+    pub(super) retrains: AtomicU64,
 }
 
 impl Default for Policy {
@@ -81,6 +86,7 @@ impl Default for Policy {
             loads: AtomicU64::new(0),
             rejected: AtomicU64::new(0),
             cleanups: AtomicU64::new(0),
+            retrains: AtomicU64::new(0),
         }
     }
 }
@@ -142,6 +148,8 @@ impl AnnIndex {
             recall: recall_code(vc),
             tuned_ef: self.tuned_ef.load(Ordering::Relaxed) as u64,
             tuned_rows: self.tuned_rows.load(Ordering::Relaxed) as u64,
+            quantization: self.quantization,
+            coded: self.hnsw.is_quantized(),
         }
     }
 
@@ -305,6 +313,7 @@ impl Indexer {
         let same = meta.index_id == want.index_id
             && meta.dim == want.dim
             && meta.metric == want.metric
+            && meta.quantization == want.quantization
             && (meta.m, meta.ef_construction, meta.seed)
                 == (want.m, want.ef_construction, want.seed);
         let problem = if !same {
@@ -372,13 +381,15 @@ impl Indexer {
         let Some(graph) = slot.graph.get() else {
             return;
         };
-        let (nodes, dead) = {
+        let (nodes, due) = {
             let g = rd(graph);
-            (g.hnsw.nodes(), g.hnsw.dead())
+            let nodes = g.hnsw.nodes();
+            let due = needs_cleaning(nodes, g.hnsw.dead())
+                || g.needs_retrain()
+                || (g.hnsw.is_quantized() && g.retune_due());
+            (nodes, due)
         };
-        if slot.dirty.load(Ordering::Relaxed) >= self.every_for(nodes)
-            || needs_cleaning(nodes, dead)
-        {
+        if due || slot.dirty.load(Ordering::Relaxed) >= self.every_for(nodes) {
             self.wake_upkeep();
         }
     }
@@ -428,6 +439,9 @@ impl Indexer {
         }
         up.retry_at = None;
         let done = self.clean_slot(id, slot).and_then(|_| {
+            if let (Some(graph), Some(vc)) = (slot.graph.get(), slot.vc.get()) {
+                self.retune_from_storage(graph, vc, true)?;
+            }
             if self.checkpoint_due(slot, &up) {
                 self.checkpoint_slot(id, slot, &mut up)?;
             }
@@ -519,7 +533,7 @@ impl Indexer {
         dirty: &AtomicUsize,
     ) -> Result<bool> {
         // Kadam 1: `maint` ke saath koi likhne wala nahi, isliye read lock poore hisse par bhi search ko nahi rokta.
-        let (mut w, nodes, ts) = {
+        let (mut w, nodes, ts, (tag, each)) = {
             let _maint = lock(&slot.maint);
             let g = rd(graph);
             let ts = g.indexed_ts;
@@ -533,15 +547,16 @@ impl Indexer {
             let mut w = Writer::create(tmp, &g.meta(vc))?;
             g.hnsw.write_graph(&mut w)?;
             g.write_keys(&mut w)?;
-            (w, nodes, ts)
+            g.hnsw.write_codec(&mut w)?;
+            (w, nodes, ts, g.hnsw.vector_section())
         };
         self.hook("graph")?;
 
-        // Kadam 2: vectors. Naye nodes `nodes` ke baad judte hain, purane kabhi nahi badalte.
-        let each = usize::from(vc.dim) * 4;
+        // Kadam 2: vectors (ya unke codes). Naye nodes `nodes` ke baad judte hain, purane kabhi nahi badalte; codec
+        // sirf poore graph ke saath badalta hai, aur wo `slot.upkeep` (caller ke paas) ke bina nahi ho sakta.
         let step = (COPY_BYTES / each).max(1);
         let mut buf = Vec::with_capacity(step.min(nodes) * each);
-        w.begin(tag::VECTORS, (nodes * each) as u64)?;
+        w.begin(tag, (nodes * each) as u64)?;
         for from in (0..nodes).step_by(step) {
             if self.stopping.load(Ordering::Relaxed) {
                 return Err(stopped());
@@ -572,7 +587,8 @@ impl Indexer {
 
     // ---- cleanup
 
-    /// Deleted nodes 20% se zyada hon to graph dobara bana kar badlo. `false` = zaroorat nahi.
+    /// Deleted nodes 20% se zyada hon, ya quantization codec dobara train karna ho, to graph dobara bana kar badlo.
+    /// `false` = zaroorat nahi.
     pub(crate) fn clean(&self, id: u32) -> Result<bool> {
         let Some(slot) = rd(&self.indexes).get(&id).cloned() else {
             return Ok(false);
@@ -586,22 +602,29 @@ impl Indexer {
         let (Some(graph), Some(vc)) = (slot.graph.get(), slot.vc.get()) else {
             return Ok(false);
         };
-        {
+        let retrain = {
             let g = rd(graph);
-            if !needs_cleaning(g.hnsw.nodes(), g.hnsw.dead()) {
+            let retrain = g.needs_retrain();
+            if !retrain && !needs_cleaning(g.hnsw.nodes(), g.hnsw.dead()) {
                 return Ok(false);
             }
-        }
+            retrain
+        };
         {
             // Naye graph ka snapshot isse purana nahi hoga: iske baad ka log barabari tak bachao.
             let _maint = lock(&slot.maint);
             slot.clean_ts.store(rd(graph).indexed_ts, Ordering::Release);
         }
-        let swapped = self.rebuild_and_swap(id, slot, graph, vc);
+        let swapped = self.rebuild_and_swap(id, slot, (graph, vc), retrain);
         slot.clean_ts.store(u64::MAX, Ordering::Release);
         let old = swapped?;
         drop(old); // bada `drop` saare locks ke bahar
-        self.policy.cleanups.fetch_add(1, Ordering::Relaxed);
+        let count = if retrain {
+            &self.policy.retrains
+        } else {
+            &self.policy.cleanups
+        };
+        count.fetch_add(1, Ordering::Relaxed);
         Ok(true)
     }
 
@@ -610,8 +633,8 @@ impl Indexer {
         &self,
         id: u32,
         slot: &Arc<Slot>,
-        graph: &RwLock<AnnIndex>,
-        vc: &VectorColDef,
+        (graph, vc): (&RwLock<AnnIndex>, &VectorColDef),
+        retrain: bool,
     ) -> Result<AnnIndex> {
         // Aadhe cores: baaki commits aur searches ke liye.
         let threads = (all_cores() / 2).max(1);
@@ -643,12 +666,13 @@ impl Indexer {
         slot.bytes.store(fresh.memory_bytes(), Ordering::Relaxed);
         let old = {
             let mut g = wr(graph);
-            // Data wahi hai, to chuna hua `ef` bhi wahi.
-            for (new, old) in [
-                (&fresh.tuned_ef, &g.tuned_ef),
-                (&fresh.tuned_rows, &g.tuned_rows),
-            ] {
-                new.store(old.load(Ordering::Relaxed), Ordering::Relaxed);
+            // Data wahi hai, to chuna hua `ef` bhi wahi. Codec naya ho to ye bas tab tak ke liye: `tuned_rows` 0
+            // rehta hai, isliye agla tune turant.
+            let ef = g.tuned_ef.load(Ordering::Relaxed);
+            fresh.tuned_ef.store(ef, Ordering::Relaxed);
+            if !retrain {
+                let rows = g.tuned_rows.load(Ordering::Relaxed);
+                fresh.tuned_rows.store(rows, Ordering::Relaxed);
             }
             std::mem::replace(&mut *g, fresh)
         };

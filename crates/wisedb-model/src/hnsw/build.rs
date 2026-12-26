@@ -7,8 +7,8 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use super::{with_scratch, Adjacency, Cand, Hnsw, Scratch, SearchStats};
-use crate::error::Result;
+use super::{with_scratch, Adjacency, Cand, Hnsw, Query, Scratch, SearchStats};
+use crate::error::{ModelError, Result};
 
 // Shuru ke itne nodes ek hi thread jodta hai: khaali graph mein saare threads ek doosre ko na dekh paayein to graph
 // tukdon mein bant sakta hai.
@@ -45,6 +45,13 @@ impl Hnsw {
         for (_, v) in &items {
             self.check_vec(v)?;
         }
+        if self.codes.is_some() {
+            // Parallel linking f32 vectors par chalti hai; quantized graph mein ek-ek karke.
+            for (id, v) in items {
+                self.insert(id, v)?;
+            }
+            return Ok(());
+        }
         let first = self.ids.len();
         for (id, v) in items {
             self.push_node(id, &v)?; // har vector jodte hi chhoot jaata hai: do copy saath nahi rehtin
@@ -57,6 +64,11 @@ impl Hnsw {
     /// [`Self::link_from`]. Isse bada load bina saare vectors ki doosri copy rakhe ho jaata hai.
     pub(crate) fn push_unlinked(&mut self, id: u64, vector: &[f32]) -> Result<()> {
         self.check_vec(vector)?;
+        if self.codes.is_some() {
+            return Err(ModelError::InvalidSchema(
+                "bulk load quantize se pehle hona chahiye".into(),
+            ));
+        }
         self.push_node(id, vector)
     }
 
@@ -83,9 +95,7 @@ impl Hnsw {
                 if stop.load(Ordering::Relaxed) {
                     return false;
                 }
-                // Stored vector hi query hai (cosine ho to pehle se normalize).
-                let mut buf = Vec::new();
-                let q = self.vectors.get(i, &mut buf).to_vec();
+                let q = self.stored_query(i);
                 let level = self.links.level(i);
                 let plan = with_scratch(pooled, |sc| self.plan_links(i, level, &q, sc));
                 self.install_links(i, level, plan);
@@ -163,9 +173,7 @@ impl Hnsw {
         }
         // Naya sabse ooncha node entry badlega: tab tak lock pakde rakho (aisa bahut kam hota hai).
         let hold = (level > top).then_some(guard);
-        // Stored vector hi query hai (cosine ho to pehle se normalize).
-        let mut buf = Vec::new();
-        let q = self.vectors.get(idx, &mut buf).to_vec();
+        let q = self.stored_query(idx);
         let mut st = SearchStats::default();
         let mut cur = Cand {
             d: self.score_to(&q, ep, &mut sc.decode),
@@ -198,6 +206,15 @@ impl Hnsw {
         }
         if let Some(mut h) = hold {
             *h = (idx, level);
+        }
+    }
+
+    // Stored f32 vector hi query (cosine ho to pehle se normalize). Bulk linking sirf f32 graph par hoti hai.
+    fn stored_query(&self, n: u32) -> Query {
+        let mut buf = Vec::new();
+        Query {
+            v: self.vectors.get(n, &mut buf).to_vec(),
+            ..Query::default()
         }
     }
 

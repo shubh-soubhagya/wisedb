@@ -182,6 +182,7 @@ fn restart_loads_the_same_graph_and_replays_later_writes() {
                 m: Some(12),
                 ef: None,
                 recall: Some(80),
+                ..HnswSettings::default()
             };
             let s = t.enable_ann("items", "emb", settings).unwrap();
             t.commit().unwrap();

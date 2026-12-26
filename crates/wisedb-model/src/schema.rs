@@ -87,6 +87,39 @@ pub enum Metric {
     Dot,
 }
 
+/// Vector index mein vectors RAM mein kis roop mein rahein (Day 62). Storage mein hamesha asli f32.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Quantization {
+    /// Poore f32.
+    #[default]
+    None,
+    /// Har dimension ek byte.
+    Sq8,
+    /// Product quantization: har kuch dimensions ka ek byte.
+    Pq,
+    /// Har dimension ek bit.
+    Binary,
+}
+
+impl Quantization {
+    /// Quantization nahi?
+    pub fn is_none(&self) -> bool {
+        *self == Self::None
+    }
+
+    /// Rerank: `k` nateejon ke liye code se chune itne candidates asli f32 vectors se dobara score hote hain. f32
+    /// graph mein `k` hi (uska distance pehle se asli hai).
+    pub fn candidates(&self, k: usize) -> usize {
+        match self {
+            Self::None => k,
+            _ => k.saturating_mul(RERANK_FACTOR),
+        }
+    }
+}
+
+/// [`Quantization::candidates`] ka guna.
+pub const RERANK_FACTOR: usize = 4;
+
 /// HNSW (ANN) index ke settings. `None` fields = default.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HnswSettings {
@@ -97,6 +130,9 @@ pub struct HnswSettings {
     /// Day 60: recall target, percent (1..=100). Ho to `ef` graph banate waqt khud chuna jaata hai.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recall: Option<u8>,
+    /// Day 62: graph mein f32 vectors ki jagah compressed codes.
+    #[serde(default, skip_serializing_if = "Quantization::is_none")]
+    pub quantization: Quantization,
 }
 
 /// Vector column ka index-setting.

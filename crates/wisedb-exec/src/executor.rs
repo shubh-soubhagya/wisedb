@@ -622,7 +622,12 @@ impl Executor {
                         let name = format!("{prefix}{}", parts.join(","));
                         txn.create_index_with(&table, &name, &cols, unique)?;
                     }
-                    IndexKind::Hnsw { m, ef, recall } => {
+                    IndexKind::Hnsw {
+                        m,
+                        ef,
+                        recall,
+                        quantization,
+                    } => {
                         self.table(txn, &table)?;
                         let recall = match recall {
                             None => None,
@@ -638,7 +643,13 @@ impl Executor {
                                 )))
                             }
                         };
-                        txn.enable_ann(&table, &col, HnswSettings { m, ef, recall })?;
+                        let settings = HnswSettings {
+                            m,
+                            ef,
+                            recall,
+                            quantization,
+                        };
+                        txn.enable_ann(&table, &col, settings)?;
                     }
                     IndexKind::Inverted { path } => {
                         let schema = self.table(txn, &table)?;

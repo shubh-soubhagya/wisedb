@@ -30,10 +30,12 @@ use crate::simd::{self, Kernels, Kind};
 use crate::vector::{distance, is_finite, score_cosine};
 
 mod build;
+mod codes;
 pub(crate) mod persist;
 mod tune;
+use codes::{Codes, Query};
 pub use tune::Reorder;
-pub(crate) use tune::{tune_on, Lend};
+pub(crate) use tune::{smallest_ef, tune_on, Lend};
 /// Graph ke parameters.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HnswParams {
@@ -182,7 +184,7 @@ struct Scratch {
     sorted: Vec<Cand>,                // results: ascending (small ef)
     todo: Vec<u32>,                   // is expansion ke naye padosi
     found: Vec<Cand>,                 // search_layer ka jawab (ascending)
-    query: Vec<f32>,                  // normalize kiya hua query
+    query: Query,                     // normalize kiya hua query, aur uski table
     decode: Vec<f32>,                 // f16 -> f32
 }
 
@@ -317,6 +319,8 @@ pub(crate) struct PlannedInsert {
     level: usize,
     rng_state: u64,
     q: Vec<f32>,
+    // Quantized graph: node ki code row aur uska quantization error.
+    code: Option<(Vec<u8>, f32)>,
     layers: Vec<LayerPlan>,
 }
 
@@ -331,6 +335,8 @@ pub struct Hnsw {
     // Node `i` ka sab kuch: external id, vector, soft-delete flag, aur har layer ke neighbours.
     ids: Vec<u64>,
     vectors: Vectors,
+    // Day 62: `Some` = vectors ki jagah codes (tab `vectors` khaali rehta hai).
+    codes: Option<Codes>,
     deleted: Vec<bool>,
     links: Links,
     by_id: HashMap<u64, u32>,    // external id -> abhi ka (live) node
@@ -385,6 +391,7 @@ impl Hnsw {
             kernels,
             ids: Vec::new(),
             vectors,
+            codes: None,
             deleted: Vec::new(),
             by_id: HashMap::new(),
             entry: None,
@@ -396,6 +403,11 @@ impl Hnsw {
     /// Live (soft-delete na hue) vectors ki ginti.
     pub fn len(&self) -> usize {
         self.live
+    }
+
+    /// Vectors ki lambai.
+    pub fn dim(&self) -> usize {
+        self.dim
     }
 
     /// Koi live vector nahi?
@@ -468,11 +480,26 @@ impl Hnsw {
 
     // Query se node `n` ka score.
     #[inline]
-    fn score_to(&self, q: &[f32], n: u32, decode: &mut Vec<f32>) -> f32 {
-        self.score(q, self.vectors.get(n, decode))
+    fn score_to(&self, q: &Query, n: u32, decode: &mut Vec<f32>) -> f32 {
+        match &self.codes {
+            None => self.score(&q.v, self.vectors.get(n, decode)),
+            Some(codes) => codes.score_to(self.metric, q, n),
+        }
+    }
+
+    // Node ka vector (ya code) cache mein mangwao.
+    #[inline]
+    fn prefetch_node(&self, n: u32) {
+        match &self.codes {
+            None => self.vectors.prefetch(n),
+            Some(codes) => codes.prefetch(n),
+        }
     }
 
     fn score_nodes(&self, a: u32, b: u32) -> f32 {
+        if let Some(codes) = &self.codes {
+            return codes.score_nodes(self.metric, a, b);
+        }
         match (self.vectors.slice(a), self.vectors.slice(b)) {
             (Some(x), Some(y)) => self.score(x, y),
             // f16: dono ko pehle f32 banao (sirf build ke waqt, allocation chalega).
@@ -488,7 +515,7 @@ impl Hnsw {
     fn greedy<G: Adjacency>(
         &self,
         g: &G,
-        q: &[f32],
+        q: &Query,
         mut cur: Cand,
         layer: usize,
         st: &mut SearchStats,
@@ -521,7 +548,7 @@ impl Hnsw {
     fn search_layer<G: Adjacency>(
         &self,
         g: &G,
-        q: &[f32],
+        q: &Query,
         eps: &[Cand],
         ef: usize,
         layer: usize,
@@ -576,13 +603,13 @@ impl Hnsw {
             let mut improved = false;
             if self.options.prefetch {
                 for &nb in todo.iter().take(PREFETCH_AHEAD) {
-                    self.vectors.prefetch(nb);
+                    self.prefetch_node(nb);
                 }
             }
             for (i, &nb) in todo.iter().enumerate() {
                 if self.options.prefetch {
                     if let Some(&ahead) = todo.get(i + PREFETCH_AHEAD) {
-                        self.vectors.prefetch(ahead);
+                        self.prefetch_node(ahead);
                     }
                 }
                 st.nodes_visited += 1;
@@ -682,9 +709,14 @@ impl Hnsw {
     }
 
     // `q` = andar wala (normalize ho chuka) vector.
-    fn plan_prepared(&self, q: Vec<f32>) -> Result<PlannedInsert> {
+    fn plan_prepared(&self, v: Vec<f32>) -> Result<PlannedInsert> {
         let idx = self.next_index()?;
         let (level, rng_state) = self.draw_level();
+        let mut q = Query {
+            v,
+            ..Query::default()
+        };
+        self.fill_table(&mut q);
         let layers = with_scratch(self.options.visited_pool, |sc| {
             self.plan_links(idx, level, &q, sc)
         });
@@ -692,7 +724,8 @@ impl Hnsw {
             idx,
             level,
             rng_state,
-            q,
+            code: self.codes.as_ref().map(|c| c.encode_row(&q.v)),
+            q: q.v,
             layers,
         })
     }
@@ -706,7 +739,7 @@ impl Hnsw {
             self.plan_prepared(plan.q)?
         };
         self.rng_state = plan.rng_state;
-        self.push_prepared(id, &plan.q, plan.level);
+        self.push_prepared(id, &plan.q, plan.code, plan.level);
         self.install_links(plan.idx, plan.level, plan.layers);
         Ok(())
     }
@@ -724,18 +757,22 @@ impl Hnsw {
         self.rng_state = rng_state;
         let mut q = Vec::new();
         self.prepare(vector, &mut q);
-        self.push_prepared(id, &q, level);
+        let code = self.codes.as_ref().map(|c| c.encode_row(&q));
+        self.push_prepared(id, &q, code, level);
         Ok(())
     }
 
     // Taiyaar vector `q` wala node arrays mein jodo.
-    fn push_prepared(&mut self, id: u64, q: &[f32], level: usize) {
+    fn push_prepared(&mut self, id: u64, q: &[f32], code: Option<(Vec<u8>, f32)>, level: usize) {
         if self.by_id.contains_key(&id) {
             self.delete(id);
         }
         let idx = self.ids.len() as u32; // caller ne `next_index` se seema dekh li
         self.ids.push(id);
-        self.vectors.push(q);
+        match (&mut self.codes, code) {
+            (Some(codes), Some((row, error))) => codes.push(&row, error),
+            _ => self.vectors.push(q),
+        }
         self.deleted.push(false);
         self.links.push_node(level);
         self.count_node(level);
@@ -745,14 +782,16 @@ impl Hnsw {
 
     // Ek node ki RAM ka andaaza jodo: vector, neighbour lists, aur maps/flags ka overhead.
     fn count_node(&mut self, level: usize) {
-        self.bytes += self.vectors.bytes_per_node(self.dim)
-            + self.links.bytes_per_node(level, self.params.m)
-            + 40;
+        let vector = match &self.codes {
+            None => self.vectors.bytes_per_node(self.dim),
+            Some(codes) => codes.bytes_per_node(),
+        };
+        self.bytes += vector + self.links.bytes_per_node(level, self.params.m) + 40;
     }
 
     // Node `idx` ke liye har layer ke links tay karo, kuch badle bina. `idx` storage mein ho ya na ho, dono chalta hai.
     // Ek layer ke naye links doosri layer ki search nahi badalte, isliye saari layers ek saath tay ho sakti hain.
-    fn plan_links(&self, idx: u32, level: usize, q: &[f32], sc: &mut Scratch) -> Vec<LayerPlan> {
+    fn plan_links(&self, idx: u32, level: usize, q: &Query, sc: &mut Scratch) -> Vec<LayerPlan> {
         let Some((entry, top)) = self.entry else {
             return Vec::new(); // pehla node: kisi se judna nahi
         };
@@ -769,9 +808,9 @@ impl Hnsw {
         let pair = |a: u32, b: u32| {
             let mut decode = Vec::new(); // sirf f16 storage mein bharta hai
             if b == idx {
-                self.score(self.vectors.get(a, &mut decode), q)
+                self.score_to(q, a, &mut decode)
             } else if a == idx {
-                self.score(q, self.vectors.get(b, &mut decode))
+                self.score_to(q, b, &mut decode)
             } else {
                 self.score_nodes(a, b)
             }
@@ -873,7 +912,8 @@ impl Hnsw {
         }
     }
 
-    /// Sabse nazdeek `k` live vectors: `(id, distance)` ascending (barabari par chhota id pehle).
+    /// Sabse nazdeek `k` live vectors: `(id, distance)` ascending (barabari par chhota id pehle). Quantized graph
+    /// ([`Self::quantize_with`]) mein distance **andaaza** hai: zyada candidates maang kar asli vectors se dobara score karo.
     /// `ef` beam ki chaudai (`max(ef, k)` use hota hai): bada = behtar recall, dheemi. `filter` ho to sirf wahi ids
     /// nateeje mein aate hain jinke liye true ho (graph phir bhi poora traverse hota hai).
     pub fn search(
@@ -907,7 +947,7 @@ impl Hnsw {
             |n: u32| !self.deleted[n as usize] && filter.is_none_or(|f| f(self.ids[n as usize]));
         Ok(with_scratch(self.options.visited_pool, |sc| {
             let mut q = std::mem::take(&mut sc.query);
-            self.prepare(query, &mut q);
+            self.prepare_query(query, &mut q);
             let mut cur = Cand {
                 d: self.score_to(&q, entry, &mut sc.decode),
                 n: entry,
@@ -933,7 +973,7 @@ impl Hnsw {
             let mut out: Vec<(u64, f32)> = Vec::with_capacity(sc.found.len());
             out.extend(sc.found.iter().map(|c| {
                 let d = if self.metric == Metric::L2 {
-                    c.d.sqrt()
+                    c.d.max(0.0).sqrt() // code ka andaaza 0 se neeche ja sakta hai
                 } else {
                     c.d
                 };
@@ -948,6 +988,11 @@ impl Hnsw {
     /// **Wahi graph**, doosre speed flags / layout ke saath (A/B naapne ke liye: build dobara nahi). Stored vectors se
     /// banta hai, isliye normalize ho chuke graph se bina-normalize wala nahi ban sakta.
     pub fn relayout(&self, options: HnswOptions) -> Result<Self> {
+        if self.codes.is_some() {
+            return Err(ModelError::InvalidSchema(
+                "quantized graph mein f32 vectors nahi: pehle relayout, phir quantize".into(),
+            ));
+        }
         if self.normalizes() && !options.normalize_cosine {
             return Err(ModelError::InvalidSchema(
                 "normalize hue vectors se asli vectors wapas nahi bante".into(),
@@ -1096,7 +1141,7 @@ impl FlatIndex {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct OrdF32(f32);
+pub(crate) struct OrdF32(pub(crate) f32);
 impl Eq for OrdF32 {}
 impl PartialOrd for OrdF32 {
     fn partial_cmp(&self, o: &Self) -> Option<Ordering> {

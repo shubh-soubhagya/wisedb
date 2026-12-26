@@ -4,7 +4,7 @@ use proptest::prelude::*;
 use wisedb_lang::{
     CmpOp, Consistency, Expr, IndexKind, KeySpec, LangError, Language, Op, Projection,
 };
-use wisedb_model::{ColType, ColumnDef, CompactionStrategy, DataModel, Datum};
+use wisedb_model::{ColType, ColumnDef, CompactionStrategy, DataModel, Datum, Quantization};
 
 fn test_lang() -> Language {
     Language::from_toml(include_str!("../../../lang/test.lang.toml")).unwrap()
@@ -110,6 +110,7 @@ fn every_op_type_parses() {
                 m: Some(16),
                 ef: Some(200),
                 recall: None,
+                quantization: Quantization::None,
             }
         }
     );
@@ -121,10 +122,35 @@ fn every_op_type_parses() {
                 m: None,
                 ef: None,
                 recall: Some(95),
+                quantization: Quantization::None,
             },
             ..
         }
     ));
+    // Day 62: quantization.
+    for (word, want) in [
+        ("kw_full", Quantization::None),
+        ("kw_sq", Quantization::Sq8),
+        ("kw_pq", Quantization::Pq),
+        ("kw_bits", Quantization::Binary),
+    ] {
+        let op = l
+            .parse(&format!("kw_make kw_ann docs.emb kw_ef 40 kw_quant {word}"))
+            .unwrap();
+        let Op::CreateIndex {
+            kind: kind @ IndexKind::Hnsw { quantization, .. },
+            ..
+        } = &op
+        else {
+            panic!("{op:?}");
+        };
+        assert_eq!(*quantization, want);
+        // Raft log: purane entries (field nahi) ab bhi padhe jaate hain, aur `None` field likhta hi nahi.
+        let json = serde_json::to_string(kind).unwrap();
+        assert_eq!(json.contains("quantization"), want != Quantization::None);
+        assert_eq!(&serde_json::from_str::<IndexKind>(&json).unwrap(), kind);
+    }
+    assert!(l.parse("kw_make kw_ann docs.emb kw_quant 8").is_err());
     assert!(matches!(
         l.parse("kw_make kw_ann docs.emb").unwrap(),
         Op::CreateIndex {
@@ -132,6 +158,7 @@ fn every_op_type_parses() {
                 m: None,
                 ef: None,
                 recall: None,
+                quantization: Quantization::None,
             },
             ..
         }

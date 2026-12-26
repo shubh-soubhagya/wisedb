@@ -7,6 +7,7 @@ use std::collections::HashMap;
 
 use wisedb_model::{
     ColType, ColumnDef, CompactionStrategy, ConflictMode, Datum, Durability, JsonPath, PathSeg,
+    Quantization,
 };
 
 use crate::error::{LangError, Result};
@@ -36,6 +37,7 @@ enum Value {
     Level(Consistency),
     Durability(Durability),
     Compaction(CompactionStrategy),
+    Quantization(Quantization),
     Order(Vec<OrderKey>),
     Mode(ConflictMode),
     Statement(Box<Op>),
@@ -742,6 +744,19 @@ impl Language {
                     .collect();
                 return cur.fail(format!("compaction strategy ({})", all.join(" ya ")));
             }
+            SlotKind::Quantization => {
+                for (toks, q) in &cmd.quantizers {
+                    if self.eat_seq(cur, toks) {
+                        return Ok(Value::Quantization(*q));
+                    }
+                }
+                let all: Vec<String> = cmd
+                    .quantizers
+                    .iter()
+                    .map(|(t, _)| format!("`{}`", describe(t)))
+                    .collect();
+                return cur.fail(format!("quantization ({})", all.join(" ya ")));
+            }
         })
     }
 
@@ -1068,6 +1083,10 @@ impl Language {
                         m: uint(c, "m")?,
                         ef: uint(c, "ef")?,
                         recall: uint(c, "recall")?,
+                        quantization: match c.remove("quantization") {
+                            Some(Value::Quantization(q)) => q,
+                            _ => Quantization::None,
+                        },
                     }
                 } else if first_desc || cmd.unique || !more.is_empty() {
                     IndexKind::Ordered {

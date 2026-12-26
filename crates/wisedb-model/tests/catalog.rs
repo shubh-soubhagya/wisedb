@@ -209,7 +209,7 @@ fn an_inverted_index_bumps_the_schema_format_and_old_bytes_still_decode() {
 #[test]
 fn a_recall_target_bumps_the_schema_format_and_old_settings_still_decode() {
     use wisedb_model::catalog::{decode_schema, encode_schema};
-    use wisedb_model::HnswSettings;
+    use wisedb_model::{HnswSettings, Quantization};
     // Day 59 tak ke bytes: `hnsw` mein `recall` field hi nahi.
     let old = br#"{"id":3,"name":"d","model":"Relational","columns":[],"primary_key":[],"partition_key":[],"clustering_key":[],"vector_cols":[{"col":0,"dim":2,"metric":"L2","index_id":1,"hnsw":{"m":8,"ef":50}}]}"#;
     let mut bytes = vec![1u8];
@@ -219,6 +219,7 @@ fn a_recall_target_bumps_the_schema_format_and_old_settings_still_decode() {
         m: Some(8),
         ef: Some(50),
         recall: None,
+        quantization: Quantization::None,
     };
     assert_eq!(schema.vector_cols[0].hnsw, Some(want));
     // Target na ho to purana version hi (purane binary padh sakein), aur JSON mein field nahi.
@@ -233,4 +234,15 @@ fn a_recall_target_bumps_the_schema_format_and_old_settings_still_decode() {
     let new = encode_schema(&schema).unwrap();
     assert_eq!(new[0], 4);
     assert_eq!(decode_schema(&new.into()).unwrap(), schema);
+    // Day 62: quantization bhi waise hi. Bina iske JSON mein field nahi, iske saath version 5.
+    assert!(!String::from_utf8_lossy(&same).contains("quantization"));
+    for quantization in [Quantization::Sq8, Quantization::Pq, Quantization::Binary] {
+        schema.vector_cols[0].hnsw = Some(HnswSettings {
+            quantization,
+            ..want
+        });
+        let new = encode_schema(&schema).unwrap();
+        assert_eq!(new[0], 5);
+        assert_eq!(decode_schema(&new.into()).unwrap(), schema);
+    }
 }

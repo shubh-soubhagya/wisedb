@@ -6,6 +6,10 @@
 //! ```
 //! Sections isi kram mein: META, NODES, LINKS0, UPPER, KEYS, VECTORS, END (khaali). Saare numbers little-endian.
 //!
+//! Version 2 (Day 62) = jis index par quantization maangi gayi hai. Codec train ho chuka ho to VECTORS ki jagah QUANT
+//! (parameters + drift ka hisaab) aur CODES. Bina quantization wali files version 1 hi rehti hain, byte-dar-byte
+//! pehle jaisi: purana binary bhi unhe padhta hai, aur version 2 ko saaf mana karke graph dobara banata hai.
+//!
 //! File sirf **cache** hai: source of truth storage ke vectors hain. Isliye kuch bhi shak ho (version, crc, lambai,
 //! params, epoch) to file chhod di jaati hai aur graph vectors se dobara banta hai.
 
@@ -15,11 +19,13 @@ use std::path::{Path, PathBuf};
 
 use wisedb_storage::sync_dir;
 
-use crate::schema::{Metric, VectorColDef};
+use crate::schema::{Metric, Quantization, VectorColDef};
 
 const MAGIC: &[u8; 8] = b"WDBHNSW\0";
-/// File format ka version. Dhaancha badle to badhao: purani file tab chhod di jaati hai (dobara build).
-pub(crate) const FORMAT_VERSION: u8 = 1;
+/// File format ka version. Dhaancha badle to badhao: anjaane version ki file chhod di jaati hai (dobara build).
+const FORMAT_V1: u8 = 1;
+/// Quantization wale index ki file.
+const FORMAT_V2: u8 = 2;
 // Disk IO itne bade tukdon mein.
 const IO_BUFFER: usize = 1 << 20;
 
@@ -32,6 +38,8 @@ pub(crate) mod tag {
     pub(crate) const KEYS: u8 = 5;
     pub(crate) const VECTORS: u8 = 6;
     pub(crate) const END: u8 = 7;
+    pub(crate) const QUANT: u8 = 8;
+    pub(crate) const CODES: u8 = 9;
 }
 
 /// Kharab / na samajh aane wali file ka error.
@@ -84,6 +92,10 @@ pub(crate) struct Meta {
     pub(crate) recall: u8,
     pub(crate) tuned_ef: u64,
     pub(crate) tuned_rows: u64,
+    /// Index par kaunsi quantization maangi gayi hai.
+    pub(crate) quantization: Quantization,
+    /// Codec train ho chuka: file mein f32 vectors nahi, codes hain. (Bahut kam rows wala index f32 par hi rehta hai.)
+    pub(crate) coded: bool,
 }
 
 /// Metric ka file wala number.
@@ -95,6 +107,28 @@ pub(crate) fn metric_code(m: Metric) -> u8 {
     }
 }
 
+/// Quantization ka file wala number.
+fn quantization_code(q: Quantization) -> u8 {
+    match q {
+        Quantization::None => 0,
+        Quantization::Sq8 => 1,
+        Quantization::Pq => 2,
+        Quantization::Binary => 3,
+    }
+}
+
+fn quantization_of(code: u8) -> io::Result<Quantization> {
+    [
+        Quantization::None,
+        Quantization::Sq8,
+        Quantization::Pq,
+        Quantization::Binary,
+    ]
+    .into_iter()
+    .find(|&q| quantization_code(q) == code)
+    .ok_or_else(|| bad("anjaani quantization"))
+}
+
 /// Schema ka recall target file wale roop mein.
 pub(crate) fn recall_code(vc: &VectorColDef) -> u8 {
     vc.hnsw.and_then(|h| h.recall).unwrap_or(0)
@@ -102,6 +136,15 @@ pub(crate) fn recall_code(vc: &VectorColDef) -> u8 {
 
 impl Meta {
     const LEN: u64 = 98;
+
+    // Is index ki file ka version.
+    fn version(&self) -> u8 {
+        if self.quantization.is_none() {
+            FORMAT_V1
+        } else {
+            FORMAT_V2
+        }
+    }
 
     fn write(&self, w: &mut Writer) -> io::Result<()> {
         w.begin(tag::META, Self::LEN)?;
@@ -121,8 +164,9 @@ impl Meta {
         w.u8(self.recall)?;
         w.u64(self.tuned_ef)?;
         w.u64(self.tuned_rows)?;
-        // Aage ke liye khaali jagah (Day 62 quantization): abhi zero.
-        w.put(&[0; 8])?;
+        w.u8(quantization_code(self.quantization))?;
+        w.u8(u8::from(self.coded))?;
+        w.put(&[0; 6])?; // aage ke liye khaali jagah
         w.end()
     }
 
@@ -146,8 +190,10 @@ impl Meta {
             recall: r.u8()?,
             tuned_ef: r.u64()?,
             tuned_rows: r.u64()?,
+            quantization: quantization_of(r.u8()?)?,
+            coded: r.u8()? != 0,
         };
-        let mut spare = [0; 8];
+        let mut spare = [0; 6];
         r.take(&mut spare)?;
         r.end()?;
         Ok(meta)
@@ -171,7 +217,7 @@ impl Writer {
             left: 0,
         };
         w.out.write_all(MAGIC)?;
-        w.out.write_all(&[FORMAT_VERSION])?;
+        w.out.write_all(&[meta.version()])?;
         meta.write(&mut w)?;
         Ok(w)
     }
@@ -250,10 +296,13 @@ impl Reader {
         if &head[..8] != MAGIC {
             return Err(bad("magic galat"));
         }
-        if head[8] != FORMAT_VERSION {
+        if !(FORMAT_V1..=FORMAT_V2).contains(&head[8]) {
             return Err(bad(format!("anjaana format version {}", head[8])));
         }
         let meta = Meta::read(&mut r)?;
+        if head[8] != meta.version() {
+            return Err(bad("format version aur quantization mel nahi khaate"));
+        }
         Ok((r, meta))
     }
 

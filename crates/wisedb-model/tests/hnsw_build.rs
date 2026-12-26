@@ -149,8 +149,8 @@ fn auto_tuned_ef_reaches_the_target_on_other_queries() {
     };
     let mut g = Hnsw::new(DIM, Metric::L2, params).expect("new");
     g.insert_bulk(items(5_000), 1).expect("bulk");
-    let low = g.tune_ef(0.80, 10, 200);
-    let high = g.tune_ef(0.98, 10, 200);
+    let low = g.tune_ef(0.80, 10, 200).unwrap();
+    let high = g.tune_ef(0.98, 10, 200).unwrap();
     assert!(high > low, "low {low} high {high}");
     for (ef, target) in [(low, 0.80), (high, 0.98)] {
         // `recall` ke queries tune ke samples se alag hain.
@@ -162,7 +162,7 @@ fn auto_tuned_ef_reaches_the_target_on_other_queries() {
     // Bahut chhota index: k hi kaafi.
     let mut tiny = empty();
     tiny.insert_bulk(items(5), 1).expect("bulk");
-    assert_eq!(tiny.tune_ef(0.99, 10, 200), 10);
+    assert_eq!(tiny.tune_ef(0.99, 10, 200), Some(10));
 }
 
 // `ef` recall@10 par chuna jaata hai; bade `k` wali query ko `ef_for_k` se bhi target milna chahiye.
@@ -181,7 +181,7 @@ fn tuned_ef_scaled_for_large_k_still_reaches_the_target() {
     };
     let mut g = Hnsw::new(DIM, Metric::L2, params).expect("new");
     g.insert_bulk(items(5_000), 1).expect("bulk");
-    let ef = Hnsw::ef_for_k(g.tune_ef(0.90, 10, 200), 50);
+    let ef = Hnsw::ef_for_k(g.tune_ef(0.90, 10, 200).unwrap(), 50);
     let mut flat = FlatIndex::new(DIM, Metric::L2);
     for (i, v) in items(5_000) {
         flat.insert(i, v).expect("insert");
