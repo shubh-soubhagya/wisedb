@@ -493,6 +493,22 @@ fn retrain_under_concurrent_writes_and_searches() {
     check(&open(dir.path()));
 }
 
+// Codec badla to purana `ef` bekaar: turant dobara chuna jaata hai. Target 1%: f32 par sabse chhota beam (10), quantized
+// par rerank ki gehraai (40) se neeche nahi.
+#[test]
+fn a_new_codec_is_tuned_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let s = create(&db, Metric::L2, Quantization::Sq8, Some(1));
+    let ef = || db.begin().tuned_ef(&s, "emb", 10).unwrap();
+    insert(&db, &s, 0..900, vector);
+    first(&db, &s, &vector(1));
+    until("f32 tune", || ef() == Some(10));
+    insert(&db, &s, 900..1_050, vector);
+    until("codec", || db.ann_stats().retrains == 1);
+    until("naya tune", || ef() == Some(40));
+}
+
 // `ef` usi raaste (codes + rerank) par chuna jaaye jisse search chalti hai: chune `ef` par DB ka asli recall target par.
 #[test]
 fn tuned_ef_is_measured_through_codes_and_rerank() {
