@@ -19,7 +19,7 @@ impl Hnsw {
     /// Filter wali search jo apna raasta khud badalti hai. Pehle aam raasta ([`Self::search`]); `share` = kitne hisse
     /// (0..=1) vectors filter maante hain. Filter query se bejod ho to `ef / share` ke aas-paas nodes mein `ef` nateeje mil
     /// jaane chahiye; kaafi aage tak na milein to maanne wale query se door hain, aur aam raasta lagbhag poora graph
-    /// ghoomta: tab [`Self::search_acorn`]. Doosri value: kya raasta badla.
+    /// ghoomta: tab [`Self::search_acorn`]. `k` nateeje mile hi nahi to bhi wahi. Doosri value: kya raasta badla.
     #[allow(clippy::too_many_arguments)]
     pub fn search_filtered(
         &self,
@@ -34,7 +34,10 @@ impl Hnsw {
         let expected = ef.max(k) as f64 / share.clamp(1e-9, 1.0);
         let limit = (expected * PATIENCE) as u64 + PATIENCE_BASE;
         if let Some(hits) = self.search_limited(query, k, ef, Some(filter), limit, st)? {
-            return Ok((hits, false));
+            // `k` se kam = jahan tak links jaate hain sab dekh liya. Baaki matching kisi alag tukde mein hain: `seeds` se.
+            if hits.len() >= k || self.is_grouped() {
+                return Ok((hits, false));
+            }
         }
         let ef = ef.max(k).saturating_mul(FAR_BEAM);
         let hits = self.search_acorn(query, k, ef, filter, seeds, true, st)?;

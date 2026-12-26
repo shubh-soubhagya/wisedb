@@ -273,7 +273,13 @@ fn hybrid_strategy_follows_selectivity() {
     ]);
     for table in ["v", "w"] {
         env.fill(&format!("kw_put {table} (id, n, c, e)"), 3000, |i| {
-            format!("({i}, {i}, {}, {})", i64::from(i % 300 == 0), point(i))
+            // aakhri 20% rows baaki sab se bahut door
+            let e = if i < 2400 {
+                point(i)
+            } else {
+                format!("[{i}, 900, 900, {}]", i % 7)
+            };
+            format!("({i}, {i}, {}, {e})", i64::from(i % 300 == 0))
         });
     }
     env.auto("kw_make kw_ann v . e");
@@ -296,6 +302,12 @@ fn hybrid_strategy_follows_selectivity() {
     // bahut rows maanti hain: list banana hi mehnga
     assert_eq!(plan("n < 1200"), "Nearest[PostFilter] filter=RowCheck");
     assert_eq!(plan("c == 0"), "Nearest[PostFilter] filter=RowCheck");
+    // Stats PostFilter kehte hain, par ye 20% rows query se door hain: list wale raaste par lautna hai.
+    let far = plan("n >= 2400");
+    assert!(
+        far.starts_with("Nearest[FilteredAnn]") || far.starts_with("Nearest[Acorn]"),
+        "{far}"
+    );
     // kam rows, index se
     assert_eq!(plan("c == 1"), "Nearest[PreFilter] filter=IndexScan(c)");
     assert_eq!(plan("id < 20"), "Nearest[PreFilter] filter=PkRange");
