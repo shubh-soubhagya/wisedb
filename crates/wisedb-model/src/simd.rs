@@ -24,6 +24,9 @@ pub enum Kind {
     Neon,
 }
 
+/// Code ke bits vs query ke 4 bit-planes: [`Kernels::bit_dot`].
+pub type BitDot = fn(&[u8], &[[u64; 4]]) -> (u32, u32);
+
 /// Ek CPU feature set ke kernels.
 #[derive(Clone, Copy, Debug)]
 pub struct Kernels {
@@ -36,7 +39,7 @@ pub struct Kernels {
     /// Squared L2 distance do `u8` codes ka (Sq8). 65,535 dims tak `u32` mein samata hai (255^2 * 65535 < 2^32).
     pub l2sq_u8: fn(&[u8], &[u8]) -> u32,
     /// Binary code aur 4-bit query (har 64 bits ke 4 bit-planes) ka dot: `(code ke 1 bits, un bits par query ka jod)`.
-    pub bit_dot: fn(&[u8], &[[u64; 4]]) -> (u32, u32),
+    pub bit_dot: BitDot,
 }
 
 // Portable: 8 alag accumulators, compiler inhe SIMD lanes mein badal deta hai.
