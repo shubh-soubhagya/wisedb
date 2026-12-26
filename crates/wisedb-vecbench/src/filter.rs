@@ -100,10 +100,10 @@ impl Labels {
                     *s += x;
                 }
             }
-            for c in 0..count {
-                if size[c] > 0.0 {
+            for (c, &rows) in size.iter().enumerate() {
+                if rows > 0.0 {
                     for d in c * base.dim..(c + 1) * base.dim {
-                        centres.data[d] = sum[d] / size[c];
+                        centres.data[d] = sum[d] / rows;
                     }
                 }
             }
@@ -547,8 +547,8 @@ fn one(
                 let filters = Cell::new(0);
                 let (mut lat, mut hits, mut asked) = (Vec::new(), 0.0, 0);
                 // Garam karne ke liye kuch queries naap ke bahar.
-                for q in 0..queries.len().min(20) {
-                    bench.search(modes[i], queries.row(q), w.want[q], ef, &mut st, &filters);
+                for (q, &want) in w.want.iter().enumerate().take(20) {
+                    bench.search(modes[i], queries.row(q), want, ef, &mut st, &filters);
                 }
                 (st, _) = (SearchStats::default(), filters.replace(0));
                 let all = Instant::now();
