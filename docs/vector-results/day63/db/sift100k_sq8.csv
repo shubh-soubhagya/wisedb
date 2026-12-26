@@ -1,0 +1,98 @@
+# rows=100000 dim=128 queries=200
+case,share,mode,ef,recall10,qps_1t,mean_us,gave_up
+# scan: 4.78 us har row
+# planner random_0.001: index Auto, scan Auto, partition Partition
+# planner random_0.01: index Auto, scan PostFilter, partition Partition
+# planner random_0.05: index Auto, scan PostFilter, partition Partition
+# planner random_0.2: index PostFilter, scan PostFilter, partition Partition
+# planner random_0.5: index PostFilter, scan PostFilter, partition Partition
+# planner near: index PostFilter, scan PostFilter, partition Partition
+# planner far: index PostFilter, scan PostFilter, partition Partition
+# partition=None Sq8: build 8.1s, 433 bytes/vec
+# bina filter, ef 64: 1258 us
+random_0.001,0.0010,PreFilter,64,1.0000,878,1139,0/200
+random_0.001,0.0010,FilteredAnn,20,1.0000,29,34369,0/59
+random_0.001,0.0010,Acorn,20,0.2385,218,4597,0/200
+random_0.001,0.0010,Acorn,40,0.2385,205,4887,0/200
+random_0.001,0.0010,Acorn,64,0.2385,209,4777,0/200
+random_0.001,0.0010,Acorn,128,0.2385,222,4510,0/200
+random_0.001,0.0010,Acorn,256,0.2385,213,4700,0/200
+random_0.001,0.0010,PostFilter,20,1.0000,2,517887,0/20
+random_0.01,0.0100,PreFilter,64,1.0000,103,9727,0/200
+random_0.01,0.0100,FilteredAnn,20,1.0000,122,8182,0/200
+random_0.01,0.0100,Acorn,20,0.9086,93,10703,0/187
+random_0.01,0.0100,Acorn,40,0.9082,91,10930,0/183
+random_0.01,0.0100,Acorn,64,0.9481,66,15194,0/133
+random_0.01,0.0100,Acorn,128,0.9699,36,27555,0/73
+random_0.01,0.0100,Acorn,256,0.9872,19,52298,0/39
+random_0.01,0.0100,PostFilter,20,1.0000,21,47232,0/43
+random_0.05,0.0500,PreFilter,64,1.0000,21,47272,0/43
+random_0.05,0.0500,FilteredAnn,20,0.9993,67,14985,0/134
+random_0.05,0.0500,Acorn,20,0.9930,43,23491,0/86
+random_0.05,0.0500,Acorn,40,0.9924,59,16820,0/119
+random_0.05,0.0500,Acorn,64,0.9979,48,21014,0/96
+random_0.05,0.0500,PostFilter,20,0.9979,95,10527,0/190
+random_0.2,0.2000,PreFilter,64,1.0000,4,274130,0/20
+random_0.2,0.2000,FilteredAnn,20,0.9972,18,56574,0/36
+random_0.2,0.2000,Acorn,20,0.9896,24,42495,0/48
+random_0.2,0.2000,Acorn,40,0.9896,24,41985,0/48
+random_0.2,0.2000,Acorn,64,0.9977,22,45740,0/44
+random_0.2,0.2000,PostFilter,20,0.9980,324,3088,0/200
+random_0.5,0.5000,PreFilter,64,1.0000,2,571493,0/20
+random_0.5,0.5000,FilteredAnn,20,0.9950,10,100767,0/20
+random_0.5,0.5000,Acorn,20,0.9810,10,95930,0/21
+random_0.5,0.5000,Acorn,40,0.9810,10,99527,0/21
+random_0.5,0.5000,Acorn,64,0.9800,9,108238,0/20
+random_0.5,0.5000,Acorn,128,1.0000,10,102887,0/20
+random_0.5,0.5000,PostFilter,20,0.9785,544,1839,0/200
+random_0.5,0.5000,PostFilter,40,0.9785,901,1110,0/200
+random_0.5,0.5000,PostFilter,64,0.9840,908,1101,0/200
+random_0.5,0.5000,PostFilter,128,0.9965,654,1530,0/200
+near,0.2000,PreFilter,64,1.0000,3,332434,0/20
+near,0.2000,FilteredAnn,20,0.9800,20,50228,0/40
+near,0.2000,FilteredAnn,40,0.9791,21,47666,0/43
+near,0.2000,FilteredAnn,64,0.9897,19,51627,0/39
+near,0.2000,FilteredAnn,128,0.9976,21,47912,0/42
+near,0.2000,Acorn,20,0.9857,21,48150,0/42
+near,0.2000,Acorn,40,0.9850,20,50457,0/40
+near,0.2000,Acorn,64,0.9902,20,49860,0/41
+near,0.2000,Acorn,128,0.9974,19,53987,0/38
+near,0.2000,PostFilter,20,0.9995,650,1540,0/200
+far,0.2000,PreFilter,64,1.0000,4,284886,0/20
+far,0.2000,FilteredAnn,20,0.9548,21,47719,0/42
+far,0.2000,FilteredAnn,40,0.9558,21,47070,0/43
+far,0.2000,FilteredAnn,64,0.9789,19,53494,0/38
+far,0.2000,FilteredAnn,128,0.9903,15,65464,0/31
+far,0.2000,FilteredAnn,256,0.9958,12,84341,0/24
+far,0.2000,Acorn,20,0.8755,24,41195,0/49
+far,0.2000,Acorn,40,0.8804,25,39793,0/51
+far,0.2000,Acorn,64,0.9149,23,43508,0/47
+far,0.2000,Acorn,128,0.9478,23,43898,0/46
+far,0.2000,Acorn,256,0.9775,20,50739,0/40
+far,0.2000,PostFilter,20,0.0000,319,3134,200/200
+far,0.2000,PostFilter,40,0.0000,378,2649,200/200
+far,0.2000,PostFilter,64,0.0000,350,2853,200/200
+far,0.2000,PostFilter,128,0.0000,349,2864,200/200
+far,0.2000,PostFilter,256,0.0000,215,4641,200/200
+# partition=Some(1) Sq8: build 7.3s, 441 bytes/vec
+# bina filter, ef 64: 1468 us
+random_0.001,0.0010,Partition,20,1.0000,3668,273,0/200
+random_0.01,0.0100,Partition,20,0.9995,2510,398,0/200
+random_0.05,0.0500,Partition,20,0.9965,1748,572,0/200
+random_0.2,0.2000,Partition,20,0.9880,1573,636,0/200
+random_0.2,0.2000,Partition,40,0.9940,1617,619,0/200
+random_0.2,0.2000,Partition,64,0.9980,1741,575,0/200
+random_0.5,0.5000,Partition,20,0.9685,1298,770,0/200
+random_0.5,0.5000,Partition,40,0.9810,1395,717,0/200
+random_0.5,0.5000,Partition,64,0.9950,1727,579,0/200
+# partition=Some(2) Sq8: build 7.0s, 441 bytes/vec
+# bina filter, ef 64: 1564 us
+near,0.2000,Partition,20,0.9645,1224,817,0/200
+near,0.2000,Partition,40,0.9795,1533,652,0/200
+near,0.2000,Partition,64,0.9900,1749,572,0/200
+near,0.2000,Partition,128,0.9990,1441,694,0/200
+far,0.2000,Partition,20,0.8365,2165,462,0/200
+far,0.2000,Partition,40,0.8780,1836,545,0/200
+far,0.2000,Partition,64,0.9250,1801,555,0/200
+far,0.2000,Partition,128,0.9680,1325,755,0/200
+far,0.2000,Partition,256,0.9875,937,1067,0/200

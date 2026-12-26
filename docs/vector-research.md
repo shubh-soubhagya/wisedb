@@ -464,3 +464,340 @@ Baatein:
 **Naapa nahi:** thanda cache / disk se rerank, 768d dataset, 1M rows DB ke andar, `M` aur `pq` ke `m` ka poora grid, bahut
 inserts ke baad codes par bani links ki recall (sirf chhote tests), NEON / AVX-512 hardware, `k` = 10 ke alawa. Peak RAM
 (build ke waqt f32) alag se nahi naapi.
+
+## Day 63: filter ke saath search (post / pre / switch / over / ACORN-1 / ACORN-gamma / partition)
+
+**Hypothesis:** koi ek raasta har filter par achha nahi; stats se chuna jaaye to har hisse par sabse tez ke paas.
+
+**Setup:** M=16, efC=200, 6 threads build, search 1 thread, 500 queries, 3 runs ka median, `ef` 10-1280, charger par.
+`scripts/vecbench/filter.ps1`. **Poore datasets nahi:** SIFT 300k, DBpedia 50k, GloVe 300k. SIFT1M par chaar graph ek saath 16 GB
+laptop (~1-2 GB khaali) mein nahi samaye. Labels banaye hue: `random` vector se bejod; `near` = query ke sabse paas wala
+k-means guchha; `far` = sabse door wala (filter aur query ulte).
+
+Modes: `pre` = maanne walon par brute force; `post` = poora graph ghoomo, sirf maanne wale nateeje mein (Day 62 tak ka DB raasta);
+`switch` = `post`, par maanne wale paas na milein to ACORN-1, 4 guna beam **(DB ka `FilteredAnn`)**; `over` = bina filter ki search,
+`ef / hissa` candidates, phir un par filter **(DB ka `PostFilter`)**; `acorn1` = 2-hop; `gammaN` = `M*N` wala graph + 1-hop filter (paper ka neighbour chunaav nahi, hamara saada roop);
+`per_value` = har label ka apna graph **(DB mein partition column)**. Harness mein filter = array lookup: DB ka row / index ka
+kharch isme nahi, wo neeche alag hai. Bracket = target nahi mila, sabse unchi recall. `>=` = sabse chhota beam hi target se upar.
+
+### SIFT 300k (128d, L2), f32, QPS@0.9, 1 thread
+
+| filter | asli hissa | pre | post | switch | over | acorn1 | gamma2 | gamma4 | per_value |
+|---|---|---|---|---|---|---|---|---|---|
+| random 0.1% | 0.1% | 78065 | >=77 | >=74 | 64 | (0.13) | (0.04) | (0.05) | >=74475 |
+| random 1% | 1.0% | 4246 | >=461 | >=475 | 430 | 565 | (0.04) | (0.10) | >=54189 |
+| random 5% | 5.0% | 647 | >=1731 | >=1671 | 1401 | 1695 | (0.86) | 973 | 27804 |
+| random 20% | 20.0% | 178 | >=5162 | >=5109 | 4338 | 2073 | 2819 | 3543 | 15715 |
+| random 50% | 50.0% | 83 | 6439 | 6857 | 7169 | 3031 | 4448 | 4819 | 11689 |
+| near 1% | 1.2% | 2417 | 5657 | 5207 | >=414 | 3936 | 7224 | >=5358 | 20331 |
+| near 5% | 6.0% | 586 | 6610 | 6703 | >=1865 | 4250 | 6725 | >=5411 | 14035 |
+| near 20% | 21.0% | 179 | 7550 | 7817 | >=5002 | 5194 | 6103 | >=4879 | 10865 |
+| near 50% | 50.0% | 97 | 7676 | 7808 | 7826 | 6633 | 6163 | >=3809 | 8623 |
+| far 1% | 1.9% | 1472 | >=7 | 421 | (0.01) | 873 | 1524 | 1319 | 6138 |
+| far 5% | 5.4% | 635 | >=9 | 421 | (0.02) | 693 | 806 | 920 | 4368 |
+| far 20% | 20.2% | 184 | >=10 | 849 | (0.00) | 996 | 1743 | 1484 | 4108 |
+| far 50% | 50.0% | 94 | >=13 | >=1710 | (0.02) | 3021 | 2599 | 2622 | 9426 |
+
+### SIFT 300k (128d, L2), f32, QPS@0.95, 1 thread
+
+| filter | asli hissa | pre | post | switch | over | acorn1 | gamma2 | gamma4 | per_value |
+|---|---|---|---|---|---|---|---|---|---|
+| random 0.1% | 0.1% | 78065 | >=77 | >=74 | 52 | (0.13) | (0.04) | (0.05) | >=74475 |
+| random 1% | 1.0% | 4246 | >=461 | >=475 | 334 | 345 | (0.04) | (0.10) | >=54189 |
+| random 5% | 5.0% | 647 | >=1731 | >=1671 | 1158 | 1059 | (0.86) | 548 | 19205 |
+| random 20% | 20.0% | 178 | 3645 | 3409 | 3482 | 1347 | 1852 | 2370 | 10192 |
+| random 50% | 50.0% | 83 | 4257 | 4645 | 4943 | 1832 | 3093 | 3321 | 8117 |
+| near 1% | 1.2% | 2417 | 3797 | 3840 | >=414 | 2773 | 5013 | 4461 | 15827 |
+| near 5% | 6.0% | 586 | 4455 | 4474 | >=1865 | 2804 | 4734 | 4219 | 10406 |
+| near 20% | 21.0% | 179 | 4993 | 4902 | >=5002 | 3166 | 4311 | 3693 | 7494 |
+| near 50% | 50.0% | 97 | 5343 | 5230 | 5851 | 4485 | 4341 | 3329 | 5568 |
+| far 1% | 1.9% | 1472 | >=7 | 298 | (0.01) | 621 | 1013 | 901 | 4235 |
+| far 5% | 5.4% | 635 | (0.90) | 257 | (0.02) | 441 | 414 | 573 | 2931 |
+| far 20% | 20.2% | 184 | >=10 | 525 | (0.00) | 617 | 965 | 906 | 2725 |
+| far 50% | 50.0% | 94 | (0.94) | 1586 | (0.02) | 2120 | 906 | 1412 | 5645 |
+
+### SIFT 300k (128d, L2), sq8, QPS@0.95, 1 thread
+
+| filter | asli hissa | pre | post | switch | over | acorn1 | gamma2 | gamma4 | per_value |
+|---|---|---|---|---|---|---|---|---|---|
+| random 0.1% | 0.1% | 59274 | >=29 | >=29 | 66 | (0.13) | (0.04) | (0.05) | >=74657 |
+| random 1% | 1.0% | 4103 | >=196 | >=186 | 435 | 330 | (0.04) | (0.10) | >=19603 |
+| random 5% | 5.0% | 622 | >=655 | >=656 | 1555 | >=846 | (0.87) | 569 | >=14454 |
+| random 20% | 20.0% | 184 | >=1951 | >=1959 | 4479 | >=1311 | 2116 | 2667 | >=10828 |
+| random 50% | 50.0% | 90 | >=3958 | >=4009 | 6371 | 2202 | 3691 | >=2565 | >=9152 |
+| near 1% | 1.2% | 2666 | >=2300 | >=2323 | >=568 | >=1533 | >=4571 | >=3083 | >=9492 |
+| near 5% | 6.0% | 588 | >=4089 | >=3444 | >=2446 | >=2331 | >=4160 | >=2314 | >=10007 |
+| near 20% | 21.0% | 187 | >=5482 | >=5567 | >=6935 | >=3501 | >=3722 | >=2450 | >=8601 |
+| near 50% | 50.0% | 93 | 6585 | 6613 | 7419 | 5554 | >=3470 | >=2410 | 7463 |
+| far 1% | 1.9% | 1670 | >=8 | >=192 | (0.01) | 684 | 1148 | 1081 | 4996 |
+| far 5% | 5.4% | 633 | >=9 | 293 | (0.02) | 469 | 490 | 653 | 3829 |
+| far 20% | 20.2% | 180 | >=10 | >=494 | (0.00) | 713 | 1248 | 1184 | 3517 |
+| far 50% | 50.0% | 89 | >=12 | >=825 | (0.01) | 2499 | 1330 | 1824 | 7700 |
+
+SIFT 300k (128d, L2), graphs (memory aur build):
+
+| graph | quantizer | build_s | bytes_per_vec |
+|---|---|---|---|
+| base | none | 43.1 | 689 |
+| gamma2 | none | 70.9 | 816 |
+| gamma4 | none | 147.2 | 1072 |
+| per_value0 (4 graphs / 228020 rows) | none | 26.1 | 689 |
+| per_value1 (96 graphs / 292208 rows) | none | 21.1 | 689 |
+| per_value2 (20 graphs / 300000 rows) | none | 25.1 | 689 |
+| per_value3 (5 graphs / 300000 rows) | none | 33.2 | 689 |
+| per_value4 (2 graphs / 300000 rows) | none | 39.7 | 689 |
+| base | Sq8 |  | 305 |
+| gamma2 | Sq8 |  | 432 |
+| gamma4 | Sq8 |  | 688 |
+
+### DBpedia 50k (1536d, cosine), f32, QPS@0.9, 1 thread
+
+| filter | asli hissa | pre | post | switch | over | acorn1 | gamma2 | gamma4 | per_value |
+|---|---|---|---|---|---|---|---|---|---|
+| random 0.1% | 0.1% | 73897 | >=46 | >=44 | 38 | (0.29) | (0.12) | (0.13) | >=77840 |
+| random 1% | 1.0% | 6781 | >=163 | >=163 | 152 | 1320 | (0.08) | (0.18) | >=6628 |
+| random 5% | 4.9% | 721 | >=550 | >=573 | 473 | 2257 | (0.86) | 1445 | >=6379 |
+| random 20% | 20.2% | 200 | >=1628 | >=1631 | 1364 | 2128 | 2712 | 2749 | 5006 |
+| random 50% | 49.9% | 90 | 2666 | 2757 | 2303 | 1980 | 2548 | >=2178 | 3350 |
+| near 1% | 1.3% | 2432 | >=2239 | >=2236 | >=169 | >=3083 | >=4427 | >=2974 | >=3155 |
+| near 5% | 6.5% | 605 | 2692 | 2752 | >=565 | >=2769 | >=3702 | >=2578 | 5192 |
+| near 20% | 21.2% | 202 | 3030 | 3030 | >=1610 | 2700 | >=3237 | >=2166 | 4167 |
+| near 50% | 53.3% | 94 | 3145 | 3168 | >=3010 | 2465 | >=2738 | >=1780 | 3375 |
+| far 1% | 1.0% | 3907 | >=22 | >=176 | 19 | >=3276 | 3851 | >=2861 | >=3998 |
+| far 5% | 3.5% | 1011 | >=30 | >=361 | 21 | 1615 | 1656 | 1459 | 3442 |
+| far 20% | 18.0% | 255 | >=63 | 436 | (0.86) | 758 | 792 | 759 | 1811 |
+| far 50% | 46.7% | 106 | 72 | 448 | (0.73) | 586 | 682 | 557 | 997 |
+
+### DBpedia 50k (1536d, cosine), f32, QPS@0.95, 1 thread
+
+| filter | asli hissa | pre | post | switch | over | acorn1 | gamma2 | gamma4 | per_value |
+|---|---|---|---|---|---|---|---|---|---|
+| random 0.1% | 0.1% | 73897 | >=46 | >=44 | 34 | (0.29) | (0.12) | (0.13) | >=77840 |
+| random 1% | 1.0% | 6781 | >=163 | >=163 | 122 | 825 | (0.08) | (0.18) | >=6628 |
+| random 5% | 4.9% | 721 | >=550 | >=573 | 372 | 1453 | (0.86) | 872 | 4814 |
+| random 20% | 20.2% | 200 | 1495 | 1502 | 1101 | 1369 | 1714 | 1879 | 3633 |
+| random 50% | 49.9% | 90 | 1769 | 1935 | 1874 | 1203 | 1719 | 1810 | 2425 |
+| near 1% | 1.3% | 2432 | 1756 | 1766 | >=169 | >=3083 | 3758 | >=2974 | >=3155 |
+| near 5% | 6.5% | 605 | 1608 | 1779 | >=565 | 1984 | 2684 | >=2578 | 3905 |
+| near 20% | 21.2% | 202 | 2097 | 2091 | >=1610 | 1852 | 2302 | >=2166 | 2922 |
+| near 50% | 53.3% | 94 | 1871 | 2066 | 2039 | 1749 | 2031 | >=1780 | 2349 |
+| far 1% | 1.0% | 3907 | >=22 | >=176 | 19 | 2951 | 3238 | 2815 | >=3998 |
+| far 5% | 3.5% | 1011 | 29 | >=361 | 20 | 1212 | 1219 | 1166 | 2587 |
+| far 20% | 18.0% | 255 | 54 | 325 | (0.86) | 510 | 519 | 559 | 1237 |
+| far 50% | 46.7% | 106 | 66 | 322 | (0.73) | 408 | 434 | 415 | 689 |
+
+### DBpedia 50k (1536d, cosine), sq8, QPS@0.95, 1 thread
+
+| filter | asli hissa | pre | post | switch | over | acorn1 | gamma2 | gamma4 | per_value |
+|---|---|---|---|---|---|---|---|---|---|
+| random 0.1% | 0.1% | 78590 | >=32 | >=32 | 50 | (0.29) | (0.12) | (0.13) | >=77495 |
+| random 1% | 1.0% | 6503 | >=102 | >=99 | 193 | 897 | (0.08) | (0.18) | >=6766 |
+| random 5% | 4.9% | 722 | >=296 | >=308 | 605 | >=1236 | (0.86) | 1084 | >=5194 |
+| random 20% | 20.2% | 203 | >=896 | >=902 | 1800 | >=1122 | 2427 | >=2544 | >=3229 |
+| random 50% | 49.9% | 96 | >=1574 | >=1491 | 3007 | >=1351 | >=2404 | >=1715 | >=3068 |
+| near 1% | 1.3% | 2512 | >=1229 | >=1204 | >=271 | >=1856 | >=3313 | >=2592 | >=3128 |
+| near 5% | 6.5% | 592 | >=1541 | >=1446 | >=880 | >=1492 | >=2258 | >=1827 | >=3656 |
+| near 20% | 21.2% | 198 | >=2032 | >=2007 | >=2254 | >=1618 | >=2045 | >=1365 | >=2611 |
+| near 50% | 53.3% | 94 | >=2628 | >=2504 | 3157 | >=2311 | >=1754 | >=1153 | >=3012 |
+| far 1% | 1.0% | 3924 | >=29 | >=69 | 26 | >=2714 | >=3197 | >=2844 | >=3790 |
+| far 5% | 3.5% | 1076 | >=37 | >=211 | 28 | >=1643 | 1995 | >=1755 | 4316 |
+| far 20% | 18.0% | 245 | >=65 | >=308 | (0.87) | 812 | 807 | 857 | 2092 |
+| far 50% | 46.7% | 104 | 101 | >=454 | (0.74) | 663 | 712 | 692 | 1192 |
+
+DBpedia 50k (1536d, cosine), graphs (memory aur build):
+
+| graph | quantizer | build_s | bytes_per_vec |
+|---|---|---|---|
+| base | none | 29.5 | 6321 |
+| gamma2 | none | 51.7 | 6448 |
+| gamma4 | none | 113.3 | 6704 |
+| per_value0 (3 graphs / 37533 rows) | none | 18.0 | 6321 |
+| per_value1 (5 graphs / 6593 rows) | none | 2.0 | 6322 |
+| per_value2 (16 graphs / 47238 rows) | none | 15.7 | 6321 |
+| per_value3 (5 graphs / 50000 rows) | none | 22.8 | 6321 |
+| per_value4 (2 graphs / 50000 rows) | none | 27.5 | 6321 |
+| base | Sq8 |  | 1718 |
+| gamma2 | Sq8 |  | 1845 |
+| gamma4 | Sq8 |  | 2100 |
+
+### GloVe 300k (100d, cosine), f32, QPS@0.9, 1 thread
+
+| filter | asli hissa | pre | post | switch | over | acorn1 | gamma2 | gamma4 | per_value |
+|---|---|---|---|---|---|---|---|---|---|
+| random 0.1% | 0.1% | 71614 | >=44 | >=45 | 36 | (0.17) | (0.04) | (0.04) | >=72352 |
+| random 1% | 1.0% | 4048 | 210 | 208 | 182 | 107 | (0.02) | (0.09) | 17795 |
+| random 5% | 5.0% | 639 | 439 | 433 | 450 | 236 | (0.71) | 154 | 7348 |
+| random 20% | 20.0% | 192 | 793 | 762 | 769 | 335 | 521 | 713 | 3296 |
+| random 50% | 50.0% | 88 | 1035 | 1029 | 1110 | 398 | 908 | 1037 | 2091 |
+| near 1% | 1.4% | 2215 | 516 | 549 | >=353 | 830 | 1570 | 1794 | 9795 |
+| near 5% | 7.8% | 410 | 721 | 734 | 655 | 600 | 1140 | 1309 | 4152 |
+| near 20% | 25.8% | 156 | 907 | 907 | 906 | 598 | 1147 | 1248 | 2490 |
+| near 50% | 53.8% | 92 | 1015 | 1009 | 1175 | 654 | 1131 | 1249 | 1839 |
+| far 1% | 0.6% | 4556 | >=8 | 47 | (0.20) | 684 | 1400 | 1526 | 16580 |
+| far 5% | 2.2% | 1505 | (0.90) | 101 | (0.84) | 339 | 662 | 667 | 6054 |
+| far 20% | 15.1% | 236 | 51 | 104 | (0.89) | 123 | 214 | 270 | 1298 |
+| far 50% | 46.2% | 93 | 155 | 250 | 148 | 260 | 447 | 527 | 1200 |
+
+### GloVe 300k (100d, cosine), f32, QPS@0.95, 1 thread
+
+| filter | asli hissa | pre | post | switch | over | acorn1 | gamma2 | gamma4 | per_value |
+|---|---|---|---|---|---|---|---|---|---|
+| random 0.1% | 0.1% | 71614 | >=44 | >=45 | 29 | (0.17) | (0.04) | (0.04) | >=72352 |
+| random 1% | 1.0% | 4048 | 123 | 123 | 120 | 66 | (0.02) | (0.09) | 12071 |
+| random 5% | 5.0% | 639 | 221 | 225 | 216 | 138 | (0.71) | (0.91) | 4450 |
+| random 20% | 20.0% | 192 | 415 | 425 | 445 | 164 | 291 | 402 | 1807 |
+| random 50% | 50.0% | 88 | 518 | 513 | 545 | 172 | 470 | 523 | 1015 |
+| near 1% | 1.4% | 2215 | 366 | 371 | >=353 | 459 | 763 | 909 | 7084 |
+| near 5% | 7.8% | 410 | 416 | 416 | 352 | 342 | 565 | 715 | 2697 |
+| near 20% | 25.8% | 156 | 453 | 467 | 439 | 269 | 591 | 640 | 1386 |
+| near 50% | 53.8% | 92 | 516 | 497 | 584 | 326 | 615 | 664 | 946 |
+| far 1% | 0.6% | 4556 | (0.94) | 27 | (0.20) | 450 | 824 | 1033 | 11243 |
+| far 5% | 2.2% | 1505 | (0.90) | 61 | (0.84) | 216 | 310 | 367 | 3921 |
+| far 20% | 15.1% | 236 | 37 | 64 | (0.89) | 72 | (0.95) | 159 | 864 |
+| far 50% | 46.2% | 93 | 108 | 139 | (0.92) | 150 | 234 | 280 | 665 |
+
+### GloVe 300k (100d, cosine), sq8, QPS@0.95, 1 thread
+
+| filter | asli hissa | pre | post | switch | over | acorn1 | gamma2 | gamma4 | per_value |
+|---|---|---|---|---|---|---|---|---|---|
+| random 0.1% | 0.1% | 76598 | >=18 | >=18 | 35 | (0.16) | (0.04) | (0.04) | >=74635 |
+| random 1% | 1.0% | 4022 | >=116 | >=118 | 155 | 72 | (0.02) | (0.09) | 11923 |
+| random 5% | 5.0% | 631 | 271 | 258 | 287 | 147 | (0.71) | (0.91) | 4996 |
+| random 20% | 20.0% | 164 | 485 | 495 | 526 | 164 | 311 | 454 | 2409 |
+| random 50% | 50.0% | 92 | 605 | 601 | 674 | 202 | 495 | 631 | 1321 |
+| near 1% | 1.4% | 2326 | 421 | 418 | >=430 | 504 | 856 | 1024 | 8355 |
+| near 5% | 7.8% | 462 | 497 | 498 | 424 | 372 | 640 | 825 | 3576 |
+| near 20% | 25.8% | 155 | 547 | 553 | 552 | 312 | 710 | 754 | 1741 |
+| near 50% | 53.8% | 86 | 605 | 618 | 742 | 399 | 719 | 781 | 1220 |
+| far 1% | 0.6% | 5174 | >=6 | >=18 | (0.37) | 457 | 980 | 1179 | 11363 |
+| far 5% | 2.2% | 1553 | (0.94) | 68 | (0.83) | 232 | 347 | 390 | 3445 |
+| far 20% | 15.1% | 247 | 44 | 70 | (0.89) | 77 | (0.94) | 183 | 1151 |
+| far 50% | 46.2% | 99 | 125 | 155 | (0.91) | 176 | 287 | 340 | 850 |
+
+GloVe 300k (100d, cosine), graphs (memory aur build):
+
+| graph | quantizer | build_s | bytes_per_vec |
+|---|---|---|---|
+| base | none | 54.9 | 625 |
+| gamma2 | none | 113.5 | 752 |
+| gamma4 | none | 298.4 | 1008 |
+| per_value0 (4 graphs / 228020 rows) | none | 34.5 | 625 |
+| per_value1 (94 graphs / 296954 rows) | none | 25.2 | 625 |
+| per_value2 (20 graphs / 300000 rows) | none | 32.6 | 625 |
+| per_value3 (5 graphs / 300000 rows) | none | 42.3 | 625 |
+| per_value4 (2 graphs / 300000 rows) | none | 49.4 | 625 |
+| base | Sq8 |  | 281 |
+| gamma2 | Sq8 |  | 408 |
+| gamma4 | Sq8 |  | 664 |
+
+### DB ke andar (`bench_ann_filter`): secondary index, storage, snapshot ke saath
+
+1 thread, 200 queries tak (dheeme modes 20+), `k` 10, cache garam, target tak pahunchne wala sabse tez `ef` (20-256). Filter ek
+indexed column par `==`. Ek hi run: do runs ke beech storage read ka waqt 11 se 34 us tak hila (`PreFilter` 0.1% par 293 aur 878
+QPS), isliye 2 guna se chhota farq shor maano. `haar maani` = `None`, tab list wala raasta chalta hai.
+
+QPS@0.90:
+
+| sift100k | PreFilter | FilteredAnn | Acorn | PostFilter | Partition |
+|---|---|---|---|---|---|
+| random_0.001 | 293 | 44 | (0.235) | 4.3 | 5988 |
+| random_0.01 | 34 | 157 | 89 | 40 | 3663 |
+| random_0.05 | 7.2 | 88 | 72 | 166 | 2717 |
+| random_0.2 | 1.5 | 25 | 23 | 515 | 3436 |
+| random_0.5 | 0.7 | 10 | 9.9 | 1894 | 3226 |
+| near | 1.3 | 21 | 20 | 1189 | 3236 |
+| far | 1.5 | 23 | 24 | haar maani 100% | 2755 |
+
+| sift100k_sq8 | PreFilter | FilteredAnn | Acorn | PostFilter | Partition |
+|---|---|---|---|---|---|
+| random_0.001 | 878 | 29 | (0.238) | 1.9 | 3663 |
+| random_0.01 | 103 | 122 | 93 | 21 | 2513 |
+| random_0.05 | 21 | 67 | 59 | 95 | 1748 |
+| random_0.2 | 3.6 | 18 | 24 | 324 | 1739 |
+| random_0.5 | 1.7 | 9.9 | 10 | 908 | 1727 |
+| near | 3.0 | 21 | 21 | 649 | 1748 |
+| far | 3.5 | 21 | 23 | haar maani 100% | 1802 |
+
+| dbpedia50k | PreFilter | FilteredAnn | Acorn | PostFilter | Partition |
+|---|---|---|---|---|---|
+| random_0.001 | 234 | 24 | (0.284) | 2.0 | 4484 |
+| random_0.01 | 33 | 72 | 72 | 15 | 2016 |
+| random_0.05 | 4.5 | 102 | 94 | 66 | 1538 |
+| random_0.2 | 1.1 | 46 | 34 | 238 | 1179 |
+| random_0.5 | 0.5 | 20 | 20 | 533 | 1088 |
+| near | 1.0 | 44 | 44 | 392 | 1046 |
+| far | 1.2 | 36 | 35 | haar maani 76% | 1183 |
+
+| sift300k | PreFilter | FilteredAnn | Acorn | PostFilter | Partition |
+|---|---|---|---|---|---|
+| random_0.001 | 291 | 27 | (0.154) | 3.4 | 5376 |
+| random_0.01 | 31 | 80 | 39 | 32 | 2933 |
+| random_0.05 | 3.6 | 33 | 28 | 144 | 3509 |
+| random_0.2 | 1.1 | 8.4 | 8.4 | 522 | 2890 |
+| random_0.5 | 0.6 | 3.4 | 3.1 | 1969 | 3125 |
+| near | 1.0 | 8.0 | 8.1 | 956 | 2959 |
+| far | 0.9 | 6.4 | 6.1 | haar maani 100% | 1560 |
+
+
+QPS@0.95:
+
+| sift100k | PreFilter | FilteredAnn | Acorn | PostFilter | Partition |
+|---|---|---|---|---|---|
+| random_0.001 | 293 | 44 | (0.235) | 4.3 | 5988 |
+| random_0.01 | 34 | 157 | 66 | 40 | 3663 |
+| random_0.05 | 7.2 | 88 | 72 | 166 | 2717 |
+| random_0.2 | 1.5 | 25 | 23 | 515 | 3436 |
+| random_0.5 | 0.7 | 10 | 9.9 | 1894 | 3226 |
+| near | 1.3 | 21 | 20 | 1189 | 3236 |
+| far | 1.5 | 21 | 19 | haar maani 100% | 1783 |
+
+| sift100k_sq8 | PreFilter | FilteredAnn | Acorn | PostFilter | Partition |
+|---|---|---|---|---|---|
+| random_0.001 | 878 | 29 | (0.238) | 1.9 | 3663 |
+| random_0.01 | 103 | 122 | 36 | 21 | 2513 |
+| random_0.05 | 21 | 67 | 59 | 95 | 1748 |
+| random_0.2 | 3.6 | 18 | 24 | 324 | 1739 |
+| random_0.5 | 1.7 | 9.9 | 10 | 908 | 1727 |
+| near | 3.0 | 21 | 21 | 649 | 1748 |
+| far | 3.5 | 21 | 20 | haar maani 100% | 1325 |
+
+| dbpedia50k | PreFilter | FilteredAnn | Acorn | PostFilter | Partition |
+|---|---|---|---|---|---|
+| random_0.001 | 234 | 24 | (0.284) | 2.0 | 4484 |
+| random_0.01 | 33 | 72 | 43 | 15 | 2016 |
+| random_0.05 | 4.5 | 102 | 70 | 66 | 1538 |
+| random_0.2 | 1.1 | 46 | 34 | 238 | 1179 |
+| random_0.5 | 0.5 | 20 | 19 | 533 | 1088 |
+| near | 1.0 | 44 | 44 | 392 | 1046 |
+| far | 1.2 | 28 | 28 | haar maani 76% | 930 |
+
+| sift300k | PreFilter | FilteredAnn | Acorn | PostFilter | Partition |
+|---|---|---|---|---|---|
+| random_0.001 | 291 | 27 | (0.154) | 3.4 | 5376 |
+| random_0.01 | 31 | 80 | 21 | 32 | 2933 |
+| random_0.05 | 3.6 | 33 | 26 | 144 | 3509 |
+| random_0.2 | 1.1 | 8.4 | 8.4 | 522 | 2890 |
+| random_0.5 | 0.6 | 3.4 | 3.1 | 1969 | 3125 |
+| near | 1.0 | 8.0 | 8.1 | 956 | 2959 |
+| far | 0.9 | 5.7 | (0.920) | haar maani 100% | 906 |
+
+Baatein:
+- Sirf graph dekhein to bejod filter par ~1-2% se neeche brute force, upar `post` / `over`. DB mein crossover alag hai: wahan
+  mehnga graph nahi, **matching rows ki list (2 us per pk) aur row read (11-34 us)** hai. Isliye 5% se upar bina list wala `PostFilter`,
+  aur 1% par filtered graph (exact nahi).
+- `far` (filter aur query ulte) par `post` 7-60 QPS aur `over` target tak pahunchta hi nahi. `switch` 47-1700 QPS: isi liye DB mein hai.
+  4 guna beam ke bina SIFT 300k `far` 20% par DB recall (`ef` 64) 0.70 thi, ab 0.92, waqt lagbhag wahi.
+- ACORN-1 akela 0.1% par toot jaata hai (recall 0.13-0.29). DBpedia par 1-5% bejod filter mein `post` se 2.6-5 guna, par wahan DB mein
+  list + row reads ke baad farq nahi bachta.
+- ACORN-gamma query se bandhe filter par ek-graph raaston mein aksar sabse tez (`near` / `far`, GloVe aur DBpedia par 1.2-3 guna),
+  par 5% se neeche bejod filter par toot jaata hai (`M` badhane se bhi 1-hop padosi nahi bachte), har vector par +127 / +383 bytes
+  aur 1.6-5.4 guna build. `per_value` lagbhag har jagah usse aage hai, bina extra links ke.
+- Planner ne in DB cases mein se har ek mein sabse tez ya uske 1.6 guna ke andar wala raasta chuna (sabse kharab: DBpedia 5%,
+  102 ki jagah 66 QPS), `far` chhod kar: wahan pehle `PostFilter` 4-8 ms gawata hai, phir list.
+
+**Bina filter ki search:** SIFT 200k par Day 62 (7373766) aur ab, teen-teen baari-baari runs: raftaar, recall, distance ginti barabar
+(`vector-results/day63/ab`). Partitioned index par bina filter ki search har group mein: 6 groups par 1.2-1.8 guna dheemi.
+
+**Naapa nahi:** poora 1M / DBpedia 100k / GloVe 1.18M, thanda cache, hazaron partitions, kai threads par DB QPS, `k` 10 ke alawa,
+asli (banaye hue nahi) filters, parser / executor samet poora statement, paper wala asli ACORN-gamma construction, pq / binary filter
+ke saath bade data par (sirf chhote tests).

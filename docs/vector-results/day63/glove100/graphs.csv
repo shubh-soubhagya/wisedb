@@ -1,0 +1,12 @@
+graph,quantizer,build_s,bytes_per_vec
+base,none,54.9,625
+gamma2,none,113.5,752
+gamma4,none,298.4,1008
+per_value0 (4 graphs / 228020 rows),none,34.5,625
+per_value1 (94 graphs / 296954 rows),none,25.2,625
+per_value2 (20 graphs / 300000 rows),none,32.6,625
+per_value3 (5 graphs / 300000 rows),none,42.3,625
+per_value4 (2 graphs / 300000 rows),none,49.4,625
+base,Sq8,,281
+gamma2,Sq8,,408
+gamma4,Sq8,,664
