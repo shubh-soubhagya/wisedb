@@ -7,6 +7,8 @@
 //! vecbench run ... --base all --variants legacy,legacy+simd,all   # ek build, kai layouts (A/B)
 //! vecbench run ... --quant none,sq8,pq,pq16,binary --rerank 1,2,4,8,16,beam   # ek graph, kai quantizers (Day 62)
 //! vecbench run ... --filter none,sq8 --gamma 2,4 --m 16 --efc 200   # filtered search ke modes (Day 63)
+//! vecbench run ... --variants ivf_flat@x1,ivf_flat@x4 --ef 1,2,4,8   # IVF: lists = guna * sqrt(n), ef = nprobe (Day 64)
+//! vecbench run ... --drift x4 --ef 4,8,16   # IVF: aadhe data par train, baaki insert, split, retrain
 //! vecbench chart <out.svg> <title> <label=file.csv>... [--col qps_1t|qps_mt]
 //! ```
 //! `<dir>` mein `base.fvecs`, `query.fvecs`, `gt.ivecs`. `--limit` se base chhota karo to ground truth yahin
@@ -20,9 +22,9 @@ use rayon::prelude::*;
 use wisedb_model::{FlatIndex, Metric, Quantization};
 use wisedb_vecbench::ab::ab;
 use wisedb_vecbench::data::{read_fvecs, read_ivecs, Matrix};
-use wisedb_vecbench::index::ALL_VARIANTS;
+use wisedb_vecbench::index::{Lists, ALL_VARIANTS};
 use wisedb_vecbench::run::{sweep, Config};
-use wisedb_vecbench::{chart, filter, quant, sys};
+use wisedb_vecbench::{chart, drift, filter, quant, sys};
 
 // "10,20" -> [10, 20].
 fn list(s: &str) -> Result<Vec<usize>, String> {
@@ -141,6 +143,13 @@ fn run(args: &[String]) -> Result<(), String> {
         let mut gammas = list(&get("gamma", "2,4"))?;
         gammas.retain(|&g| g > 1);
         filter::sweep(&cfg, &kinds, &gammas, base, queries).map_err(io)?;
+        println!("peak RSS {} MB", sys::peak_rss_bytes() >> 20);
+        return Ok(());
+    }
+    if let Some(spec) = opt.get("drift") {
+        let lists = Lists::parse(spec).ok_or_else(|| format!("lists? {spec}"))?;
+        let nlist = lists.count(base.len());
+        drift::sweep(&cfg, nlist, &base, &queries, &gt).map_err(io)?;
         println!("peak RSS {} MB", sys::peak_rss_bytes() >> 20);
         return Ok(());
     }

@@ -206,8 +206,8 @@ pub fn sweep(cfg: &Config, base: &Matrix, queries: &Matrix, gt: &[Vec<u32>]) -> 
     for variant in &cfg.variants {
         let dir = cfg.out.join(&cfg.dataset).join(variant);
         fs::create_dir_all(&dir)?;
-        // Flat ke liye M / ef_construction ka koi matlab nahi: ek hi build.
-        let graph = variant != "flat";
+        // Flat / IVF ke liye M / ef_construction ka koi matlab nahi: ek hi build.
+        let graph = variant != "flat" && !variant.starts_with("ivf");
         let ms: &[usize] = if graph {
             &cfg.ms
         } else {
@@ -241,6 +241,8 @@ pub fn sweep(cfg: &Config, base: &Matrix, queries: &Matrix, gt: &[Vec<u32>]) -> 
                 );
                 let name = if graph {
                     format!("M{m}_efc{efc}.csv")
+                } else if index.uses_ef() {
+                    "lists.csv".to_string()
                 } else {
                     "exact.csv".to_string()
                 };
@@ -265,7 +267,7 @@ pub fn sweep(cfg: &Config, base: &Matrix, queries: &Matrix, gt: &[Vec<u32>]) -> 
                     fs::write(dir.join(format!("tune_M{m}_efc{efc}.csv")), text)?;
                 }
                 let efs: &[usize] = if index.uses_ef() { &cfg.efs } else { &[0] };
-                let nq = if graph {
+                let nq = if index.uses_ef() {
                     queries.len()
                 } else {
                     cfg.flat_queries
