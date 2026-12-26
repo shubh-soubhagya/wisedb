@@ -99,6 +99,11 @@ index = "hnsw"
 pattern = "kw_make kw_ann <table:ident> . <col:ident> [ kw_m <m:int> ] [ kw_ef <ef:int> ] [ kw_recall <recall:int> ] [ kw_quant <quantization:quantization> ] [ kw_split_by <partition:ident> ]"
 quantizers = { none = "kw_full", sq8 = "kw_sq", pq = "kw_pq", binary = "kw_bits" }
 
+[commands.create_ivf]
+op = "CreateIndex"
+index = "ivf"
+pattern = "kw_make kw_ann <table:ident> . <col:ident> kw_lists [ kw_count <nlist:int> ] [ kw_probe <nprobe:int> ] [ kw_recall <recall:int> ]"
+
 [commands.insert]
 op = "Insert"
 pattern = "kw_put <table:ident> ( <cols:ident_list> ) kw_rows <rows:row_list> [ kw_ttl <ttl:int> ]"
