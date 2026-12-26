@@ -36,7 +36,7 @@ fn bits(hits: Vec<(u64, f32)>) -> Vec<(u64, u32)> {
 fn same_as_flat(ivf: &Ivf, flat: &FlatIndex, why: &str) {
     ivf.check_invariants().unwrap();
     assert_eq!(ivf.len(), flat.len(), "{why}");
-    let even = |id: u64| id % 2 == 0;
+    let even = |id: u64| id.is_multiple_of(2);
     let filters: [Option<&dyn Fn(u64) -> bool>; 2] = [None, Some(&even)];
     for q in 0..15 {
         // Kuch queries data se bahut badi / chhoti.

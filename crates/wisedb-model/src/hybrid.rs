@@ -132,8 +132,8 @@ pub fn prefilter_threshold(rows: u64, ef: usize) -> usize {
     (bend.min(NODE_US * rows / ROW_US) as usize).max(ef)
 }
 
-// IVF list ka ek vector (SIMD distance).
-const LIST_VEC_US: f64 = 0.05;
+// IVF list ka ek vector: SIMD distance, vector RAM se (SIFT1M, 128d).
+const LIST_VEC_US: f64 = 0.08;
 
 // Filter ke saath IVF scan ka kharch: `share` hissa hi maanta ho to zyada lists.
 fn lists_us(rows: f64, share: f64, nprobe: usize, nlist: usize) -> f64 {
