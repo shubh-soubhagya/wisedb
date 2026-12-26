@@ -253,7 +253,7 @@ impl Hnsw {
         // Kram se nahi, hash se: data mein koi dohraav (jaise id ke hisaab se guchhe) ho to bhi chunaav barabar.
         let held_out = |n: usize| {
             let hash = (n as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32;
-            n > 0 && hash % HOLD_OUT == 0
+            n > 0 && hash.is_multiple_of(HOLD_OUT)
         };
         let held = (0..nodes).filter(|&n| held_out(n)).count();
         let sample: Option<Vec<&[f32]>> = (0..nodes)
