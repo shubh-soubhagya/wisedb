@@ -369,9 +369,10 @@ impl ModelTxn {
                     scored.push((distance(vc.metric, query, &v), pk));
                 }
             }
-            // 2-hop raasta toot kar kuch matching rows chhod sakta hai: ginti kam ho to sab par exact.
+            // Graph ke alag-thalag tukde hon (bahut door ke guchhe) to walk kuch matching rows tak pahunchta hi nahi:
+            // ginti kam ho to sab par exact.
             let short = scored.len() < k.min(matched.unwrap_or(0));
-            if strategy == HybridStrategy::Acorn && short {
+            if strategy != HybridStrategy::PreFilter && short {
                 strategy = HybridStrategy::PreFilter;
                 continue;
             }
