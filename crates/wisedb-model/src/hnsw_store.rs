@@ -92,6 +92,16 @@ impl Vectors {
         }
     }
 
+    /// `nodes` aur vectors ke liye jagah pehle se.
+    pub(crate) fn reserve(&mut self, nodes: usize) {
+        match self {
+            Self::Nested(all) => all.reserve(nodes),
+            Self::Flat(a) => a.blocks.reserve(nodes * a.per_node()),
+            #[cfg(feature = "vec-f16")]
+            Self::F16(all, dim) => all.reserve(nodes * *dim),
+        }
+    }
+
     pub(crate) fn push(&mut self, v: &[f32]) {
         match self {
             Self::Nested(all) => all.push(v.to_vec()),
@@ -196,6 +206,14 @@ impl Links {
         match self {
             Self::Nested(all) => all.len(),
             Self::Flat { base, max0, .. } => base.len() / (max0 + 1),
+        }
+    }
+
+    /// `nodes` aur nodes ke liye jagah pehle se.
+    pub(crate) fn reserve(&mut self, nodes: usize) {
+        match self {
+            Self::Nested(all) => all.reserve(nodes),
+            Self::Flat { base, max0, .. } => base.reserve(nodes * (*max0 + 1)),
         }
     }
 

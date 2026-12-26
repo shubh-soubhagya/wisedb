@@ -4,6 +4,7 @@
 //! types ([`schema`]) aur transaction ke andar **catalog** ([`catalog`]). Row/cell/document operations Day 16 mein.
 
 pub mod ann;
+mod ann_file;
 pub mod catalog;
 pub mod datum;
 pub mod encoding;

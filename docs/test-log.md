@@ -31514,3 +31514,13 @@ cargo test --workspace 1 run: passed=674 failed=0 ignored=8. fmt, clippy aur doc
 ## Merge: Days 58-60 + decisions 0055-0057
 
 Merged tree par cargo test --workspace 1 run: passed=692 failed=0 ignored=8. fmt, clippy aur doc -D warnings saaf.
+
+## Day 61: HNSW persistence + cleanup
+
+cargo test --workspace 3 runs: har run passed=686 failed=0 ignored=8. fmt, clippy aur doc -D warnings saaf.
+
+## Merge: Day 61 + main
+
+Merged tree par cargo test --workspace 3 poore pass: har run passed=704 failed=0 ignored=8. Usse pehle ek run
+`client_disconnect_mid_stream...` par fail hua: background auto-analyze ka snapshot dheemi machine par 20 s se lamba chala
+(60 s delay se dohraya). Test ab auto-analyze ka intezaar karta hai. fmt, clippy aur doc -D warnings saaf.

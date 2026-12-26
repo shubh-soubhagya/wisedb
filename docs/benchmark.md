@@ -249,3 +249,14 @@ Ryzen 5 5500U; poora setup aur ablation docs/vector-research.md.
 
 Build (SIFT 200k subset): 1 thread 118.9 s, 4 threads 37.7 s, 12 threads 17.8 s. Ryzen 5 5500U; setup, reorder, `ef`
 auto-tune aur grid docs/vector-research.md "Day 60".
+
+## Day 61: HNSW checkpoint file (`bench_ann_load`, SIFT 100k, 128d L2)
+
+| | waqt | recall@10 (ef 64) |
+|---|---|---|
+| restart, file nahi: poora build | 11.52 s | 0.9935 |
+| restart, file se (3 runs) | 0.29 / 0.36 / 0.35 s | 0.9935 |
+| checkpoint likhna (67.2 MB) | 0.46 s; us dauran sabse lambi search 3.4 ms | - |
+| 30% delete: log lagana + cleanup | 7.75 s; graph 81.8 -> 57.3 MB | 0.9910 -> 0.9935 |
+
+Waqt = restart ke baad pehli search. Build aur cleanup ka ek-ek run. Ryzen 5 5500U, battery par (31%), OS page cache garam.

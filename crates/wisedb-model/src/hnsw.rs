@@ -30,6 +30,7 @@ use crate::simd::{self, Kernels, Kind};
 use crate::vector::{distance, is_finite, score_cosine};
 
 mod build;
+pub(crate) mod persist;
 mod tune;
 pub use tune::Reorder;
 pub(crate) use tune::{tune_on, Lend};
@@ -163,6 +164,8 @@ impl HnswOptions {
 
 // Sorted-array results sirf itne tak ke `ef` par.
 const SORTED_MAX_EF: usize = 64;
+// Node ka sabse ooncha mumkin layer.
+const MAX_LEVEL: usize = 32;
 // Prefetch: abhi wale se itne aage ke padosi ka vector mangwao.
 const PREFETCH_AHEAD: usize = 3;
 
@@ -298,6 +301,25 @@ impl Adjacency for Links {
     }
 }
 
+// Ek layer par naye node ke links: `own` = uski list, `full` = jin padosiyon ki list bhari thi unka naya roop.
+#[derive(Debug)]
+struct LayerPlan {
+    layer: usize,
+    own: Vec<u32>,
+    full: Vec<(u32, Vec<u32>)>,
+}
+
+/// [`Hnsw::plan_insert`] ka nateeja: insert ka saara hisaab, bas likhna baaki.
+#[derive(Debug)]
+#[must_use = "`finish_insert` ke bina vector graph mein nahi jaata"]
+pub(crate) struct PlannedInsert {
+    idx: u32,
+    level: usize,
+    rng_state: u64,
+    q: Vec<f32>,
+    layers: Vec<LayerPlan>,
+}
+
 /// Approximate nearest-neighbour graph.
 #[derive(Debug)]
 pub struct Hnsw {
@@ -404,12 +426,13 @@ impl Hnsw {
         }
     }
 
-    fn random_level(&mut self) -> usize {
+    // Agle node ka level aur uske baad ki rng state (state badalta nahi: caller likhta hai).
+    fn draw_level(&self) -> (usize, u64) {
         let mut rng = Rng(self.rng_state);
         let u = rng.unit();
-        self.rng_state = rng.0;
         let ml = 1.0 / (self.params.m as f64).ln();
-        ((-u.ln() * ml).floor() as usize).min(32)
+        let level = ((-u.ln() * ml).floor() as usize).min(MAX_LEVEL);
+        (level, rng.0)
     }
 
     // Cosine ko dot bana sakte hain?
@@ -607,14 +630,14 @@ impl Hnsw {
     // Heuristic (paper ka Algorithm 4): candidate tabhi lo jab wo query ke, pehle chune hue sabhi se zyada nazdeek ho.
     // Isse neighbours alag-alag disha mein faile rehte hain (clusters ke beech ka raasta bachta hai).
     // Baad mein jagah bache to hataye hue (pruned) bhi bhar do: connectivity behtar.
-    fn select(&self, sorted: &[Cand], m: usize) -> Vec<Cand> {
+    fn select(&self, sorted: &[Cand], m: usize, pair: &impl Fn(u32, u32) -> f32) -> Vec<Cand> {
         let mut chosen: Vec<Cand> = Vec::with_capacity(m);
         let mut pruned = Vec::new();
         for &c in sorted {
             if chosen.len() >= m {
                 break;
             }
-            if chosen.iter().all(|s| self.score_nodes(c.n, s.n) > c.d) {
+            if chosen.iter().all(|s| pair(c.n, s.n) > c.d) {
                 chosen.push(c);
             } else {
                 pruned.push(c);
@@ -645,66 +668,118 @@ impl Hnsw {
 
     /// Vector jodo. Is `id` ka pehle se ho to purana soft-delete hota hai (update).
     pub fn insert(&mut self, id: u64, vector: Vec<f32>) -> Result<()> {
-        self.check_vec(&vector)?;
-        let (idx, level, q) = self.push_node(id, vector)?;
-        let Some((entry, top)) = self.entry else {
-            self.entry = Some((idx, level));
-            return Ok(());
-        };
-        with_scratch(self.options.visited_pool, |sc| {
-            self.connect(idx, level, &q, (entry, top), sc);
+        let plan = self.plan_insert(&vector)?;
+        self.finish_insert(id, plan)
+    }
+
+    /// Insert ka mehnga hissa (beam search + heuristic), graph badle bina: iske dauran searches chalti rehti hain.
+    /// Nateeja [`Self::finish_insert`] ko do.
+    pub(crate) fn plan_insert(&self, vector: &[f32]) -> Result<PlannedInsert> {
+        self.check_vec(vector)?;
+        let mut q = Vec::new();
+        self.prepare(vector, &mut q);
+        self.plan_prepared(q)
+    }
+
+    // `q` = andar wala (normalize ho chuka) vector.
+    fn plan_prepared(&self, q: Vec<f32>) -> Result<PlannedInsert> {
+        let idx = self.next_index()?;
+        let (level, rng_state) = self.draw_level();
+        let layers = with_scratch(self.options.visited_pool, |sc| {
+            self.plan_links(idx, level, &q, sc)
         });
-        if level > top {
-            self.entry = Some((idx, level));
-        }
+        Ok(PlannedInsert {
+            idx,
+            level,
+            rng_state,
+            q,
+            layers,
+        })
+    }
+
+    /// Insert ka chhota hissa: sirf memory mein likhna (koi distance nahi). Bas isi ke liye write lock chahiye.
+    pub(crate) fn finish_insert(&mut self, id: u64, plan: PlannedInsert) -> Result<()> {
+        // Plan ke baad koi aur node jud gaya ho to purana plan us node ko nahi jaanta: dobara banao.
+        let plan = if plan.idx == self.next_index()? {
+            plan
+        } else {
+            self.plan_prepared(plan.q)?
+        };
+        self.rng_state = plan.rng_state;
+        self.push_prepared(id, &plan.q, plan.level);
+        self.install_links(plan.idx, plan.level, plan.layers);
         Ok(())
     }
 
-    // Node ko storage mein jodo (graph mein link abhi nahi). Lautata hai (node, level, andar wala vector).
-    fn push_node(&mut self, id: u64, vector: Vec<f32>) -> Result<(u32, usize, Vec<f32>)> {
+    // Agle node ka andar wala id.
+    fn next_index(&self) -> Result<u32> {
+        u32::try_from(self.ids.len())
+            .map_err(|_| ModelError::InvalidSchema("hnsw: 2^32 nodes se zyada".into()))
+    }
+
+    // Node ko storage mein jodo (graph mein link abhi nahi).
+    fn push_node(&mut self, id: u64, vector: &[f32]) -> Result<()> {
+        self.next_index()?;
+        let (level, rng_state) = self.draw_level();
+        self.rng_state = rng_state;
+        let mut q = Vec::new();
+        self.prepare(vector, &mut q);
+        self.push_prepared(id, &q, level);
+        Ok(())
+    }
+
+    // Taiyaar vector `q` wala node arrays mein jodo.
+    fn push_prepared(&mut self, id: u64, q: &[f32], level: usize) {
         if self.by_id.contains_key(&id) {
             self.delete(id);
         }
-        let level = self.random_level();
-        let idx = u32::try_from(self.ids.len())
-            .map_err(|_| ModelError::InvalidSchema("hnsw: 2^32 nodes se zyada".into()))?;
-        let mut q = Vec::new();
-        self.prepare(&vector, &mut q);
-        // Node ka andaaza: vector, neighbour lists, aur maps/flags ka overhead.
+        let idx = self.ids.len() as u32; // caller ne `next_index` se seema dekh li
+        self.ids.push(id);
+        self.vectors.push(q);
+        self.deleted.push(false);
+        self.links.push_node(level);
+        self.count_node(level);
+        self.by_id.insert(id, idx);
+        self.live += 1;
+    }
+
+    // Ek node ki RAM ka andaaza jodo: vector, neighbour lists, aur maps/flags ka overhead.
+    fn count_node(&mut self, level: usize) {
         self.bytes += self.vectors.bytes_per_node(self.dim)
             + self.links.bytes_per_node(level, self.params.m)
             + 40;
-        self.ids.push(id);
-        self.vectors.push(&q);
-        self.deleted.push(false);
-        self.links.push_node(level);
-        self.by_id.insert(id, idx);
-        self.live += 1;
-        Ok((idx, level, q))
     }
 
-    // Naye node `idx` ko graph mein jodo.
-    fn connect(
-        &mut self,
-        idx: u32,
-        level: usize,
-        q: &[f32],
-        (entry, top): (u32, usize),
-        sc: &mut Scratch,
-    ) {
+    // Node `idx` ke liye har layer ke links tay karo, kuch badle bina. `idx` storage mein ho ya na ho, dono chalta hai.
+    // Ek layer ke naye links doosri layer ki search nahi badalte, isliye saari layers ek saath tay ho sakti hain.
+    fn plan_links(&self, idx: u32, level: usize, q: &[f32], sc: &mut Scratch) -> Vec<LayerPlan> {
+        let Some((entry, top)) = self.entry else {
+            return Vec::new(); // pehla node: kisi se judna nahi
+        };
         let mut st = SearchStats::default(); // insert ke counters koi nahi padhta
-                                             // Upar ki layers (jahan naya node nahi hai): sirf greedy.
         let mut cur = Cand {
             d: self.score_to(q, entry, &mut sc.decode),
             n: entry,
         };
+        // Upar ki layers (jahan naya node nahi hai): sirf greedy.
         for layer in ((level + 1)..=top).rev() {
             cur = self.greedy(&self.links, q, cur, layer, &mut st, &mut sc.decode);
         }
+        // Do nodes ka score, jinme se ek abhi storage mein na aaya naya node ho sakta hai.
+        let pair = |a: u32, b: u32| {
+            let mut decode = Vec::new(); // sirf f16 storage mein bharta hai
+            if b == idx {
+                self.score(self.vectors.get(a, &mut decode), q)
+            } else if a == idx {
+                self.score(q, self.vectors.get(b, &mut decode))
+            } else {
+                self.score_nodes(a, b)
+            }
+        };
         // Jahan naya node hai: beam search + link.
         let mut eps = vec![cur];
+        let mut plan = Vec::with_capacity(level.min(top) + 1);
         for layer in (0..=level.min(top)).rev() {
-            // Naye node ko apne aap se na milao.
             let ef = self.params.ef_construction;
             self.search_layer(
                 &self.links,
@@ -713,43 +788,77 @@ impl Hnsw {
                 ef,
                 layer,
                 0,
-                &|n| n != idx,
+                &|n| n != idx, // naye node ko apne aap se na milao
                 &mut st,
                 sc,
             );
             std::mem::swap(&mut eps, &mut sc.found);
-            let chosen = self.select(&eps, self.params.m);
-            let list: Vec<u32> = chosen.iter().map(|c| c.n).collect();
-            self.links.set(idx, layer, &list);
-            for c in &chosen {
-                self.link_back(c.n, idx, layer);
+            let own: Vec<u32> = self
+                .select(&eps, self.params.m, &pair)
+                .iter()
+                .map(|c| c.n)
+                .collect();
+            let max = self.max_links(layer);
+            let mut full = Vec::new();
+            for &from in &own {
+                let list = self.links.get(from, layer);
+                if list.len() >= max && !list.contains(&idx) {
+                    // Jagah nahi: naye node samet heuristic se dobara chuno.
+                    let mut all = list.to_vec();
+                    all.push(idx);
+                    full.push((from, self.shrink(from, &all, max, &pair)));
+                }
+            }
+            plan.push(LayerPlan { layer, own, full });
+        }
+        plan
+    }
+
+    // Tay kiye hue links graph mein likho; node sabse ooncha ho to wahi naya entry.
+    fn install_links(&mut self, idx: u32, level: usize, plan: Vec<LayerPlan>) {
+        for LayerPlan { layer, own, full } in plan {
+            self.links.set(idx, layer, &own);
+            let max = self.max_links(layer);
+            for &from in &own {
+                if !self.links.get(from, layer).contains(&idx) {
+                    // List bhari ho to `push` kuch nahi karta: uska naya roop `full` mein hai.
+                    self.links.push(from, layer, idx, max);
+                }
+            }
+            for (from, list) in full {
+                self.links.set(from, layer, &list);
             }
         }
-    }
-
-    // `from` ki layer-list mein `to` jodo; list `max_links` se bade ho jaye to heuristic se chhota karo.
-    fn link_back(&mut self, from: u32, to: u32, layer: usize) {
-        let max = self.max_links(layer);
-        if self.links.get(from, layer).contains(&to) || self.links.push(from, layer, to, max) {
-            return;
+        if self.entry.is_none_or(|(_, top)| level > top) {
+            self.entry = Some((idx, level));
         }
-        let mut all = self.links.get(from, layer).to_vec();
-        all.push(to);
-        let kept = self.shrink(from, &all, max);
-        self.links.set(from, layer, &kept);
     }
 
-    // `from` ke candidates `list` mein se heuristic se `max` chuno.
-    fn shrink(&self, from: u32, list: &[u32], max: usize) -> Vec<u32> {
+    // `from` ke candidates `list` mein se heuristic se `max` chuno. `pair` = do nodes ka score.
+    fn shrink(
+        &self,
+        from: u32,
+        list: &[u32],
+        max: usize,
+        pair: &impl Fn(u32, u32) -> f32,
+    ) -> Vec<u32> {
         let mut sorted: Vec<Cand> = list
             .iter()
             .map(|&n| Cand {
-                d: self.score_nodes(from, n),
+                d: pair(from, n),
                 n,
             })
             .collect();
         sorted.sort();
-        self.select(&sorted, max).iter().map(|c| c.n).collect()
+        self.select(&sorted, max, pair)
+            .iter()
+            .map(|c| c.n)
+            .collect()
+    }
+
+    /// Soft-delete ho chuke nodes, jo abhi bhi RAM aur raaston mein hain.
+    pub fn dead(&self) -> usize {
+        self.ids.len() - self.live
     }
 
     /// Soft delete: nateejon se hatao (graph mein raaste ke liye rehta hai). Tha to `true`.
@@ -851,9 +960,7 @@ impl Hnsw {
             out.vectors.push(&v);
             let level = self.links.level(n);
             out.links.push_node(level);
-            out.bytes += out.vectors.bytes_per_node(out.dim)
-                + out.links.bytes_per_node(level, out.params.m)
-                + 40;
+            out.count_node(level);
         }
         // Lists tab jab saare nodes maujood hon.
         for n in 0..self.ids.len() as u32 {

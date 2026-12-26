@@ -347,6 +347,9 @@ async fn client_disconnect_mid_stream_stops_the_scan_and_frees_the_snapshot() {
         gate.inflight() == 0
     })
     .await;
+    // Inserts se chala background auto-analyze bhi apna snapshot pakde ho sakta hai (dheemi machine par 20 s se lamba):
+    // wo is test ka hissa nahi, pehle use khatam hone do.
+    s.exec.db().wait_auto_analyze();
     wait_until("watermark aage badha (snapshot chhoot gaya)", || {
         // Watermark naye txn par hi sarakta hai: ek chhota read chalao.
         let _ = mgr.begin();
