@@ -8,7 +8,8 @@ use tonic::Request;
 use crate::pb::{AddLearnerRequest, ChangeMembershipRequest, ErrorCode};
 use crate::transport::GrpcTransport;
 
-/// Join ki poori koshish ka adhiktam waqt (leader election, snapshot catch-up ko samet kar).
+/// Bina kisi pragati ke join ki koshish itni der (leader election samet). Snapshot aata rahe to ghadi har baar naye sire
+/// se: bada database lene mein isse kahin zyada lag sakta hai.
 const JOIN_DEADLINE: Duration = Duration::from_secs(300);
 
 /// `me` = is node ka poora address (`peer#client`). `start` ek peer address hai (koi bhi node; follower ho to leader
@@ -19,9 +20,26 @@ pub async fn join_cluster(
     id: u64,
     me: &str,
 ) -> Result<(), String> {
-    let end = Instant::now() + JOIN_DEADLINE;
+    join_cluster_watching(transport, start, id, me, || 0).await
+}
+
+/// `join_cluster`, jahan `progress` batata hai ki ab tak kitna snapshot aa chuka (koi bhi badhta number).
+pub async fn join_cluster_watching(
+    transport: &GrpcTransport,
+    start: &str,
+    id: u64,
+    me: &str,
+    progress: impl Fn() -> u64,
+) -> Result<(), String> {
+    let mut end = Instant::now() + JOIN_DEADLINE;
+    let mut seen = progress();
     let mut target = start.to_string();
     loop {
+        let now = progress();
+        if now != seen {
+            seen = now;
+            end = Instant::now() + JOIN_DEADLINE;
+        }
         if Instant::now() >= end {
             return Err("join ka waqt nikal gaya".into());
         }

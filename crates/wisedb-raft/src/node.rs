@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use openraft::async_runtime::watch::WatchReceiver;
 use openraft::errors::{ClientWriteError, LinearizableReadError, RaftError};
@@ -13,6 +14,7 @@ use wisedb_lang::Op;
 
 use crate::network::{handle_rpc, Network, Transport};
 use crate::sm::StateMachine;
+use crate::snapshot::{SnapshotStats, Snapshots};
 use crate::store::LogStore;
 use crate::types::{Command, CommandResult, TypeConfig};
 
@@ -31,6 +33,24 @@ pub struct NodeOptions {
     pub keep_after_snapshot: u64,
     /// State machine ek `apply` batch mein adhiktam kitni entries (ek sync). 1 = har entry alag.
     pub apply_batch: usize,
+    /// Snapshot ka ek tukda itne bytes ka (1 se 4 MiB tak; default 1 MiB). Bhejne aur lene wale dono RAM mein ek hi tukda
+    /// rakhte hain.
+    pub snapshot_chunk: usize,
+    /// Itni der (ms) koi pragati na ho to aadha snapshot chhoda hua maana jaata hai: files hat jaati hain, aur leader us
+    /// peer ke liye log rokna band karta hai. Default 60 s.
+    pub snapshot_idle_ms: u64,
+}
+
+impl NodeOptions {
+    /// In options wala snapshot hisaab, `exec` ke database folder mein.
+    pub(crate) fn snapshots(&self, exec: &Executor) -> Arc<Snapshots> {
+        Snapshots::new(
+            exec.db().manager().engine().inner().dir(),
+            self.snapshot_chunk,
+            Duration::from_millis(self.snapshot_idle_ms),
+            self.keep_after_snapshot,
+        )
+    }
 }
 
 impl Default for NodeOptions {
@@ -42,6 +62,8 @@ impl Default for NodeOptions {
             snapshot_every: 5000,
             keep_after_snapshot: 1000,
             apply_batch: crate::sm::DEFAULT_APPLY_BATCH,
+            snapshot_chunk: 1 << 20,
+            snapshot_idle_ms: 60_000,
         }
     }
 }
@@ -89,6 +111,7 @@ pub struct RaftNode {
     // State machine wala hi executor: propose par iski ghadi padhte hain.
     exec: Arc<Executor>,
     raft: Raft<TypeConfig, StateMachine>,
+    snaps: Arc<Snapshots>,
 }
 
 impl RaftNode {
@@ -112,17 +135,34 @@ impl RaftNode {
         .validate()
         .map_err(|e| e.to_string())?;
         let log = LogStore::open(dir.join("raft")).map_err(|e| e.to_string())?;
-        let sm = StateMachine::with_batch(Arc::clone(&exec), opts.apply_batch);
+        let snaps = opts.snapshots(&exec);
+        let sm =
+            StateMachine::with_snapshots(Arc::clone(&exec), opts.apply_batch, Arc::clone(&snaps));
         let apply_stats = sm.stats();
-        let raft = Raft::new(id, Arc::new(config), Network::new(transport), log, sm)
+        let network = Network::new(transport, Arc::clone(&snaps));
+        let raft = Raft::new(id, Arc::new(config), network, log, sm)
             .await
             .map_err(|e| e.to_string())?;
+        // Peers ki pragati: catch up karte peer ke liye log rokna isi se tay hota hai.
+        let metrics = raft.metrics();
+        snaps.watch(move || {
+            let m = metrics.borrow_watched();
+            let peers = m.replication.iter().flatten();
+            (
+                m.last_applied.as_ref().map_or(0, |l| l.index),
+                peers
+                    .map(|(id, at)| (*id, at.as_ref().map(|l| l.index)))
+                    .collect(),
+            )
+        });
+        snaps.spawn_reaper();
         Ok(Arc::new(Self {
             apply_stats,
             membership_lock: tokio::sync::Mutex::new(()),
             id,
             exec,
             raft,
+            snaps,
         }))
     }
 
@@ -220,6 +260,11 @@ impl RaftNode {
     /// `(batches, entries)`: state machine ne ab tak kitne apply batch chalaye aur kul kitni entries apply kin.
     pub fn apply_stats(&self) -> (u64, u64) {
         self.apply_stats.snapshot()
+    }
+
+    /// Snapshot bhejne / lene ki ginti (is process mein ab tak).
+    pub fn snapshot_stats(&self) -> SnapshotStats {
+        self.snaps.stats()
     }
 
     /// Cluster ke har node ka haal (leader se hi poora sahi: replication progress sirf leader jaanta hai).
@@ -344,7 +389,7 @@ impl RaftNode {
 
     /// Doosre node se aaya RPC (server side).
     pub async fn handle_rpc(&self, kind: &str, payload: &[u8]) -> Result<Vec<u8>, String> {
-        handle_rpc(&self.raft, kind, payload).await
+        handle_rpc(&self.raft, &self.exec, &self.snaps, kind, payload).await
     }
 
     /// Band karo.

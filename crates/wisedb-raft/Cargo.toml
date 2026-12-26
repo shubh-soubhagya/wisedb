@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 bytes.workspace = true
+crc32fast.workspace = true
 futures-util.workspace = true
 openraft.workspace = true
 serde.workspace = true
@@ -17,7 +18,7 @@ wisedb-exec.workspace = true
 wisedb-lang.workspace = true
 wisedb-model.workspace = true
 wisedb-storage.workspace = true
+wisedb-txn.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-wisedb-txn.workspace = true

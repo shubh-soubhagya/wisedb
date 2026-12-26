@@ -19,9 +19,9 @@ use wisedb_server::auth::read_token_file;
 use wisedb_server::memory::{default_budget, parse_bytes, storage_options as budget_options};
 use wisedb_server::tls;
 use wisedb_server::{
-    default_max_inflight, join_cluster, serve, storage_options, GrpcTransport, PeerListener,
-    ServeConfig, ServeExit, ServiceConfig, SessionLimits, StreamConfig, WiseDbService,
-    DEFAULT_MAX_TXN_BYTES, DEFAULT_WORK_MEM, STORAGE_USAGE,
+    default_max_inflight, join_cluster_watching, serve, storage_options, GrpcTransport,
+    PeerListener, ServeConfig, ServeExit, ServiceConfig, SessionLimits, StreamConfig,
+    WiseDbService, DEFAULT_MAX_TXN_BYTES, DEFAULT_WORK_MEM, STORAGE_USAGE,
 };
 use wisedb_storage::{Db, Durability, MemoryAccountant, MvccDb, SyncMode};
 use wisedb_txn::TxnManager;
@@ -430,7 +430,9 @@ fn run() -> Result<(), String> {
                             if node.is_initialized().await.unwrap_or(true) {
                                 return;
                             }
-                            match join_cluster(&grpc, &leader, id, &me).await {
+                            // Snapshot aata rahe tab tak intezaar: bade database mein minutes lagte hain.
+                            let progress = || node.snapshot_stats().chunks_received;
+                            match join_cluster_watching(&grpc, &leader, id, &me, progress).await {
                                 Ok(()) => println!("cluster mein shamil hua (node {id})"),
                                 Err(e) => eprintln!("join fail: {e}"),
                             }
