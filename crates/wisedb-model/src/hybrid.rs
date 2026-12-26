@@ -17,12 +17,14 @@ use std::collections::HashSet;
 use wisedb_storage::WorkMem;
 
 use crate::ann::{partition_value, vector_col, ModelTxn};
+use crate::ann_search::IvfQuery;
 use crate::datum::Datum;
 use crate::encoding::{decode_key, encode_key};
 use crate::error::{ModelError, Result};
 use crate::hnsw::SearchStats;
+use crate::ivf::nprobe_for_share;
 use crate::keys::vector_prefix;
-use crate::schema::{Quantization, TableSchema};
+use crate::schema::{Quantization, TableSchema, VectorColDef};
 use crate::store::ModelStore;
 use crate::vector::{decode_vector, distance};
 
@@ -130,6 +132,23 @@ pub fn prefilter_threshold(rows: u64, ef: usize) -> usize {
     (bend.min(NODE_US * rows / ROW_US) as usize).max(ef)
 }
 
+// IVF list ka ek vector (SIMD distance).
+const LIST_VEC_US: f64 = 0.05;
+
+// Filter ke saath IVF scan ka kharch: `share` hissa hi maanta ho to zyada lists.
+fn lists_us(rows: f64, share: f64, nprobe: usize, nlist: usize) -> f64 {
+    let nlist = nlist.max(1);
+    LIST_VEC_US * rows * nprobe_for_share(nprobe, share).min(nlist) as f64 / nlist as f64
+}
+
+/// [`prefilter_threshold`], IVF index ke liye.
+pub fn prefilter_threshold_ivf(rows: u64, k: usize, nprobe: usize, nlist: usize) -> usize {
+    // `ROW_US * m = lists_us(m) + ROW_US * k` ka (lagbhag) hal, jahan lists `1 / sqrt(m / rows)` se badhti hain (sab lists tak hi).
+    let one = LIST_VEC_US / ROW_US;
+    let share = nprobe as f64 / nlist.max(1) as f64;
+    (rows as f64 * (one * share).powf(2.0 / 3.0).min(one)) as usize + k
+}
+
 /// Filter wali search ke baare mein planner ko stats se kya pata hai.
 #[derive(Clone, Copy, Debug)]
 pub struct FilterEstimate {
@@ -151,12 +170,31 @@ impl FilterEstimate {
     pub fn choose(&self, k: usize, ef: usize, kind: Quantization) -> HybridStrategy {
         let rows = self.rows.max(1.0);
         let matched = (rows * self.share).clamp(1.0, rows);
-        let k = kind.candidates(k, k * POST_MARGIN as usize) as f64;
+        let k = kind.candidates(k, k * POST_MARGIN as usize);
+        self.cheapest(k, walk_us(rows, matched, ef), 0.0)
+    }
+
+    /// [`Self::choose`], IVF index par: `nlist` mein se `nprobe` lists dekhi jaati hain. Partition wala raasta nahi.
+    pub fn choose_ivf(&self, k: usize, nprobe: usize, nlist: usize) -> HybridStrategy {
+        let scan = lists_us(self.rows.max(1.0), self.share, nprobe, nlist);
+        let known = Self {
+            partition: None,
+            ..*self
+        };
+        known.cheapest(k, scan, scan)
+    }
+
+    // `walk` = filter ke saath index search ka kharch; `post_walk` = bina filter wali ka (graph mein rows padhne ke aage
+    // na ke barabar, IVF mein nahi).
+    fn cheapest(&self, k: usize, walk: f64, post_walk: f64) -> HybridStrategy {
+        let rows = self.rows.max(1.0);
+        let matched = (rows * self.share).clamp(1.0, rows);
+        let k = k as f64;
         // Itne maanne wale milne tak nazdeek ki rows padho; `within` rows mein se `matched` maante hain.
         let checked = |within: f64| ROW_US * (k * within / matched).min(within);
-        let search = (ROW_US * matched).min(walk_us(rows, matched, ef) + ROW_US * k);
+        let search = (ROW_US * matched).min(walk + ROW_US * k);
         let mut best = (HybridStrategy::Auto, self.list_us + search);
-        let post = (HybridStrategy::PostFilter, checked(rows));
+        let post = (HybridStrategy::PostFilter, post_walk + checked(rows));
         let own = self.partition.map(|p| {
             let within = (rows * p).clamp(matched, rows);
             (HybridStrategy::Partition, checked(within))
@@ -264,9 +302,33 @@ impl ModelTxn {
             });
         }
         let prefix = vector_prefix(vc.index_id);
+        // PreFilter ke alawa sab ko index chahiye.
+        let slot = match strategy {
+            HybridStrategy::PreFilter => None,
+            _ => Some(self.db.index(vc)?),
+        };
+        let ivf = match &slot {
+            Some(slot) if self.is_ivf(slot)? => Some(slot),
+            _ => None,
+        };
         // Graph se kitne nateeje maangne hain; expired (TTL) vectors nikalne par kam padein to double.
         let mut want = k;
         let mut scored = loop {
+            if let Some(slot) = ivf {
+                // IVF mein ek hi raasta: lists scan, filter saath-saath.
+                strategy = HybridStrategy::FilteredAnn;
+                let set: Option<HashSet<&[u8]>> = matching
+                    .as_ref()
+                    .map(|m| m.iter().map(Vec::as_slice).collect());
+                let q = IvfQuery {
+                    schema,
+                    vc,
+                    slot,
+                    query,
+                    only: set.as_ref(),
+                };
+                break self.ivf_search(&q, k, opts.ef, work)?;
+            }
             // `true` = graph mein is se aage bhi candidates ho sakte hain.
             let mut wider = false;
             let mut cand: Vec<Vec<u8>> = match (strategy, &matching) {
@@ -289,7 +351,8 @@ impl ModelTxn {
                             .iter()
                             .filter_map(|pk| g.pks.get(*pk)?.node)
                             .collect();
-                        let live = g.hnsw.len().max(1);
+                        let h = g.hnsw()?;
+                        let live = h.len().max(1);
                         let found = loop {
                             let accept = |node: u64| match &set {
                                 None => true,
@@ -301,16 +364,14 @@ impl ModelTxn {
                             let take = g.candidates(want, ef); // quantized: zyada candidates, neeche asli vectors se rerank
                             let mut st = SearchStats::default();
                             let found = match (used, &set) {
-                                (_, None) => g.hnsw.search(query, take, ef, None)?,
+                                (_, None) => h.search(query, take, ef, None)?,
                                 // Groups wale graph mein 2-hop nahi: har group mein aam raasta.
-                                (HybridStrategy::Acorn, Some(_)) if !g.hnsw.is_grouped() => {
-                                    g.hnsw.search_acorn(
-                                        query, take, ef, &accept, &seeds, true, &mut st,
-                                    )?
+                                (HybridStrategy::Acorn, Some(_)) if !h.is_grouped() => {
+                                    h.search_acorn(query, take, ef, &accept, &seeds, true, &mut st)?
                                 }
                                 (_, Some(set)) => {
                                     let share = set.len() as f64 / live as f64;
-                                    let (found, two_hop) = g.hnsw.search_filtered(
+                                    let (found, two_hop) = h.search_filtered(
                                         query, take, ef, &accept, share, &seeds, &mut st,
                                     )?;
                                     if two_hop {
@@ -323,13 +384,13 @@ impl ModelTxn {
                                 break found; // kam mile to bada `ef` madad nahi karta: neeche PreFilter
                             }
                             // Maange hue mile, ya poora graph dekh liya: ruko. Warna beam double.
-                            if found.len() >= want || ef >= g.hnsw.len().max(1) {
+                            if found.len() >= want || ef >= h.len().max(1) {
                                 break found;
                             }
                             ef = ef.saturating_mul(2);
                         };
                         // Poore `want` mile aur graph mein aur bhi hain: aage maanga ja sakta hai.
-                        let more = found.len() >= want && want < g.hnsw.len();
+                        let more = found.len() >= want && want < h.len();
                         let c: Vec<Vec<u8>> = found
                             .into_iter()
                             .filter_map(|(node, _)| g.rev.get(&node).cloned())
@@ -420,14 +481,47 @@ impl ModelTxn {
         } else {
             HybridStrategy::PostFilter
         };
-        let mut hits: Vec<(f32, Vec<u8>, Vec<Datum>)> = Vec::new();
+        let mut hits: Vec<Checked> = Vec::new();
         if k > 0 {
             let slot = self.db.index(vc)?;
             let beam = (k as f64 * POST_MARGIN / opts.share.clamp(1e-9, 1.0)) as usize;
+            if self.is_ivf(&slot)? {
+                if opts.partition.is_some() {
+                    return Ok(None);
+                }
+                let q = IvfQuery {
+                    schema,
+                    vc,
+                    slot: &slot,
+                    query,
+                    only: None,
+                };
+                let changes = self.ivf_changes(&q)?;
+                let nprobe = nprobe_for_share(opts.ef, opts.share);
+                let Some(probed) = self.ivf_probe(&q, &changes, beam.max(k), nprobe)? else {
+                    return Ok(None);
+                };
+                for (_, pk) in &probed.found {
+                    work.charge(key_bytes(pk)).map_err(ModelError::from)?;
+                }
+                let pks = |rows: Vec<(f32, Vec<u8>)>| rows.into_iter().map(|(_, pk)| pk).collect();
+                let mut apart = changes.own;
+                apart.extend(probed.newer);
+                let mut check = |rows, limit| {
+                    self.check_rows(schema, vc, query, rows, limit, &test, work, &mut hits)
+                };
+                check(apart, usize::MAX)?;
+                check(pks(changes.delta), k)?;
+                // Index se hi `k` chahiye: baaki do ki ginti uski kami chhupa deti.
+                if check(pks(probed.found), k)? < k && !probed.complete {
+                    return Ok(None);
+                }
+                return Ok(Some(checked_result(hits, k, strategy)));
+            }
             let part = opts.partition.as_ref().map(partition_value);
             // Lock ke andar sirf graph: rows ka padhna aur test baahar.
             let found = self.db.with_graph(&slot, |g| {
-                let h = &g.hnsw;
+                let h = g.hnsw()?;
                 let (live, group) = match &part {
                     None => (h.len(), None),
                     Some(_) if !h.is_grouped() => return Ok(None), // purani settings wala graph
@@ -457,43 +551,20 @@ impl ModelTxn {
             for pk in &pks {
                 work.charge(key_bytes(pk)).map_err(ModelError::from)?;
             }
-            let mut seen: HashSet<Vec<u8>> = HashSet::new();
-            // `sorted` source se `limit` matching rows tak; kitni mili.
-            let mut take = |source: Vec<Vec<u8>>, limit: usize| -> std::result::Result<usize, E> {
-                let mut passed = 0;
-                for pk in source {
-                    if passed >= limit {
-                        break;
-                    }
-                    if seen.contains(&pk) {
-                        continue;
-                    }
-                    let key = decode_key(&pk)?;
-                    if let Some(row) = ModelStore::get_row(&self.txn, schema, &key)? {
-                        // Vector `Null` (badal chuka) ho to nateeje mein nahi.
-                        if let Some(Datum::Vector(v)) = row.get(vc.col) {
-                            let d = distance(vc.metric, query, v);
-                            if test(&row)? {
-                                work.charge(key_bytes(&pk) + Datum::row_mem_bytes(&row))
-                                    .map_err(ModelError::from)?;
-                                passed += 1;
-                                hits.push((d, pk.clone(), row));
-                            }
-                        }
-                    }
-                    seen.insert(pk);
-                }
-                Ok(passed)
+            let mut take = |source, limit| {
+                self.check_rows(schema, vc, query, source, limit, &test, work, &mut hits)
             };
             // Pehle apne uncommitted writes, phir graph mein na lage commits (paas wale pehle), phir graph.
             let own = self.pending.iter();
             let own = own.filter(|op| op.index_id == vc.index_id && op.vector.is_some());
-            take(own.map(|op| op.pk.clone()).collect(), usize::MAX)?;
-            let delta = self.delta_scored(vc, indexed_ts, query, None)?;
+            let own: HashSet<Vec<u8>> = own.map(|op| op.pk.clone()).collect();
+            let mut delta = self.delta_scored(vc, indexed_ts, query, None)?;
+            delta.retain(|(_, pk)| !own.contains(pk));
             // Inki graph wali jagah purani hai: wahan se ginein to `enough` door ja chuki rows se bhar jaata, aur asli
             // paas wali rows chhoot jaatin. Delta mein paas wali `k` pehle hi le li.
             let moved: HashSet<&[u8]> = delta.iter().map(|(_, pk)| pk.as_slice()).collect();
-            pks.retain(|pk| !moved.contains(pk.as_slice()));
+            pks.retain(|pk| !moved.contains(pk.as_slice()) && !own.contains(pk));
+            take(own.into_iter().collect(), usize::MAX)?;
             take(delta.into_iter().map(|(_, pk)| pk).collect(), k)?;
             let from_graph = take(pks, if all { usize::MAX } else { enough })?;
             // Beam ke baahar ki rows kisi ne nahi dekhi. Isliye graph se hi `k` chahiye: delta / apni writes se bhari
@@ -505,16 +576,59 @@ impl ModelTxn {
                 return Ok(None);
             }
         }
-        hits.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        hits.truncate(k);
-        Ok(Some(HybridResult {
-            hits: hits
-                .into_iter()
-                .map(|(distance, _, row)| HybridHit { row, distance })
-                .collect(),
-            strategy,
-            matched: None,
-        }))
+        Ok(Some(checked_result(hits, k, strategy)))
+    }
+
+    // `source` (paas wale pehle) se `limit` tak wo rows jo snapshot mein hain aur `test` paar karti hain; kitni mili.
+    #[allow(clippy::too_many_arguments)]
+    fn check_rows<E: From<ModelError>>(
+        &self,
+        schema: &TableSchema,
+        vc: &VectorColDef,
+        query: &[f32],
+        source: Vec<Vec<u8>>,
+        limit: usize,
+        test: &impl Fn(&[Datum]) -> std::result::Result<bool, E>,
+        work: &mut WorkMem,
+        hits: &mut Vec<Checked>,
+    ) -> std::result::Result<usize, E> {
+        let mut passed = 0;
+        for pk in source {
+            if passed >= limit {
+                break;
+            }
+            let key = decode_key(&pk)?;
+            let Some(row) = ModelStore::get_row(&self.txn, schema, &key)? else {
+                continue;
+            };
+            // Vector `Null` (badal chuka) ho to nateeje mein nahi.
+            if let Some(Datum::Vector(v)) = row.get(vc.col) {
+                let d = distance(vc.metric, query, v);
+                if test(&row)? {
+                    work.charge(key_bytes(&pk) + Datum::row_mem_bytes(&row))
+                        .map_err(ModelError::from)?;
+                    passed += 1;
+                    hits.push((d, pk, row));
+                }
+            }
+        }
+        Ok(passed)
+    }
+}
+
+// Jaanchi hui row: doori, encoded pk, row.
+type Checked = (f32, Vec<u8>, Vec<Datum>);
+
+fn checked_result(mut hits: Vec<Checked>, k: usize, strategy: HybridStrategy) -> HybridResult {
+    hits.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    hits.truncate(k);
+    HybridResult {
+        hits: hits
+            .into_iter()
+            .map(|(distance, _, row)| HybridHit { row, distance })
+            .collect(),
+        strategy,
+        matched: None,
     }
 }
 

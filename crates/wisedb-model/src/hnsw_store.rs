@@ -33,11 +33,45 @@ pub(crate) struct Aligned {
 }
 
 impl Aligned {
+    pub(crate) fn new(dim: usize) -> Self {
+        Self {
+            blocks: Vec::new(),
+            dim,
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.blocks.len() / self.per_node().max(1)
+    }
+
+    pub(crate) fn dim(&self) -> usize {
+        self.dim
+    }
+
+    /// Theek itne aur vectors ki jagah (dugna karke RAM barbaad nahi).
+    pub(crate) fn reserve_exact(&mut self, extra: usize) {
+        self.blocks.reserve_exact(extra * self.per_node());
+    }
+
+    /// Li hui RAM (khaali jagah samet).
+    pub(crate) fn memory_bytes(&self) -> usize {
+        self.blocks.capacity() * std::mem::size_of::<Block>()
+    }
+
+    /// Vector `i` badlo.
+    pub(crate) fn set(&mut self, i: usize, v: &[f32]) {
+        let per = self.per_node();
+        let blocks = &mut self.blocks[i * per..(i + 1) * per];
+        for (b, chunk) in blocks.iter_mut().zip(v.chunks(BLOCK)) {
+            b.0[..chunk.len()].copy_from_slice(chunk);
+        }
+    }
+
     fn per_node(&self) -> usize {
         self.dim.div_ceil(BLOCK)
     }
 
-    fn push(&mut self, v: &[f32]) {
+    pub(crate) fn push(&mut self, v: &[f32]) {
         for chunk in v.chunks(BLOCK) {
             let mut b = Block([0.0; BLOCK]); // bacha hua hissa zero (padding)
             b.0[..chunk.len()].copy_from_slice(chunk);
@@ -48,7 +82,7 @@ impl Aligned {
     // Node `i` ka vector: sirf asli `dim` values. Padding sirf alignment ke liye hai; use jodne mein shamil karte to
     // jodne ka kram (aur last bit) nested layout se alag hota.
     #[inline]
-    fn get(&self, i: usize) -> &[f32] {
+    pub(crate) fn get(&self, i: usize) -> &[f32] {
         let per = self.per_node();
         let blocks = &self.blocks[i * per..(i + 1) * per];
         // SAFETY: `Block` `repr(C)` hai aur sirf `[f32; BLOCK]`, to `per` lagataar blocks = `per * BLOCK` lagataar f32.
@@ -73,10 +107,7 @@ pub(crate) enum Vectors {
 impl Vectors {
     pub(crate) fn new(flat: bool, dim: usize) -> Self {
         if flat {
-            Self::Flat(Aligned {
-                blocks: Vec::new(),
-                dim,
-            })
+            Self::Flat(Aligned::new(dim))
         } else {
             Self::Nested(Vec::new())
         }

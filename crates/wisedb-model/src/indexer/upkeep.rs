@@ -21,6 +21,9 @@
 //! # Retrain (Day 62)
 //! Quantized index ka codec purana pad jaaye (naye vectors ka error 1.5 guna), ya index ab itna bada ho gaya ho ki codec
 //! train ho sake: wahi cleanup wala rasta, naya graph naye codec ke saath. Codes aur codec hamesha ek saath badalte hain.
+//!
+//! # IVF (Day 64)
+//! Retrain wahi, bas wajah drift hai (`ivf/upkeep.rs`). Cleanup ko naya index nahi chahiye: [`Indexer::tidy_lists`].
 
 use std::collections::HashSet;
 use std::fmt;
@@ -34,8 +37,9 @@ use super::{all_cores, lock, stopped, trim_mark, Indexer, Slot};
 use crate::ann::{ann_epoch, rd, wr, AnnIndex, Entry};
 use crate::ann_file::{self, bad, metric_code, recall_code, tag, Meta, Reader, Writer};
 use crate::catalog::decode_schema;
+use crate::engine::{Engine, Rows};
 use crate::error::Result;
-use crate::hnsw::Hnsw;
+use crate::ivf::{Ivf, Rework};
 use crate::keys::{catalog_prefix, prefix_end};
 use crate::schema::VectorColDef;
 
@@ -131,35 +135,46 @@ fn needs_cleaning(nodes: usize, dead: usize) -> bool {
 
 impl AnnIndex {
     fn meta(&self, vc: &VectorColDef) -> Meta {
-        let p = self.hnsw.params();
+        // Kism ke apne hisse: (m, ef_construction, seed), entry, rng.
+        let ((m, ef_construction, seed), entry, rng_state) = match &self.engine {
+            Engine::Hnsw(h) => {
+                let p = h.params();
+                let params = (p.m as u32, p.ef_construction as u32, p.seed);
+                (params, h.entry_point().unwrap_or((0, 0)), h.rng_state())
+            }
+            Engine::Ivf(i) => {
+                let p = i.params();
+                ((p.nlist as u32, 0, p.seed), (0, 0), 0)
+            }
+        };
         Meta {
             index_id: vc.index_id,
             dim: u32::from(vc.dim),
             metric: metric_code(vc.metric),
-            m: p.m as u32,
-            ef_construction: p.ef_construction as u32,
-            seed: p.seed,
+            m,
+            ef_construction,
+            seed,
             epoch: self.epoch,
             last_applied_ts: self.indexed_ts,
-            nodes: self.hnsw.nodes() as u64,
-            entry: self.hnsw.entry_point().unwrap_or((0, 0)),
-            rng_state: self.hnsw.rng_state(),
+            nodes: self.engine.nodes() as u64,
+            entry,
+            rng_state,
             next_node: self.next_node,
             recall: recall_code(vc),
             tuned_ef: self.tuned_ef.load(Ordering::Relaxed) as u64,
             tuned_rows: self.tuned_rows.load(Ordering::Relaxed) as u64,
             quantization: self.quantization,
-            coded: self.hnsw.is_quantized(),
+            coded: self.engine.is_quantized(),
             partition: vc.partition().map(|c| c as u32), // columns 1024 tak
+            ivf: self.engine.ivf().is_some(),
         }
     }
 
     // KEYS section: har zinda node ki pk, node ke kram mein. (Deleted pks file mein nahi: unke purane ops log mein
     // `last_applied_ts` ke baad aa hi nahi sakte.)
     fn write_keys(&self, w: &mut Writer) -> io::Result<()> {
-        let mut pks = Vec::with_capacity(self.hnsw.len());
-        for n in 0..self.hnsw.nodes() {
-            let (id, live) = self.hnsw.node(n);
+        let mut pks = Vec::with_capacity(self.engine.len());
+        for (id, live) in self.engine.rows() {
             if live {
                 pks.push(self.rev.get(&id).ok_or_else(|| bad("node ki pk nahi"))?);
             }
@@ -170,7 +185,7 @@ impl AnnIndex {
             w.put(pk)?;
         }
         w.end()?;
-        if self.hnsw.is_grouped() {
+        if self.engine.is_grouped() {
             // PARTS section: group ke kram mein uski partition value.
             let mut parts: Vec<(&u32, &Vec<u8>)> = self.parts.iter().map(|(p, g)| (g, p)).collect();
             parts.sort();
@@ -188,12 +203,11 @@ impl AnnIndex {
     fn read(&mut self, mut r: Reader, meta: &Meta, vc: &VectorColDef) -> io::Result<()> {
         let ts = meta.last_applied_ts;
         let (pks, rev, parts) = (&mut self.pks, &mut self.rev, &mut self.parts);
-        let read_keys = |r: &mut Reader, g: &Hnsw| {
+        let read_keys = |r: &mut Reader, rows: Rows<'_>| {
             r.begin(tag::KEYS)?;
-            pks.reserve(g.len());
-            rev.reserve(g.len());
-            for n in 0..g.nodes() {
-                let (id, live) = g.node(n);
+            pks.reserve(rows.live);
+            rev.reserve(rows.live);
+            for (id, live) in rows.all {
                 if !live {
                     continue;
                 }
@@ -205,9 +219,9 @@ impl AnnIndex {
                 rev.insert(id, pk);
             }
             r.end()?;
-            if g.is_grouped() {
+            if let Some(groups) = rows.groups {
                 r.begin(tag::PARTS)?;
-                for group in 0..g.group_count() as u32 {
+                for group in 0..groups as u32 {
                     if parts.insert(r.bytes()?, group).is_some() {
                         return Err(bad("ek partition ke do groups"));
                     }
@@ -216,13 +230,13 @@ impl AnnIndex {
             }
             Ok(())
         };
-        let params = self.hnsw.params();
-        self.hnsw = Hnsw::read_graph(&mut r, meta, vc.metric, params, read_keys)?;
+        self.engine = self.engine.read(&mut r, meta, vc, read_keys)?;
         r.finish()?;
         self.next_node = meta.next_node;
         self.epoch = meta.epoch;
         self.indexed_ts = ts;
         self.changed_ts = ts;
+        self.recent_from = ts;
         // `ef` usi target ke liye tuna gaya ho tabhi kaam ka; warna indexer dobara chunega.
         if meta.recall == recall_code(vc) {
             self.tuned_ef = AtomicUsize::new(meta.tuned_ef as usize);
@@ -339,6 +353,7 @@ impl Indexer {
             && meta.metric == want.metric
             && meta.quantization == want.quantization
             && meta.partition == want.partition
+            && meta.ivf == want.ivf
             && (meta.m, meta.ef_construction, meta.seed)
                 == (want.m, want.ef_construction, want.seed);
         let problem = if !same {
@@ -408,10 +423,10 @@ impl Indexer {
         };
         let (nodes, due) = {
             let g = rd(graph);
-            let nodes = g.hnsw.nodes();
-            let due = needs_cleaning(nodes, g.hnsw.dead())
+            let nodes = g.engine.nodes();
+            let due = needs_cleaning(nodes, g.engine.dead())
                 || g.needs_retrain()
-                || (g.hnsw.is_quantized() && g.retune_due());
+                || (g.engine.tunes_in_upkeep() && g.retune_due());
             (nodes, due)
         };
         if due || slot.dirty.load(Ordering::Relaxed) >= self.every_for(nodes) {
@@ -491,7 +506,7 @@ impl Indexer {
             return false;
         }
         let interval = Duration::from_millis(self.policy.interval_ms.load(Ordering::Relaxed));
-        dirty >= self.every_for(rd(graph).hnsw.nodes()) || since >= interval
+        dirty >= self.every_for(rd(graph).engine.nodes()) || since >= interval
     }
 
     // ---- checkpoint
@@ -558,39 +573,40 @@ impl Indexer {
         dirty: &AtomicUsize,
     ) -> Result<bool> {
         // Kadam 1: `maint` ke saath koi likhne wala nahi, isliye read lock poore hisse par bhi search ko nahi rokta.
-        let (mut w, nodes, ts, (tag, each)) = {
+        let (mut w, ts, layout) = {
             let _maint = lock(&slot.maint);
             let g = rd(graph);
             let ts = g.indexed_ts;
-            let nodes = g.hnsw.nodes();
-            if nodes == 0 && slot.file_ts.load(Ordering::Acquire) == u64::MAX {
+            if g.engine.nodes() == 0 && slot.file_ts.load(Ordering::Acquire) == u64::MAX {
                 return Ok(false);
             }
             // `maint` ke andar hi: agla trim is ts ke baad ka log chhodega. Purani file ho to uska (chhota) ts hi rahe.
             slot.file_ts.fetch_min(ts, Ordering::AcqRel);
             dirty.store(slot.dirty.swap(0, Ordering::Relaxed), Ordering::Relaxed);
             let mut w = Writer::create(tmp, &g.meta(vc))?;
-            g.hnsw.write_graph(&mut w)?;
+            g.engine.write_structure(&mut w)?;
             g.write_keys(&mut w)?;
-            g.hnsw.write_codec(&mut w)?;
-            (w, nodes, ts, g.hnsw.vector_section())
+            g.engine.write_codec(&mut w)?;
+            (w, ts, g.engine.vector_layout())
         };
         self.hook("graph")?;
 
-        // Kadam 2: vectors (ya unke codes). Naye nodes `nodes` ke baad judte hain, purane kabhi nahi badalte; codec
-        // sirf poore graph ke saath badalta hai, aur wo `slot.upkeep` (caller ke paas) ke bina nahi ho sakta.
+        // Kadam 2: vectors (ya unke codes). Naye rows har tukde ke ant mein judte hain, purane kabhi nahi badalte;
+        // codec, compaction aur split `slot.upkeep` (caller ke paas) ke bina nahi ho sakte.
+        let (each, nodes) = (layout.each, layout.parts.iter().sum::<usize>());
         let step = (COPY_BYTES / each).max(1);
         let mut buf = Vec::with_capacity(step.min(nodes) * each);
-        w.begin(tag, (nodes * each) as u64)?;
-        for from in (0..nodes).step_by(step) {
-            if self.stopping.load(Ordering::Relaxed) {
-                return Err(stopped());
+        w.begin(layout.tag, (nodes * each) as u64)?;
+        for (part, &rows) in layout.parts.iter().enumerate() {
+            for from in (0..rows).step_by(step) {
+                if self.stopping.load(Ordering::Relaxed) {
+                    return Err(stopped());
+                }
+                buf.clear();
+                let to = rows.min(from + step);
+                rd(graph).engine.copy_vectors(part, from, to, &mut buf);
+                w.put(&buf)?; // disk ka kaam lock ke bahar
             }
-            buf.clear();
-            rd(graph)
-                .hnsw
-                .copy_vectors(from, nodes.min(from + step), &mut buf);
-            w.put(&buf)?; // disk ka kaam lock ke bahar
         }
         w.end()?;
         w.finish()?;
@@ -627,11 +643,12 @@ impl Indexer {
         let (Some(graph), Some(vc)) = (slot.graph.get(), slot.vc.get()) else {
             return Ok(false);
         };
+        let tidied = rd(graph).engine.ivf().is_some() && self.tidy_lists(slot, graph)?;
         let retrain = {
             let g = rd(graph);
             let retrain = g.needs_retrain();
-            if !retrain && !needs_cleaning(g.hnsw.nodes(), g.hnsw.dead()) {
-                return Ok(false);
+            if !retrain && !needs_cleaning(g.engine.nodes(), g.engine.dead()) {
+                return Ok(tidied);
             }
             retrain
         };
@@ -653,6 +670,63 @@ impl Indexer {
         Ok(true)
     }
 
+    // IVF ki sasti safai, index badle bina: tedhi lists ka split (chalu ho to), aur tombstones wali lists dobara likhna.
+    // Ek waqt mein ek list: plan `maint` mein (koi likh nahi raha, searches chalu), write lock sirf nayi list rakhne tak.
+    // Caller `slot.upkeep` pakde hai, isliye chalte checkpoint ke neeche se lists nahi khisakti.
+    fn tidy_lists(&self, slot: &Slot, graph: &RwLock<AnnIndex>) -> Result<bool> {
+        let mut changed = false;
+        let mut rework = |plan: &dyn Fn(&Ivf) -> Option<Rework>| {
+            let _maint = lock(&slot.maint);
+            let Some(work) = rd(graph).engine.ivf().and_then(plan) else {
+                return false;
+            };
+            if let Some(ivf) = wr(graph).engine.ivf_mut() {
+                ivf.install(work);
+            }
+            changed = true;
+            true
+        };
+        let nlist = rd(graph).ivf()?.nlist();
+        if self.local_split.load(Ordering::Relaxed) && rd(graph).ivf()?.is_unbalanced() {
+            // Har split sabse badi list ko aadha karta hai: `nlist` baar mein na sudhre to data hi aisa hai.
+            for _ in 0..nlist {
+                if self.stopping.load(Ordering::Relaxed) {
+                    return Err(stopped());
+                }
+                let split = |i: &Ivf| i.is_unbalanced().then(|| i.plan_split()).flatten();
+                if !rework(&split) {
+                    break;
+                }
+            }
+            let mut g = wr(graph);
+            if let Some(ivf) = g.engine.ivf_mut().filter(|i| i.is_unbalanced()) {
+                ivf.accept_imbalance();
+            }
+            // Centroids badle: `nprobe` dobara chuno.
+            g.tuned_rows.store(0, Ordering::Relaxed);
+        }
+        let dirty = {
+            let g = rd(graph);
+            needs_cleaning(g.engine.nodes(), g.engine.dead())
+        };
+        if dirty {
+            for l in 0..nlist {
+                if self.stopping.load(Ordering::Relaxed) {
+                    return Err(stopped());
+                }
+                rework(&|i: &Ivf| i.plan_compact(l));
+            }
+        }
+        if changed {
+            let g = rd(graph);
+            slot.bytes.store(g.memory_bytes(), Ordering::Relaxed);
+            // Disk wali file mein purani lists hain: agla checkpoint jaldi.
+            slot.dirty.fetch_add(g.engine.nodes(), Ordering::Relaxed);
+            self.policy.cleanups.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(changed)
+    }
+
     // Naya graph bana kar rakho, purana lautao.
     fn rebuild_and_swap(
         &self,
@@ -664,7 +738,13 @@ impl Indexer {
         // Aadhe cores: baaki commits aur searches ke liye.
         let threads = (all_cores() / 2).max(1);
         let live = rd(graph).len();
-        let fresh = RwLock::new(self.build(vc, live, threads, &self.stopping)?);
+        let fresh = self.build(vc, live, threads, &self.stopping)?;
+        let lists = fresh.engine.ivf().is_some();
+        if lists {
+            // Naye centroids, naya `nprobe`: purana yahan ke liye bekaar hai, isliye swap se pehle hi chuno.
+            fresh.retune_if_needed(threads, &self.stopping);
+        }
+        let fresh = RwLock::new(fresh);
         let dim = usize::from(vc.dim);
         let mut resume = None;
         self.hook("rebuilt")?;
@@ -693,9 +773,11 @@ impl Indexer {
             let mut g = wr(graph);
             // Data wahi hai, to chuna hua `ef` bhi wahi. Codec naya ho to ye bas tab tak ke liye: `tuned_rows` 0
             // rehta hai, isliye agla tune turant.
-            let ef = g.tuned_ef.load(Ordering::Relaxed);
-            fresh.tuned_ef.store(ef, Ordering::Relaxed);
-            if !retrain {
+            if !lists {
+                let ef = g.tuned_ef.load(Ordering::Relaxed);
+                fresh.tuned_ef.store(ef, Ordering::Relaxed);
+            }
+            if !retrain && !lists {
                 let rows = g.tuned_rows.load(Ordering::Relaxed);
                 fresh.tuned_rows.store(rows, Ordering::Relaxed);
             }
@@ -705,7 +787,7 @@ impl Indexer {
         drop(maint);
         slot.drain_backlog(indexed);
         // Disk par abhi bhi deleted nodes wali file hai: agla checkpoint jaldi.
-        slot.dirty.fetch_add(old.hnsw.nodes(), Ordering::Relaxed);
+        slot.dirty.fetch_add(old.engine.nodes(), Ordering::Relaxed);
         Ok(old)
     }
 }

@@ -127,7 +127,18 @@ impl Quantization {
 /// [`Quantization::candidates`] ka kam se kam guna.
 pub const RERANK_FACTOR: usize = 4;
 
-/// HNSW (ANN) index ke settings. `None` fields = default.
+/// IVF index ke settings (Day 64). `None` fields = default.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IvfSettings {
+    /// Kitni lists (`None` = `4 * sqrt(rows)`, training ke waqt).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nlist: Option<usize>,
+    /// Search kitni lists dekhe (`None` = [`crate::ivf::DEFAULT_NPROBE`], ya recall target se).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nprobe: Option<usize>,
+}
+
+/// ANN index ke settings: HNSW, ya `ivf` ho to IVF. `None` fields = default.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HnswSettings {
     /// Graph ka `M` (neighbours).
@@ -143,6 +154,9 @@ pub struct HnswSettings {
     /// Day 63: `Some(column)` = is column ki har value ke vectors ka alag graph (tenant id jaisa column).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub partition: Option<usize>,
+    /// Day 64: `Some` = graph ki jagah IVF index. Tab `m`, `ef`, `quantization` aur `partition` nahi.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ivf: Option<IvfSettings>,
 }
 
 /// Vector column ka index-setting.
@@ -157,7 +171,7 @@ pub struct VectorColDef {
     /// Vector key space ka id (catalog table banate waqt bharta hai; naya schema banate waqt 0 rakho).
     #[serde(default)]
     pub index_id: u32,
-    /// `Some` = is column par ANN (HNSW) index bana hai; `None` = sirf exact (brute-force) search.
+    /// `Some` = is column par ANN (HNSW ya IVF) index bana hai; `None` = sirf exact (brute-force) search.
     #[serde(default)]
     pub hnsw: Option<HnswSettings>,
 }
@@ -166,6 +180,11 @@ impl VectorColDef {
     /// ANN index ka partition column (`columns` mein jagah).
     pub fn partition(&self) -> Option<usize> {
         self.hnsw.and_then(|h| h.partition)
+    }
+
+    /// IVF index ho to uski settings.
+    pub fn ivf(&self) -> Option<IvfSettings> {
+        self.hnsw.and_then(|h| h.ivf)
     }
 }
 
@@ -266,6 +285,9 @@ pub struct TableSchema {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_ttl_secs: Option<u64>,
 }
+
+/// IVF ki lists ki upari seema (isse aage centroids dhoondhna hi list scan se mehnga).
+const MAX_NLIST: usize = 1 << 20;
 
 fn invalid(msg: impl Into<String>) -> ModelError {
     ModelError::InvalidSchema(msg.into())
@@ -449,6 +471,25 @@ impl TableSchema {
             }
             if !seen.insert(v.col) {
                 return Err(invalid(format!("`{}` do baar vector_cols mein", col.name)));
+            }
+            if let (Some(h), Some(ivf)) = (v.hnsw, v.ivf()) {
+                if h.partition.is_some() {
+                    return Err(invalid(
+                        "partition column sirf hnsw index par, ivf par nahi",
+                    ));
+                }
+                if h.m.is_some() || h.ef.is_some() || !h.quantization.is_none() {
+                    return Err(invalid("ivf index par m / ef / quantization nahi"));
+                }
+                if ivf.nlist == Some(0) || ivf.nprobe == Some(0) {
+                    return Err(invalid("nlist aur nprobe kam se kam 1"));
+                }
+                if ivf.nlist.is_some_and(|n| n > MAX_NLIST) {
+                    return Err(invalid(format!("nlist zyada se zyada {MAX_NLIST}")));
+                }
+                if h.recall.is_some() && ivf.nprobe.is_some() {
+                    return Err(invalid("recall target aur nprobe ek saath nahi"));
+                }
             }
             if let Some(p) = v.partition() {
                 let part = self

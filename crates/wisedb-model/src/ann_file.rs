@@ -13,6 +13,9 @@
 //! Version 3 (Day 63) = partition column wala index: UPPER ke baad GROUPS (har group ka entry, har node ka group), aur
 //! KEYS ke baad PARTS (har group ki partition value).
 //!
+//! Version 4 (Day 64) = IVF index (`ivf/persist.rs`): META, CENTROIDS, LISTS, KEYS, VECTORS, END. META ke aakhri do
+//! khaali bytes mein se pehla index ki kism hai (HNSW = 0, isliye purani files wahi).
+//!
 //! File sirf **cache** hai: source of truth storage ke vectors hain. Isliye kuch bhi shak ho (version, crc, lambai,
 //! params, epoch) to file chhod di jaati hai aur graph vectors se dobara banta hai.
 
@@ -31,6 +34,8 @@ const FORMAT_V1: u8 = 1;
 const FORMAT_V2: u8 = 2;
 /// Partition column wale index ki file.
 const FORMAT_V3: u8 = 3;
+/// IVF index ki file.
+const FORMAT_V4: u8 = 4;
 // Disk IO itne bade tukdon mein.
 const IO_BUFFER: usize = 1 << 20;
 
@@ -47,6 +52,8 @@ pub(crate) mod tag {
     pub(crate) const CODES: u8 = 9;
     pub(crate) const GROUPS: u8 = 10;
     pub(crate) const PARTS: u8 = 11;
+    pub(crate) const CENTROIDS: u8 = 12;
+    pub(crate) const LISTS: u8 = 13;
 }
 
 /// Kharab / na samajh aane wali file ka error.
@@ -83,6 +90,7 @@ pub(crate) struct Meta {
     pub(crate) index_id: u32,
     pub(crate) dim: u32,
     pub(crate) metric: u8,
+    /// HNSW ka `M`; IVF mein DDL wala `nlist` (0 = khud chuna).
     pub(crate) m: u32,
     pub(crate) ef_construction: u32,
     pub(crate) seed: u64,
@@ -105,6 +113,8 @@ pub(crate) struct Meta {
     pub(crate) coded: bool,
     /// Partition column (`columns` mein jagah).
     pub(crate) partition: Option<u32>,
+    /// IVF index? (`false` = HNSW)
+    pub(crate) ivf: bool,
 }
 
 /// Metric ka file wala number.
@@ -148,7 +158,9 @@ impl Meta {
 
     // Is index ki file ka version.
     fn version(&self) -> u8 {
-        if self.partition.is_some() {
+        if self.ivf {
+            FORMAT_V4
+        } else if self.partition.is_some() {
             FORMAT_V3
         } else if self.quantization.is_none() {
             FORMAT_V1
@@ -179,7 +191,8 @@ impl Meta {
         w.u8(u8::from(self.coded))?;
         // 0 = partition nahi (purani files mein yahan zero hi hain), warna column + 1.
         w.u32(self.partition.map_or(0, |c| c + 1))?;
-        w.put(&[0; 2])?; // aage ke liye khaali jagah
+        w.u8(u8::from(self.ivf))?;
+        w.u8(0)?; // aage ke liye khaali jagah
         w.end()
     }
 
@@ -206,9 +219,9 @@ impl Meta {
             quantization: quantization_of(r.u8()?)?,
             coded: r.u8()? != 0,
             partition: r.u32()?.checked_sub(1),
+            ivf: r.u8()? != 0,
         };
-        let mut spare = [0; 2];
-        r.take(&mut spare)?;
+        r.u8()?; // khaali jagah
         r.end()?;
         Ok(meta)
     }
@@ -310,7 +323,7 @@ impl Reader {
         if &head[..8] != MAGIC {
             return Err(bad("magic galat"));
         }
-        if !(FORMAT_V1..=FORMAT_V3).contains(&head[8]) {
+        if !(FORMAT_V1..=FORMAT_V4).contains(&head[8]) {
             return Err(bad(format!("anjaana format version {}", head[8])));
         }
         let meta = Meta::read(&mut r)?;

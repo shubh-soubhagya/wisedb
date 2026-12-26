@@ -5,9 +5,11 @@
 
 pub mod ann;
 mod ann_file;
+mod ann_search;
 pub mod catalog;
 pub mod datum;
 pub mod encoding;
+mod engine;
 pub mod error;
 mod family;
 pub mod hnsw;
@@ -15,6 +17,7 @@ mod hnsw_store;
 pub mod hybrid;
 mod indexer;
 pub mod inverted;
+pub mod ivf;
 pub mod json_path;
 pub mod keys;
 pub mod merge;
@@ -37,18 +40,19 @@ pub use error::{ModelError, Result};
 pub use family::TableFamilySpec;
 pub use hnsw::{FlatIndex, Hnsw, HnswOptions, HnswParams, Reorder, SearchStats};
 pub use hybrid::{
-    prefilter_threshold, CheckedOptions, Filter, FilterEstimate, HybridHit, HybridOptions,
-    HybridResult, HybridStrategy, LIST_KEY_US, SCAN_ROW_US,
+    prefilter_threshold, prefilter_threshold_ivf, CheckedOptions, Filter, FilterEstimate,
+    HybridHit, HybridOptions, HybridResult, HybridStrategy, LIST_KEY_US, SCAN_ROW_US,
 };
 pub use indexer::{AnnStats, DEFAULT_MAX_DELTA};
 pub use inverted::{InvertedIndex, Probe};
+pub use ivf::{default_nlist, Ivf, IvfMetrics, IvfParams, DEFAULT_NPROBE};
 pub use json_path::{JsonPath, PathSeg, MAX_JSON_DEPTH};
 pub use merge::{MergeKind, RowMerge};
 pub use range::{Bound, KeyRange};
 pub use rowlock::row_lock_key;
 pub use schema::{
-    ColType, ColumnDef, ConflictMode, DataModel, HnswSettings, IndexDef, Metric, Quantization,
-    TableSchema, VectorColDef,
+    ColType, ColumnDef, ConflictMode, DataModel, HnswSettings, IndexDef, IvfSettings, Metric,
+    Quantization, TableSchema, VectorColDef,
 };
 pub use stats::{stat_value, ColumnStats, TableStats, TermStats};
 pub use store::{Keyed, ModelStore, VectorHit, WideRow};

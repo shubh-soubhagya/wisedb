@@ -27,6 +27,8 @@ const SCHEMA_FORMAT_V4: u8 = 4;
 const SCHEMA_FORMAT_V5: u8 = 5;
 /// Version 6 (Day 63): vector index ka partition column. Purana binary index log mein partition value nahi likhta.
 const SCHEMA_FORMAT_V6: u8 = 6;
+/// Version 7 (Day 64): IVF vector index. Purana binary iski jagah HNSW graph na bana le.
+const SCHEMA_FORMAT_V7: u8 = 7;
 
 /// Catalog operations (state nahi: sab kuch transaction ke zariye storage mein).
 #[derive(Debug, Clone, Copy, Default)]
@@ -103,7 +105,10 @@ pub fn encode_schema(schema: &TableSchema) -> Result<Vec<u8>> {
         .iter()
         .any(|v| v.hnsw.is_some_and(|h| !h.quantization.is_none()));
     let v6 = schema.vector_cols.iter().any(|v| v.partition().is_some());
-    let mut out = vec![if v6 {
+    let v7 = schema.vector_cols.iter().any(|v| v.ivf().is_some());
+    let mut out = vec![if v7 {
+        SCHEMA_FORMAT_V7
+    } else if v6 {
         SCHEMA_FORMAT_V6
     } else if v5 {
         SCHEMA_FORMAT_V5
@@ -125,7 +130,7 @@ pub fn encode_schema(schema: &TableSchema) -> Result<Vec<u8>> {
 pub fn decode_schema(bytes: &Bytes) -> Result<TableSchema> {
     match bytes.first() {
         // saare versions ka JSON ek hi struct mein: v1 mein naye fields default ho jaate hain
-        Some(&(SCHEMA_FORMAT_V1..=SCHEMA_FORMAT_V6)) => serde_json::from_slice(&bytes[1..])
+        Some(&(SCHEMA_FORMAT_V1..=SCHEMA_FORMAT_V7)) => serde_json::from_slice(&bytes[1..])
             .map_err(|e| ModelError::Decode(format!("schema decode: {e}"))),
         Some(v) => Err(ModelError::Decode(format!(
             "anjaana schema format version {v}"

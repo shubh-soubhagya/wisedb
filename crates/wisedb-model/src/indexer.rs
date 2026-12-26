@@ -34,10 +34,11 @@ use crate::catalog::decode_schema;
 use crate::datum::Datum;
 use crate::error::{ModelError, Result};
 use crate::hnsw::{tune_on, Hnsw, HnswParams, Lend};
+use crate::ivf::IvfMetrics;
 use crate::keys::{
     ann_log_prefix, catalog_prefix, meta_key, prefix_end, row_prefix, vector_prefix,
 };
-use crate::schema::{TableSchema, VectorColDef};
+use crate::schema::{Metric, TableSchema, VectorColDef};
 use crate::store::decode_row;
 use crate::vector::decode_vector;
 
@@ -76,9 +77,9 @@ pub struct AnnStats {
     pub loads: u64,
     /// Kitni checkpoint files kharab / bemel nikli (tab graph vectors se dobara bana).
     pub rejected_files: u64,
-    /// Kitni baar deleted nodes hatane ke liye graph dobara bana.
+    /// Kitni baar deleted nodes hatane ke liye graph dobara bana (IVF: lists compact / split hui).
     pub cleanups: u64,
-    /// Kitni baar quantization codec dobara (ya pehli baar) train karne ke liye graph dobara bana.
+    /// Kitni baar quantization codec / IVF centroids dobara (ya pehli baar) train karne ke liye index dobara bana.
     pub retrains: u64,
 }
 
@@ -234,6 +235,7 @@ impl Slot {
 // Background tune ko graph read lock par udhaar; `owed` = pichhli neend ke baad kitni der lock pakda.
 struct Shared<'a> {
     graph: &'a RwLock<AnnIndex>,
+    none: Hnsw, // khaali; sirf IVF index par, jiska tune yahan aata hi nahi
     owed: Mutex<Duration>,
 }
 
@@ -241,7 +243,7 @@ impl Lend for Shared<'_> {
     fn lend<R>(&self, f: impl FnOnce(&Hnsw) -> R) -> R {
         let g = rd(self.graph);
         let at = Instant::now();
-        let out = f(&g.hnsw);
+        let out = f(g.engine.hnsw().unwrap_or(&self.none));
         drop(g);
         let mut owed = lock(&self.owed);
         *owed += at.elapsed();
@@ -254,12 +256,18 @@ impl Lend for Shared<'_> {
 
 // Tune ka waqt ho to alag thread par chalao: bade index par seconds lagte hain, tab tak indexing nahi rukni chahiye.
 // Thread sirf `slot` pakadta hai (storage nahi); `ModelDb` band ho jaye to bhi apna kaam khatam karke nikal jaata hai.
-// Quantized graph ka tune yahan nahi: use storage chahiye (`retune.rs`, upkeep thread par).
+// Quantized graph aur IVF ka tune yahan nahi: wo `retune.rs` mein, upkeep thread par.
 fn retune_in_background(slot: &Arc<Slot>) {
-    if slot.graph.get().is_some_and(|g| rd(g).hnsw.is_quantized()) {
+    let Some(graph) = slot.graph.get() else {
+        return;
+    };
+    if rd(graph).engine.tunes_in_upkeep() {
         return;
     }
-    let Some(target) = slot.graph.get().and_then(|g| rd(g).claim_retune()) else {
+    let Ok(none) = Hnsw::new(1, Metric::L2, HnswParams::default()) else {
+        return;
+    };
+    let Some(target) = rd(graph).claim_retune() else {
         return;
     };
     let mine = Arc::clone(slot);
@@ -280,6 +288,7 @@ fn retune_in_background(slot: &Arc<Slot>) {
             };
             let shared = Shared {
                 graph,
+                none,
                 owed: Mutex::new(Duration::ZERO),
             };
             let ef = tune_on(&shared, target, TUNE_K, TUNE_SAMPLES, 1);
@@ -320,6 +329,8 @@ pub(crate) struct Indexer {
     policy: upkeep::Policy,
     pub(crate) max_delta: AtomicUsize,
     pub(crate) trim_every: AtomicUsize,
+    /// Tedhi IVF lists ko retrain ki jagah split karo.
+    pub(crate) local_split: AtomicBool,
     max_wait_us: AtomicU64,
     throttled: AtomicU64,
 }
@@ -345,6 +356,7 @@ impl Indexer {
             policy: upkeep::Policy::default(),
             max_delta: AtomicUsize::new(DEFAULT_MAX_DELTA),
             trim_every: AtomicUsize::new(DEFAULT_TRIM_EVERY),
+            local_split: AtomicBool::new(false),
             max_wait_us: AtomicU64::new(0),
             throttled: AtomicU64::new(0),
         });
@@ -403,7 +415,7 @@ impl Indexer {
                         // Koi file ab kaam ki nahi: uske liye log bachane ki zaroorat nahi.
                         slot.file_ts.store(u64::MAX, Ordering::Release);
                         let ix = self.build(vc, 0, all_cores(), &AtomicBool::new(false))?;
-                        ix.retune_if_needed();
+                        ix.retune_if_needed(all_cores(), &AtomicBool::new(false));
                         slot.dirty.store(ix.len(), Ordering::Relaxed);
                         let ix = RwLock::new(ix);
                         self.retune_from_storage(&ix, vc, false)?;
@@ -441,7 +453,7 @@ impl Indexer {
         stop: &AtomicBool,
     ) -> Result<AnnIndex> {
         let mut ix = AnnIndex::new(vc, self.params_for(vc))?;
-        ix.hnsw.reserve(expect);
+        ix.engine.reserve(expect);
         let snap = self.manager.begin();
         let ts = snap.read_ts().0;
         ix.epoch = ann_epoch(&snap)?;
@@ -510,6 +522,13 @@ impl Indexer {
     pub(crate) fn len(&self, id: u32) -> Option<usize> {
         let slot = rd(&self.indexes).get(&id).cloned()?;
         slot.graph.get().map(|g| rd(g).len())
+    }
+
+    /// Bane hue IVF index ke drift ke naap.
+    pub(crate) fn ivf_metrics(&self, id: u32) -> Option<IvfMetrics> {
+        let slot = rd(&self.indexes).get(&id).cloned()?;
+        let g = rd(slot.graph.get()?);
+        g.engine.ivf().map(|i| i.metrics())
     }
 
     // Saare graphs ke bytes ka jod (drop hue index ka slot map se nikal chuka hota hai).
@@ -849,7 +868,7 @@ fn trim_mark(txn: &Txn, id: u32) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schema::{HnswSettings, Metric};
+    use crate::schema::HnswSettings;
 
     // Kitni baar graph udhaar liya gaya.
     struct Counting<'a>(&'a Hnsw, AtomicUsize);
@@ -886,9 +905,12 @@ mod tests {
     #[test]
     fn tune_borrows_the_graph_in_small_pieces() {
         let ix = graph(5_000);
-        let counting = Counting(&ix.hnsw, AtomicUsize::new(0));
+        let counting = Counting(ix.engine.hnsw().unwrap(), AtomicUsize::new(0));
         let ef = tune_on(&counting, 0.9, TUNE_K, TUNE_SAMPLES, 1);
-        assert_eq!(Some(ef), ix.hnsw.tune_ef(0.9, TUNE_K, TUNE_SAMPLES));
+        assert_eq!(
+            Some(ef),
+            ix.engine.hnsw().unwrap().tune_ef(0.9, TUNE_K, TUNE_SAMPLES)
+        );
         // Har sample: ground truth ke 3 chunk + ids + kam se kam ek search.
         assert!(counting.1.load(Ordering::Relaxed) >= 5 * TUNE_SAMPLES);
     }
