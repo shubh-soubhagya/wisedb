@@ -75,7 +75,8 @@ Phir REPL mein, jaise: `kw_make kw_tbl users ( id t_int, name t_text ) kw_key ( 
 - Cluster mein ~43 sequential writes/s (3 nodes par fsync); single node ~340 autocommit writes/s, ~15k rows/s batch mein.
 - HNSW graph `<data>/ann/*.hnsw` mein checkpoint hota hai (50k badlav ya 5 minute). Pehle checkpoint se pehle, ya file kharab ho to, restart ke baad pehli query par poora build.
 - Vector index quantization (`sq8` / `pq` / `binary`): f32 sirf disk par rehta hai, RAM mein codes. Build aur retrain ke dauran poore f32 thodi der RAM mein aate hain.
-- Bina index wale filter par poori table scan hoti hai (hybrid mein 3x dheema).
+- Bina index wale filter par poori table scan hoti hai. Vector search mein stats hon aur filter ~0.1% se bada ho to nahi: nazdeeki rows par seedha filter (decision 0054).
+- Vector index ka partition column (`{{KW_PARTITION_BY}}`) sirf `column == value` par tez hai; bina us shart ki search har partition ke graph mein chalti hai.
 - `EveryN` WAL mode mein process crash par ~N-1 acknowledged writes kho sakte hain.
 
 ## Performance (laptop, Windows 11, release bench)

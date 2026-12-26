@@ -273,3 +273,20 @@ Graph + RAM wale f32 se rerank, 1 thread, recall 0.95 (GloVe 0.90). Bracket mein
 
 DB ke andar rerank storage se hota hai: 100k rows, `ef` 160 par f32 -> sq8: SIFT 347 -> 1433 QPS (817 -> 433 bytes/vector RAM),
 DBpedia 112 -> 333 QPS (6449 -> 1845). Recall barabar. Ryzen 5 5500U, charger par, cache garam.
+
+## Day 63: filter ke saath vector search (`docs/vector-research.md` "Day 63")
+
+DB ke andar, SIFT 100k f32, 1 thread, `k` 10, recall >= 0.95, indexed column par `==`. "Pehle" = Day 56-62 ka planner jo raasta
+chunta (10,119 matching rows tak exact, warna filtered graph); "ab" = Day 63 ka planner. Dono QPS isi run ke hain: chune hue raaste ki
+raftaar, parser / executor ke bina (poore statement ka end-to-end waqt alag se naapa nahi).
+
+| filter (bejod) | pehle | ab | partition column ke saath |
+|---|---|---|---|
+| 0.1% | 293 (exact) | 293 (exact) | 5988 |
+| 1% | 34 (exact) | 157 (filtered graph) | 3663 |
+| 5% | 7.2 (exact) | 166 (nazdeeki rows par filter) | 2717 |
+| 20% | 25 (filtered graph) | 515 (nazdeeki rows par filter) | 3436 |
+| 50% | 10 (filtered graph) | 1894 (nazdeeki rows par filter) | 3226 |
+
+Partition ki RAM +8 bytes/vector (817 -> 825). Bina filter ki search ki raftaar wahi: SIFT 200k, `ef` 80, teen runs 4159 / 4113 / 4189
+-> 4184 / 4163 / 4191 QPS, recall 0.9908 dono. Ryzen 5 5500U, charger par, cache garam.

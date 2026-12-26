@@ -92,7 +92,7 @@ Docs intent ke hisaab se folders mein baante gaye hain. Index: [docs/README.md](
 | [docs/concepts/bloom-filter.md](docs/concepts/bloom-filter.md) | Bloom filter kya hai, false positive, double hashing, stable hash. | "Nahi hai" ka jawab disk padhe bina. |
 | [docs/daily-log/day-04-sstable-writer.md](docs/daily-log/day-04-sstable-writer.md) | Day 4 ka kaam: writer, tests, plan se alag baatein, Day 5 ke notes. | Roz ka record. |
 | [crates/wisedb-model/](crates/wisedb-model/) | Day 15: data models crate (Cargo.toml, src/{lib,datum,encoding,keys,schema,catalog,store,vector,hnsw,ann,ann_file,indexer,hybrid,quant,error}.rs, `hnsw/`, `quant/`, `indexer/{upkeep,retune}.rs`). | Code. |
-| [crates/wisedb-model/tests/](crates/wisedb-model/tests/) | `encoding_props.rs` (order checkpoint), `catalog.rs`, `store.rs`, `vector.rs`, `hnsw.rs`, `ann.rs`, `ann_async.rs`, `ann_persist.rs`, `ann_quant.rs`, `hnsw_quant.rs`, `hybrid.rs`. | Tests. |
+| [crates/wisedb-model/tests/](crates/wisedb-model/tests/) | `encoding_props.rs` (order checkpoint), `catalog.rs`, `store.rs`, `vector.rs`, `hnsw.rs`, `ann.rs`, `ann_async.rs`, `ann_persist.rs`, `ann_quant.rs`, `hnsw_quant.rs`, `hybrid.rs`, `ann_filter.rs` (Day 63). | Tests. |
 | [docs/concepts/key-encoding.md](docs/concepts/key-encoding.md) | Key encoding concept. | Docs. |
 | [docs/daily-log/day-15-key-encoding-catalog.md](docs/daily-log/day-15-key-encoding-catalog.md) | Day 15 record. | Roz ka record. |
 | [docs/decisions/0013-key-encoding-and-catalog.md](docs/decisions/0013-key-encoding-and-catalog.md) | Day 15 faisle. | Docs. |
