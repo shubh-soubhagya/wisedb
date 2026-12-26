@@ -73,7 +73,7 @@ Phir REPL mein, jaise: `kw_make kw_tbl users ( id t_int, name t_text ) kw_key ( 
 - Auth sirf ek shared token (user/role nahi), mTLS nahi, `session_id` client banata hai; Raft RPC client wale port par (token se protected).
 - Cluster membership fixed (node jodna/hatana nahi); cluster mode mein transaction ke andar read sirf writes se pehle (commit par jaanch, decision 0057).
 - Cluster mein ~43 sequential writes/s (3 nodes par fsync); single node ~340 autocommit writes/s, ~15k rows/s batch mein.
-- HNSW graph persist nahi hota: restart ke baad pehli query par dobara banta hai (10k x 32d par ~4 s, 100k par minutes).
+- HNSW graph `<data>/ann/*.hnsw` mein checkpoint hota hai (50k badlav ya 5 minute). Pehle checkpoint se pehle, ya file kharab ho to, restart ke baad pehli query par poora build.
 - Bina index wale filter par poori table scan hoti hai (hybrid mein 3x dheema).
 - `EveryN` WAL mode mein process crash par ~N-1 acknowledged writes kho sakte hain.
 

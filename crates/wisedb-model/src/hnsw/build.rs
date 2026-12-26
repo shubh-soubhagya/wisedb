@@ -4,7 +4,7 @@
 //! hain. Lock kabhi ek se zyada node ka saath nahi pakda jaata, isliye deadlock nahi. Parallel build ka graph har baar
 //! thoda alag ho sakta hai; `threads <= 1` wahi graph banata hai jo ek-ek `insert` se banta (deterministic mode).
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use super::{with_scratch, Adjacency, Cand, Hnsw, Scratch, SearchStats};
@@ -45,17 +45,53 @@ impl Hnsw {
         for (_, v) in &items {
             self.check_vec(v)?;
         }
-        if threads <= 1 || items.len() < 2 {
-            for (id, v) in items {
-                self.insert(id, v)?;
-            }
-            return Ok(());
-        }
         let first = self.ids.len();
         for (id, v) in items {
-            self.push_node(id, v)?;
+            self.push_node(id, &v)?; // har vector jodte hi chhoot jaata hai: do copy saath nahi rehtin
         }
+        self.link_probed(first, threads, &AtomicBool::new(false), probe);
+        Ok(())
+    }
+
+    /// Node jodo par graph mein link **mat** karo (search ko abhi nahi dikhega). Saare jodne ke baad
+    /// [`Self::link_from`]. Isse bada load bina saare vectors ki doosri copy rakhe ho jaata hai.
+    pub(crate) fn push_unlinked(&mut self, id: u64, vector: &[f32]) -> Result<()> {
+        self.check_vec(vector)?;
+        self.push_node(id, vector)
+    }
+
+    /// Node `first` se aage ke saare nodes ko graph mein jodo. `stop` par beech mein ruk kar `false`: tab ye graph
+    /// adhoora hai, phenk do.
+    pub(crate) fn link_from(&mut self, first: usize, threads: usize, stop: &AtomicBool) -> bool {
+        self.link_probed(first, threads, stop, &|_, _, _| {})
+    }
+
+    fn link_probed(
+        &mut self,
+        first: usize,
+        threads: usize,
+        stop: &AtomicBool,
+        probe: &(impl Fn(&Locked, u32, usize) + Sync),
+    ) -> bool {
         let end = self.ids.len();
+        if first >= end {
+            return true;
+        }
+        let pooled = self.options.visited_pool;
+        if threads <= 1 || end - first < 2 {
+            for i in first as u32..end as u32 {
+                if stop.load(Ordering::Relaxed) {
+                    return false;
+                }
+                // Stored vector hi query hai (cosine ho to pehle se normalize).
+                let mut buf = Vec::new();
+                let q = self.vectors.get(i, &mut buf).to_vec();
+                let level = self.links.level(i);
+                let plan = with_scratch(pooled, |sc| self.plan_links(i, level, &q, sc));
+                self.install_links(i, level, plan);
+            }
+            return true;
+        }
         let locked = Locked(
             (0..end as u32)
                 .map(|n| {
@@ -72,10 +108,12 @@ impl Hnsw {
             .unwrap_or((first as u32, self.links.level(first as u32)));
         let entry = Mutex::new(start);
         let head = end.min(first + SEQUENTIAL_HEAD);
-        let pooled = self.options.visited_pool;
         let graph = &*self; // threads ko sirf padhne wala borrow
         with_scratch(pooled, |sc| {
             for i in first..head {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
                 graph.connect_locked(i as u32, &locked, &entry, sc, probe);
             }
         });
@@ -85,7 +123,7 @@ impl Hnsw {
                 s.spawn(|| {
                     with_scratch(pooled, |sc| loop {
                         let i = next.fetch_add(1, Ordering::Relaxed);
-                        if i >= end {
+                        if i >= end || stop.load(Ordering::Relaxed) {
                             break;
                         }
                         graph.connect_locked(i as u32, &locked, &entry, sc, probe);
@@ -101,7 +139,7 @@ impl Hnsw {
                 self.links.set(n as u32, l, list);
             }
         }
-        Ok(())
+        !stop.load(Ordering::Relaxed)
     }
 
     // Pehle se jude node `idx` ko graph mein link karo (doosre threads saath-saath yahi kar rahe hain).
@@ -142,7 +180,10 @@ impl Hnsw {
             let ef = self.params.ef_construction;
             self.search_layer(g, &q, &eps, ef, layer, 0, &|n| n != idx, &mut st, sc);
             std::mem::swap(&mut eps, &mut sc.found);
-            plan.push((layer, self.select(&eps, self.params.m)));
+            plan.push((
+                layer,
+                self.select(&eps, self.params.m, &|a, b| self.score_nodes(a, b)),
+            ));
         }
         // Layer 0 pehle. Har layer par pehle apni poori list, phir ulte links.
         for (layer, chosen) in plan.into_iter().rev() {
@@ -169,7 +210,7 @@ impl Hnsw {
         list.push(to);
         let max = self.max_links(layer);
         if list.len() > max {
-            *list = self.shrink(from, list, max);
+            *list = self.shrink(from, list, max, &|a, b| self.score_nodes(a, b));
         }
     }
 }

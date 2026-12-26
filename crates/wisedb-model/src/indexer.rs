@@ -8,28 +8,36 @@
 //! 3. Search graph ke nateejon ke saath `(indexed_ts, read_ts]` wali log entries ko brute force se jodti hai, isliye
 //!    indexer peeche ho (ya ruka ho) to bhi committed vector turant dikhta hai.
 //!
-//! # Persist kya hota hai
-//! `indexed_ts` disk par nahi likha jaata: graph sirf memory mein hai, aur restart par storage ke vectors se poora banta
-//! hai (tab `indexed_ts` = us build ka snapshot ts). Graph checkpoint aane par ye badlega.
+//! # Persist kya hota hai (Day 61)
+//! Graph ki checkpoint file `<data dir>/ann/<index_id>.hnsw`, `last_applied_ts` ke saath (dekho [`upkeep`]). Restart
+//! par file load hoti hai aur uske baad ke badlav isi log se lagte hain. File kharab / gayab / purane data ki ho to
+//! graph storage ke vectors se poora banta hai.
 //!
 //! # Log ki safai
-//! Jo entries `indexed_ts` tak graph mein lag chuki hain unhe indexer [`Indexer::trim_every`] entries ke baad delete karta
-//! hai. Purane snapshot wale reader ko MVCC se wo entries phir bhi dikhti hain.
+//! Graph mein lag chuki entries [`Indexer::trim_every`] ke baad delete hoti hain, par **checkpoint file ke ts se aage
+//! ki kabhi nahi** ([`Slot::hold_ts`]): restart ko wahi chahiye. Trim usi transaction mein likh deta hai ki kis ts tak
+//! ki entries gayi; file usse purani nikle to load use maanta hi nahi. Purane snapshot wale reader ko MVCC se delete
+//! hui entries phir bhi dikhti hain.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use wisedb_txn::TxnManager;
+use wisedb_txn::{Txn, TxnManager};
 
-use crate::ann::{rd, wr, AnnIndex, TUNE_K, TUNE_SAMPLES};
+use crate::ann::{ann_epoch, rd, wr, AnnIndex, TUNE_K, TUNE_SAMPLES};
+use crate::ann_file;
 use crate::error::{ModelError, Result};
 use crate::hnsw::{tune_on, Hnsw, HnswParams, Lend};
-use crate::keys::{ann_log_prefix, prefix_end, vector_prefix};
+use crate::keys::{ann_log_prefix, meta_key, prefix_end, vector_prefix};
 use crate::schema::VectorColDef;
 use crate::vector::decode_vector;
+
+mod upkeep;
+pub use upkeep::CheckpointHook;
 
 // Ek step mein zyada se zyada itni log entries (beech mein doosre index ko bhi mauka mile).
 const APPLY_BATCH: usize = 256;
@@ -56,6 +64,14 @@ pub struct AnnStats {
     pub max_search_wait_us: u64,
     /// Kitne commits backpressure ki wajah se ruke.
     pub throttled: u64,
+    /// Kitni baar graph disk par likha gaya (checkpoint).
+    pub checkpoints: u64,
+    /// Kitne graphs checkpoint file se load hue (dobara banane ki jagah).
+    pub loads: u64,
+    /// Kitni checkpoint files kharab / bemel nikli (tab graph vectors se dobara bana).
+    pub rejected_files: u64,
+    /// Kitni baar deleted nodes hatane ke liye graph dobara bana.
+    pub cleanups: u64,
 }
 
 // Index log ki ek value: vector likha gaya ya hataya gaya.
@@ -105,7 +121,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// Ek vector column ki jagah: graph (ban chuka ho to) aur uska hisaab.
 #[derive(Debug)]
 pub(crate) struct Slot {
-    dim: OnceLock<usize>,
+    vc: OnceLock<VectorColDef>,
     pub(crate) graph: OnceLock<RwLock<AnnIndex>>,
     // Graph ki RAM ka aakhri andaaza: memory accounting ko graph lock na lena pade (Day 44).
     bytes: AtomicUsize,
@@ -114,13 +130,25 @@ pub(crate) struct Slot {
     backlog: Mutex<Backlog>,
     // Aakhri background `ef` tune (tests iska intezaar karte hain).
     tuner: Mutex<Option<JoinHandle<()>>>,
+    // Chalte tunes ki ginti: tab tak graph badla nahi ja sakta (tune ke node numbers purane graph ke hain).
+    tuning: AtomicUsize,
+    // Disk wali checkpoint file (ya jo abhi likhi ja rahi hai) ka ts; `u64::MAX` = file nahi.
+    file_ts: AtomicU64,
+    // Cleanup wala naya graph is ts ke baad ka log padhega; `u64::MAX` = cleanup nahi chal raha.
+    clean_ts: AtomicU64,
+    // Pichhle checkpoint ke baad ke badlav.
+    dirty: AtomicUsize,
+    // Graph abhi load nahi hua: file ke baad log mein itne naye badlav jud chuke.
+    waiting: AtomicUsize,
+    // Checkpoint aur cleanup ek waqt mein ek. `maint` se PEHLE lo.
+    upkeep: Mutex<upkeep::Upkeep>,
 }
 
 #[derive(Debug, Default)]
 struct Maint {
     // Apply beech ts par ruka ho to agla step yahin se.
     resume: Option<Vec<u8>>,
-    // Isse chhote ts wali entries delete ho chuki.
+    // Isse chhote ts wali entries delete ho chuki (is ts ki kuch bachi ho sakti hain).
     trimmed_to: u64,
     // Pichhle trim ke baad kitni entries lagi.
     untrimmed: usize,
@@ -136,13 +164,26 @@ struct Backlog {
 impl Slot {
     fn new() -> Self {
         Self {
-            dim: OnceLock::new(),
+            vc: OnceLock::new(),
             graph: OnceLock::new(),
             bytes: AtomicUsize::new(0),
             maint: Mutex::new(Maint::default()),
             backlog: Mutex::new(Backlog::default()),
             tuner: Mutex::new(None),
+            tuning: AtomicUsize::new(0),
+            file_ts: AtomicU64::new(u64::MAX),
+            clean_ts: AtomicU64::new(u64::MAX),
+            dirty: AtomicUsize::new(0),
+            waiting: AtomicUsize::new(0),
+            upkeep: Mutex::new(upkeep::Upkeep::default()),
         }
+    }
+
+    // Is ts ke **baad** ki log entries trim nahi ho sakti: checkpoint file ya chalta cleanup unhe padhega.
+    fn hold_ts(&self) -> u64 {
+        self.file_ts
+            .load(Ordering::Acquire)
+            .min(self.clean_ts.load(Ordering::Acquire))
     }
 
     // `upto` tak ke badlav graph mein lag gaye. Commits ka kram backlog mein thoda aage-peeche ho sakta hai.
@@ -187,9 +228,18 @@ fn retune_in_background(slot: &Arc<Slot>) {
         return;
     };
     let mine = Arc::clone(slot);
+    slot.tuning.fetch_add(1, Ordering::AcqRel);
     let spawned = std::thread::Builder::new()
         .name("wisedb-ann-tune".into())
         .spawn(move || {
+            // Kaise bhi nikle (panic samet) ginti utar jaaye.
+            struct Done<'a>(&'a AtomicUsize);
+            impl Drop for Done<'_> {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+            let _done = Done(&mine.tuning);
             let Some(graph) = mine.graph.get() else {
                 return;
             };
@@ -201,6 +251,9 @@ fn retune_in_background(slot: &Arc<Slot>) {
             rd(graph).set_tuned_ef(ef);
         });
     // Thread na bane to purana `ef` chalta rahe; agle doubling par phir koshish.
+    if spawned.is_err() {
+        slot.tuning.fetch_sub(1, Ordering::AcqRel);
+    }
     *lock(&slot.tuner) = spawned.ok();
 }
 
@@ -211,6 +264,8 @@ struct Signal {
     busy: bool,
     paused: bool,
     stop: bool,
+    // Checkpoint ya cleanup ka waqt ho sakta hai.
+    upkeep: bool,
 }
 
 /// Graphs ka registry aur unhe banane/taaza rakhne wala kaam. `ModelDb` aur indexer thread dono isse share karte hain.
@@ -222,8 +277,12 @@ pub(crate) struct Indexer {
     // Trim aur slot hatana ek saath nahi: hataye hue graph ka trim naye graph ki entries na mita de.
     trim_gate: Mutex<()>,
     signal: Mutex<Signal>,
-    wake: Condvar,     // indexer thread ke liye
-    progress: Condvar, // ruke hue commits / `wait_idle` ke liye
+    wake: Condvar,        // indexer thread ke liye
+    progress: Condvar,    // ruke hue commits / `wait_idle` ke liye
+    tend: Condvar,        // dekhbhaal (checkpoint, cleanup) wale thread ke liye
+    stopping: AtomicBool, // band ho rahe hain: lamba checkpoint / cleanup beech mein chhod do
+    dir: PathBuf,         // checkpoint files ka folder
+    policy: upkeep::Policy,
     pub(crate) max_delta: AtomicUsize,
     pub(crate) trim_every: AtomicUsize,
     max_wait_us: AtomicU64,
@@ -231,11 +290,12 @@ pub(crate) struct Indexer {
 }
 
 impl Indexer {
-    /// Indexer aur uska thread. Thread na ban paye to bhi search sahi rehti hai (sab kuch delta se aata hai).
+    /// Indexer aur uske threads (indexing, aur checkpoint/cleanup). Indexing thread na ban paye to bhi search sahi rehti hai (sab kuch delta se aata hai).
     pub(crate) fn start(
         manager: Arc<TxnManager>,
         params: HnswParams,
-    ) -> (Arc<Self>, Option<JoinHandle<()>>) {
+    ) -> (Arc<Self>, Vec<JoinHandle<()>>) {
+        let dir = ann_file::dir_of(manager.engine().inner().dir());
         let me = Arc::new(Self {
             manager,
             params,
@@ -244,17 +304,27 @@ impl Indexer {
             signal: Mutex::new(Signal::default()),
             wake: Condvar::new(),
             progress: Condvar::new(),
+            tend: Condvar::new(),
+            stopping: AtomicBool::new(false),
+            dir,
+            policy: upkeep::Policy::default(),
             max_delta: AtomicUsize::new(DEFAULT_MAX_DELTA),
             trim_every: AtomicUsize::new(DEFAULT_TRIM_EVERY),
             max_wait_us: AtomicU64::new(0),
             throttled: AtomicU64::new(0),
         });
-        let worker = Arc::clone(&me);
-        let thread = std::thread::Builder::new()
-            .name("wisedb-ann-indexer".into())
-            .spawn(move || worker.run())
-            .ok();
-        (me, thread)
+        // Threads se pehle: indexer ko pata ho ki kis file ke liye log bacha kar rakhna hai.
+        me.adopt_files();
+        let (worker, tender) = (Arc::clone(&me), Arc::clone(&me));
+        let threads = [
+            std::thread::Builder::new()
+                .name("wisedb-ann-indexer".into())
+                .spawn(move || worker.run()),
+            std::thread::Builder::new()
+                .name("wisedb-ann-upkeep".into())
+                .spawn(move || tender.run_upkeep()),
+        ];
+        (me, threads.into_iter().flatten().collect())
     }
 
     pub(crate) fn manager(&self) -> &Arc<TxnManager> {
@@ -278,7 +348,8 @@ impl Indexer {
             .is_some_and(|s| Arc::ptr_eq(s, slot))
     }
 
-    /// Graph wala slot lo; graph na ho to storage ke vectors se banao. Doosre indexes ki search is dauran nahi rukti.
+    /// Graph wala slot lo; graph na ho to checkpoint file se load karo, wo na ho to storage ke vectors se banao. Doosre
+    /// indexes ki search is dauran nahi rukti.
     pub(crate) fn built(&self, vc: &VectorColDef) -> Result<Arc<Slot>> {
         let slot = self.slot(vc.index_id);
         if slot.graph.get().is_some() {
@@ -287,50 +358,91 @@ impl Indexer {
         {
             let _maint = lock(&slot.maint);
             if slot.graph.get().is_none() {
-                let ix = self.build(vc)?;
+                let ix = match self.load_file(vc)? {
+                    Some(ix) => {
+                        // File ke baad ke badlav indexer log se lagayega; tab tak search unhe delta se padhti hai.
+                        slot.file_ts.store(ix.indexed_ts, Ordering::Release);
+                        ix
+                    }
+                    None => {
+                        // Koi file ab kaam ki nahi: uske liye log bachane ki zaroorat nahi.
+                        slot.file_ts.store(u64::MAX, Ordering::Release);
+                        let ix = self.build(vc, 0, all_cores(), &AtomicBool::new(false))?;
+                        ix.retune_if_needed();
+                        slot.dirty.store(ix.len(), Ordering::Relaxed);
+                        ix
+                    }
+                };
                 // `maint` lock ke andar aur abhi khaali tha: set fail nahi ho sakta.
-                let _ = slot.dim.set(usize::from(vc.dim));
+                let _ = slot.vc.set(*vc);
+                slot.waiting.store(0, Ordering::Relaxed);
                 slot.bytes.store(ix.memory_bytes(), Ordering::Relaxed);
                 let _ = slot.graph.set(RwLock::new(ix));
             }
         }
-        self.enqueue(vc.index_id); // build ke dauran aaye commits
+        self.enqueue(vc.index_id); // build ke dauran (ya file ke baad) aaye commits
         Ok(slot)
     }
 
-    fn build(&self, vc: &VectorColDef) -> Result<AnnIndex> {
-        let snap = self.manager.begin();
-        let ts = snap.read_ts().0;
-        let prefix = vector_prefix(vc.index_id);
-        let end = prefix_end(&prefix)
-            .ok_or_else(|| ModelError::Decode("prefix ka upper bound nahi".into()))?;
-        // Index ke apne settings (`M`) default se upar.
+    // Is column ke graph ke parameters: index ke apne settings (`M`) default se upar.
+    fn params_for(&self, vc: &VectorColDef) -> HnswParams {
         let mut params = self.params;
         if let Some(m) = vc.hnsw.and_then(|h| h.m) {
             params.m = m;
             params.ef_construction = params.ef_construction.max(m);
         }
-        let mut ix = AnnIndex::new(vc, params)?;
-        let mut rows = Vec::new();
+        params
+    }
+
+    // Storage ke abhi ke snapshot se poora graph. `expect` = lagbhag kitne vectors (pata na ho to 0). `stop` par `Err`
+    // (sirf band hote waqt).
+    fn build(
+        &self,
+        vc: &VectorColDef,
+        expect: usize,
+        threads: usize,
+        stop: &AtomicBool,
+    ) -> Result<AnnIndex> {
+        let mut ix = AnnIndex::new(vc, self.params_for(vc))?;
+        ix.hnsw.reserve(expect);
+        let snap = self.manager.begin();
+        let ts = snap.read_ts().0;
+        ix.epoch = ann_epoch(&snap)?;
+        let prefix = vector_prefix(vc.index_id);
+        let end = prefix_end(&prefix)
+            .ok_or_else(|| ModelError::Decode("prefix ka upper bound nahi".into()))?;
         for item in snap.scan(&prefix, &end)? {
+            if stop.load(Ordering::Relaxed) {
+                return Err(stopped());
+            }
             let (key, value) = item?;
             let v = decode_vector(&value, usize::from(vc.dim))?;
-            rows.push((key[prefix.len()..].to_vec(), v));
+            // Seedha graph ke buffer mein: saare vectors ki alag list nahi banti.
+            ix.add(key[prefix.len()..].to_vec(), &v, ts)?;
         }
-        ix.load(rows, ts)?;
-        Ok(ix)
+        drop(snap); // graph jodne mein minutes lag sakte hain: tab tak MVCC GC na roko
+        if ix.link(ts, threads, stop) {
+            Ok(ix)
+        } else {
+            Err(stopped())
+        }
     }
 
-    /// Graph hata do (`enable_ann` ya restore ke baad); agli search naya banayegi.
+    /// Graph aur uski file hata do (table hati, settings badli); agli search naya banayegi.
     pub(crate) fn remove(&self, id: u32) {
+        // Gate ke andar: chalta checkpoint isi gate mein rename karta hai, to hatayi hui file wapas nahi aati.
         let _gate = lock(&self.trim_gate);
         wr(&self.indexes).remove(&id);
+        self.delete_file(id);
     }
 
-    /// Saare graphs hata do.
+    /// Saare graphs aur unki files hata do.
     pub(crate) fn clear(&self) {
         let _gate = lock(&self.trim_gate);
         wr(&self.indexes).clear();
+        for (id, _) in self.files() {
+            self.delete_file(id);
+        }
     }
 
     // Is index ka chalta background tune poora hone tak ruko.
@@ -373,10 +485,14 @@ impl Indexer {
     pub(crate) fn committed(&self, ts: u64, counts: &BTreeMap<u32, usize>) {
         for (&id, &n) in counts {
             let slot = rd(&self.indexes).get(&id).cloned();
-            if let Some(slot) = slot.filter(|s| s.graph.get().is_some()) {
-                let mut b = lock(&slot.backlog);
-                b.queue.push_back((ts, n, Instant::now()));
-                b.total += n;
+            if let Some(slot) = slot {
+                if slot.graph.get().is_some() {
+                    let mut b = lock(&slot.backlog);
+                    b.queue.push_back((ts, n, Instant::now()));
+                    b.total += n;
+                } else {
+                    slot.waiting.fetch_add(n, Ordering::Relaxed);
+                }
             }
             self.enqueue(id);
         }
@@ -416,6 +532,10 @@ impl Indexer {
         let mut out = AnnStats {
             max_search_wait_us: self.max_wait_us.load(Ordering::Relaxed),
             throttled: self.throttled.load(Ordering::Relaxed),
+            checkpoints: self.policy.checkpoints.load(Ordering::Relaxed),
+            loads: self.policy.loads.load(Ordering::Relaxed),
+            rejected_files: self.policy.rejected.load(Ordering::Relaxed),
+            cleanups: self.policy.cleanups.load(Ordering::Relaxed),
             ..AnnStats::default()
         };
         let now = Instant::now();
@@ -456,7 +576,9 @@ impl Indexer {
     }
 
     pub(crate) fn shutdown(&self) {
+        self.stopping.store(true, Ordering::Relaxed);
         lock(&self.signal).stop = true;
+        self.tend.notify_all();
         self.wake.notify_all();
         self.progress.notify_all();
     }
@@ -496,22 +618,47 @@ impl Indexer {
         let slot = self.slot(id);
         let mut maint = lock(&slot.maint);
         let trim_every = self.trim_every.load(Ordering::Relaxed).max(1);
-        let (Some(graph), Some(&dim)) = (slot.graph.get(), slot.dim.get()) else {
-            // Graph nahi: log ka koi kaam nahi (graph jab banega, storage ke vectors se banega).
-            let upto = self.manager.last_committed().0;
-            self.trim(id, &slot, &mut maint, upto + 1, trim_every)?;
+        let (Some(graph), Some(vc)) = (slot.graph.get(), slot.vc.get()) else {
+            // Graph nahi: log ka koi kaam nahi (graph jab banega, storage ke vectors se banega), siwaay uske jo
+            // checkpoint file ke baad ka hai.
+            self.give_up_stale_file(id, &slot);
+            let upto = self.manager.last_committed().0.min(slot.hold_ts());
+            self.trim(id, &slot, &mut maint, upto.saturating_add(1), trim_every)?;
             return Ok(false);
         };
+        let batch = self.apply_batch(graph, id, usize::from(vc.dim), &mut maint.resume)?;
+        slot.bytes
+            .store(rd(graph).memory_bytes(), Ordering::Relaxed); // naye nodes memory ginti mein
+        slot.drain_backlog(batch.indexed);
+        // Data do guna ho gaya ho to `ef` dobara, alag thread par.
+        retune_in_background(&slot);
+        slot.dirty.fetch_add(batch.count, Ordering::Relaxed);
+        maint.untrimmed += batch.count;
+        let below = batch.indexed.min(slot.hold_ts()).saturating_add(1);
+        if maint.untrimmed >= trim_every && self.trim(id, &slot, &mut maint, below, 1)? {
+            maint.untrimmed = 0;
+        }
+        drop(maint);
+        self.poke_upkeep(&slot);
+        Ok(batch.more)
+    }
+
+    // Log ki agli `APPLY_BATCH` entries `graph` mein lagao aur uska `indexed_ts` aage badhao. Is graph par likhne wala
+    // ek hi hona chahiye (`maint` lock, ya graph abhi kisi ko dikha hi nahi).
+    fn apply_batch(
+        &self,
+        graph: &RwLock<AnnIndex>,
+        id: u32,
+        dim: usize,
+        resume: &mut Option<Vec<u8>>,
+    ) -> Result<Applied> {
         let from = rd(graph).indexed_ts;
         let prefix = ann_log_prefix(id);
         let end = prefix_end(&prefix)
             .ok_or_else(|| ModelError::Decode("prefix ka upper bound nahi".into()))?;
         let txn = self.manager.begin();
         let upto = txn.read_ts().0;
-        let start = maint
-            .resume
-            .clone()
-            .unwrap_or_else(|| log_from(id, from + 1));
+        let start = resume.clone().unwrap_or_else(|| log_from(id, from + 1));
         let mut batch = Vec::new();
         for item in txn.scan(&start, &end)?.take(APPLY_BATCH) {
             batch.push(item?);
@@ -520,8 +667,9 @@ impl Indexer {
         for (key, value) in &batch {
             let (ts, pk) = split_log_key(key, prefix.len())?;
             let vector = decode_log_value(value, dim)?;
-            // Har entry ka apna lock: beech mein searches chal sakti hain.
-            wr(graph).apply(pk, vector.as_deref(), ts)?;
+            // Mehnga hissa read lock mein (searches saath chalti hain), write lock sirf links likhne tak.
+            let plan = rd(graph).plan(pk, vector.as_deref(), ts)?;
+            wr(graph).finish(pk, plan, ts)?;
         }
         let more = batch.len() == APPLY_BATCH;
         let indexed = match batch.last() {
@@ -530,31 +678,25 @@ impl Indexer {
                 let (ts, _) = split_log_key(key, prefix.len())?;
                 let mut next = key.to_vec();
                 next.push(0);
-                maint.resume = Some(next);
+                *resume = Some(next);
                 ts.saturating_sub(1)
             }
             _ => {
-                maint.resume = None;
+                *resume = None;
                 upto
             }
         };
-        {
-            let mut g = wr(graph);
-            g.indexed_ts = g.indexed_ts.max(indexed);
-            // Is batch ke naye nodes memory ginti mein.
-            slot.bytes.store(g.memory_bytes(), Ordering::Relaxed);
-        }
-        slot.drain_backlog(indexed);
-        // Data do guna ho gaya ho to `ef` dobara, alag thread par.
-        retune_in_background(&slot);
-        maint.untrimmed += batch.len();
-        if maint.untrimmed >= trim_every && self.trim(id, &slot, &mut maint, indexed + 1, 1)? {
-            maint.untrimmed = 0;
-        }
-        Ok(more)
+        let mut g = wr(graph);
+        g.indexed_ts = g.indexed_ts.max(indexed);
+        Ok(Applied {
+            count: batch.len(),
+            more,
+            indexed,
+        })
     }
 
-    // `below` se chhote ts wali entries delete (kam se kam `min` hon tab). `true` = kuch delete hua.
+    // `below` se chhote ts wali entries delete (kam se kam `min` hon tab), ek baar mein `TRIM_BATCH` tak. `true` = kuch
+    // delete hua.
     fn trim(
         &self,
         id: u32,
@@ -576,18 +718,64 @@ impl Indexer {
         {
             keys.push(item?.0);
         }
+        let Some(last) = keys.last() else {
+            maint.trimmed_to = below; // yahan tak kuch bacha hi nahi: agli baar dobara scan mat karo
+            return Ok(false);
+        };
         if keys.len() < min {
             return Ok(false);
         }
+        let last = split_log_key(last, prefix_len)?.0;
         for k in &keys {
             txn.delete(k)?;
         }
+        // Usi commit mein likho ki `last` tak ka log gaya: isse purani checkpoint file phir kabhi maanya nahi.
+        txn.put(&trim_mark_key(id), &last.to_be_bytes())?;
         txn.commit()?;
-        if let Some(last) = keys.last() {
-            // Isi ts ki aur entries bachi ho sakti hain, isliye `+1` nahi.
-            maint.trimmed_to = split_log_key(last, prefix_len)?.0;
-        }
+        // Batch bhari thi to `last` ts ki aur entries bachi ho sakti hain, isliye tab `+1` nahi.
+        maint.trimmed_to = if keys.len() == TRIM_BATCH {
+            last
+        } else {
+            below
+        };
         Ok(true)
+    }
+}
+
+// `apply_batch` ka nateeja.
+struct Applied {
+    count: usize,
+    more: bool,
+    // Is ts tak sab lag gaya.
+    indexed: u64,
+}
+
+fn all_cores() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get())
+}
+
+// Band hote waqt beech mein chhoda gaya kaam.
+fn stopped() -> ModelError {
+    ann_file::bad("database band ho raha hai").into()
+}
+
+// Meta key: is index ke log ki kis ts tak ki entries delete ho chuki.
+fn trim_mark_key(id: u32) -> Vec<u8> {
+    let mut name = b"ann_trim/".to_vec();
+    name.extend_from_slice(&id.to_be_bytes());
+    meta_key(&name)
+}
+
+// Trim ka nishaan (kabhi trim nahi hua to 0).
+fn trim_mark(txn: &Txn, id: u32) -> Result<u64> {
+    match txn.get(&trim_mark_key(id))? {
+        None => Ok(0),
+        Some(b) => {
+            let raw = b[..]
+                .try_into()
+                .map_err(|_| ModelError::Decode("trim mark 8 bytes ka nahi".into()))?;
+            Ok(u64::from_be_bytes(raw))
+        }
     }
 }
 
