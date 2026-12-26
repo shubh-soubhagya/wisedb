@@ -1,0 +1,2 @@
+variant,m,ef_construction,ef,n,dim,queries,recall1,recall10,recall100,qps_1t,qps_mt,threads,p50_us,p99_us,dist_per_query,visited_per_query,heap_ops_per_query,build_s,bytes_per_vec,peak_rss_mb
+flat,8,100,0,50000,1536,100,1.0000,1.0000,NaN,25,87,6,39658.1,45572.0,50000,0,0,0.3,6192,601

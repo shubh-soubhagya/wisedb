@@ -290,3 +290,19 @@ raftaar, parser / executor ke bina (poore statement ka end-to-end waqt alag se n
 
 Partition ki RAM +8 bytes/vector (817 -> 825). Bina filter ki search ki raftaar wahi: SIFT 200k, `ef` 80, teen runs 4159 / 4113 / 4189
 -> 4184 / 4163 / 4191 QPS, recall 0.9908 dono. Ryzen 5 5500U, charger par, cache garam.
+
+## Day 64: IVF-Flat vs HNSW (`docs/vector-research.md` "Day 64")
+
+Sirf index, 1 thread QPS (p99 ms):
+
+| dataset | index | build s | bytes/vector | recall 0.90 | 0.95 | 0.99 |
+|---|---|---|---|---|---|---|
+| SIFT1M | ivf (nlist 4000) | 33 | 558 | 1242 (1.4) | 857 (1.9) | 425 (3.7) |
+| SIFT1M | hnsw f32 | 177 | 689 | 5816 (0.3) | 3760 (0.4) | 1764 (0.8) |
+| SIFT1M | hnsw sq8 x4 | 177 | 305 | - | 4937 (0.3) | 2353 (0.7) |
+| DBpedia 50k | ivf (nlist 894) | 10 | 6290 | 924 (1.6) | 451 (3.1) | - |
+| DBpedia 50k | hnsw f32 | 36.5 | 6321 | 3162 (0.6) | 2046 (0.8) | 772 (2.1) |
+
+DB ke andar SIFT 50k par (ek run) ulta: recall ~0.96 par IVF 3755 QPS, HNSW f32 ~2600, kyunki HNSW saare `ef` candidates storage se
+jaanchta hai. Drift (SIFT1M, aadha data naye clusters ka): recall wahi, QPS 4-5 guna kam, retrain 31 s mein theek. Ryzen 5 5500U; SIFT1M
+charger par, baaki battery par.

@@ -8,7 +8,7 @@
   hon. List = ids + ek aligned f32 buffer + tombstone bitmap; scan Day 59 ke SIMD kernels se.
 - **`nprobe = nlist` theek brute force hai**, distance ke aakhri bit aur barabari ke kram (pk) samet. Isliye vectors asli roop mein
   rehte hain; cosine ke liye sirf har vector ki lambai alag (4 bytes).
-- **Defaults:** `nlist = 4 * sqrt(n)` (1,000 se kam rows par 1), `nprobe` 64. Recall target ho to `nprobe` khud chuna jaata hai: 200 stored
+- **Defaults:** `nlist = 4 * sqrt(n)` (1,000 se kam rows par 1), `nprobe` 64 (recall SIFT1M 0.97, DBpedia 50k 0.945). Recall target ho to `nprobe` khud chuna jaata hai: 200 stored
   vectors ke asli top-10 kis number ki list mein hain, bas yahi ginna hai, isliye alag-alag `nprobe` chala kar dekhna nahi padta.
 - **DDL:** `{{KW_CREATE_VECTOR_INDEX}} t.col {{KW_IVF}} [ {{KW_NLIST}} n ] [ {{KW_NPROBE}} n ] [ {{KW_RECALL}} percent ]`. Partition column, `M`,
   `ef`, quantization IVF par saaf mana.
@@ -34,19 +34,23 @@ rows (`AnnIndex::changed_after`, aakhri 4,096 badlav yaad). Isse:
 - Schema format 7, sirf IVF column ho to. Raft log mein `IndexKind::Ivf` aakhri variant.
 
 ## IVF kab, HNSW kab
-SIFT1M ki naap (`docs/vector-research.md` "Day 64"), recall@10 0.95, 1 thread: HNSW f32 3760 QPS, sq8 4937, IVF (nlist 4000) 857.
-- **HNSW (default):** online search. Barabar recall par 4-5 guna QPS aur ~4-5 guna kam p99. RAM kam chahiye ho to HNSW + sq8
-  (305 bytes/vector, IVF 558): abhi ka f32 IVF memory ke liye nahi.
-- **IVF:** index jaldi ya baar-baar banana ho (33 s vs 177 s), thok mein load aur kam searches, ya bilkul exact jawab
-  (`nprobe = nlist`) bhi usi index se chahiye.
-- Data ka roop badalta rahe to IVF ka nuksaan recall mein nahi, **raftaar** mein dikhta hai (50% data hata hua: QPS 4-5 guna kam) jab
-  tak retrain (31 s) na ho.
+Do naap, do alag jawab (`docs/vector-research.md` "Day 64"):
+- **Sirf index, SIFT1M**, recall@10 0.95, 1 thread: HNSW f32 3760 QPS, sq8 4937, IVF (nlist 4000) 857. HNSW 4-6 guna tez.
+- **Poora DB raasta, SIFT 50k** (ek run): IVF ~3900 QPS, HNSW f32 ~3150; 0.99 par ~2700 aur ~1250. HNSW f32 apne saare `ef` candidates
+  storage se jaanchta hai, IVF sirf `k`, isliye chhote data par IVF aage. DB ke andar 1M naapa **nahi**: palatne ki jagah pata nahi.
+
+Niyam:
+- **HNSW (default):** bade data (lagbhag 1M) par online search, kam p99, ya kam RAM (HNSW sq8 305 bytes/vector, IVF 558).
+- **IVF:** index jaldi ya baar-baar banana ho (SIFT1M 33 s vs 177 s), tezi se inserts, ~50k rows tak ki table, ya kabhi-kabhi bilkul exact
+  jawab bhi usi index se chahiye (`nprobe = nlist`).
+- Data ka roop badalta rahe to IVF ka nuksaan recall mein nahi, **raftaar** mein dikhta hai (aadha data hata hua: QPS 4-5 guna kam),
+  jab tak retrain (31 s) na ho.
 
 ## Kami
 - IVF-PQ (plan ka stretch) nahi bana; IVF par koi quantization nahi, isliye poore f32 vectors RAM mein.
 - Expired (TTL) vectors ko list ki safai nahi hataati, sirf retrain.
 - 4,096 se zyada vector badlav purana snapshot, ya khud maanga hua `nprobe >= nlist` us par: poori table ka exact scan (dheema).
-- Recall target test queries par aksar thoda neeche reh jaata hai (SIFT1M, default `nlist` par 0.1-0.6%, 16x par 3% tak; tuning stored vectors par hoti hai).
+- Recall target test queries par aksar thoda neeche reh jaata hai (default `nlist`: SIFT1M 0.1-0.6%, DBpedia 50k 1.4% tak, DB mein SIFT 50k par 2.5%; tuning stored vectors par hoti hai).
 - `k > 10` aur filter ke liye `nprobe` badhane ke niyam (`sqrt(k/10)`, `1/sqrt(share)`) andaaze hain, naape nahi.
 - Partition column nahi. File ka naam `.hnsw` hi hai.
 - HNSW raaste mein do purani kamiyan dikhi, badli nahi: delta ki rows beam ki jagah khaati hain, aur purane snapshot par
