@@ -16,7 +16,7 @@
 //! Seema (jaan-boojhkar): snapshot ke **baad delete/update** hui row graph se nikal chuki ho to is purane snapshot ko
 //! wo nahi milegi (recall thoda kam; exact `vector_search` hamesha poora hai).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread::JoinHandle;
@@ -27,16 +27,19 @@ use std::sync::atomic::Ordering;
 use wisedb_storage::Ts;
 use wisedb_txn::{CommitHandle, Txn, TxnManager};
 
+use crate::ann_search::IvfQuery;
 use crate::catalog::{decode_schema, Catalog};
 use crate::datum::Datum;
 use crate::encoding::{decode_key, encode_datum, encode_key};
+use crate::engine::{Engine, Plan};
 use crate::error::{ModelError, Result};
 use crate::family::TableFamilySpec;
-use crate::hnsw::{Hnsw, HnswParams, PlannedInsert};
+use crate::hnsw::{Hnsw, HnswParams};
 use crate::indexer::{
     decode_log_value, encode_log_value, log_from, split_log_key, AnnStats, Indexer, LogVector, Slot,
 };
 use crate::inverted::Probe;
+use crate::ivf::{tune_on, Ivf, IvfMetrics};
 use crate::json_path::JsonPath;
 use crate::keys::stats_key;
 use crate::keys::{
@@ -70,10 +73,10 @@ pub(crate) struct Entry {
     pub(crate) ts: u64,
 }
 
-/// Ek vector column ka graph + pk <-> node id ka naksha.
+/// Ek vector column ka index (HNSW graph ya IVF lists) + pk <-> node id ka naksha.
 #[derive(Debug)]
 pub struct AnnIndex {
-    pub(crate) hnsw: Hnsw,
+    pub(crate) engine: Engine,
     pub(crate) pks: HashMap<Vec<u8>, Entry>, // encoded pk -> haal
     pub(crate) rev: HashMap<u64, Vec<u8>>,   // node id -> encoded pk
     pub(crate) next_node: u64,
@@ -86,10 +89,13 @@ pub struct AnnIndex {
     /// Graph ke aakhri asli badlav ka ts. Isse purane snapshot ko dikhne wali rows graph se hat chuki ho sakti hain.
     /// (`indexed_ts` bina kisi vector ke badle bhi badhta hai, aur batch ke beech mein peeche rehta hai.)
     pub(crate) changed_ts: u64,
+    /// Aakhri badlav `(ts, pk)`, sirf IVF mein (dekho [`Self::changed_after`]); `recent_from` tak ke bhoole ja chuke.
+    pub(crate) recent: VecDeque<(u64, Vec<u8>)>,
+    pub(crate) recent_from: u64,
     target: Option<f64>, // recall target (0..=1); `None` = auto-tune band
-    /// Schema mein maangi gayi quantization (graph mein sach mein hai ya nahi: `hnsw.is_quantized()`).
+    /// Schema mein maangi gayi quantization (graph mein sach mein hai ya nahi: `engine.is_quantized()`).
     pub(crate) quantization: Quantization,
-    pub(crate) tuned_ef: AtomicUsize, // chuna hua `ef` (0 = abhi nahi). Atomic: tune read lock mein chalta hai.
+    pub(crate) tuned_ef: AtomicUsize, // chuna hua `ef` / `nprobe` (0 = abhi nahi). Atomic: tune read lock mein chalta hai.
     pub(crate) tuned_rows: AtomicUsize, // tune ke waqt kitne live vectors the
 }
 
@@ -103,12 +109,8 @@ const QUANTIZE_FROM: usize = 1_000;
 
 impl AnnIndex {
     pub(crate) fn new(vc: &VectorColDef, params: HnswParams) -> Result<Self> {
-        let mut hnsw = Hnsw::new(usize::from(vc.dim), vc.metric, params)?;
-        if vc.partition().is_some() {
-            hnsw.enable_groups();
-        }
         Ok(Self {
-            hnsw,
+            engine: Engine::new(vc, params)?,
             parts: HashMap::new(),
             pks: HashMap::new(),
             rev: HashMap::new(),
@@ -116,6 +118,8 @@ impl AnnIndex {
             epoch: 0,
             indexed_ts: 0,
             changed_ts: 0,
+            recent: VecDeque::new(),
+            recent_from: 0,
             target: vc.hnsw.and_then(|h| h.recall).map(|p| f64::from(p) / 100.0),
             quantization: vc.hnsw.map_or(Quantization::None, |h| h.quantization),
             tuned_ef: AtomicUsize::new(0),
@@ -129,7 +133,7 @@ impl AnnIndex {
     pub(crate) fn add(&mut self, pk: Vec<u8>, vector: &[f32], part: &[u8], ts: u64) -> Result<()> {
         let node = self.next_node;
         let group = self.group_for(part);
-        self.hnsw.push_unlinked(node, vector, group)?;
+        self.engine.push_unlinked(node, vector, group)?;
         self.keep_group(part, group);
         self.next_node += 1;
         self.rev.insert(node, pk.clone());
@@ -148,37 +152,39 @@ impl AnnIndex {
     ///
     /// Quantization maangi ho to links poore f32 par bante hain, phir vectors codes mein badal jaate hain.
     pub(crate) fn link(&mut self, ts: u64, threads: usize, stop: &AtomicBool) -> Result<bool> {
-        let linkers = if self.hnsw.len() >= PARALLEL_FROM {
+        let linkers = if self.engine.len() >= PARALLEL_FROM {
             threads
         } else {
             1
         };
         self.indexed_ts = ts;
         self.changed_ts = ts;
-        if !self.hnsw.link_from(0, linkers, stop) {
+        self.recent_from = ts;
+        if !self.engine.link(linkers, stop) {
             return Ok(false);
         }
-        match Codec::new(self.quantization, self.hnsw.dim()) {
-            Some(codec) if self.hnsw.len() >= QUANTIZE_FROM => {
-                self.hnsw.quantize_with(codec, &Work { threads, stop })
+        let codec = Codec::new(self.quantization, self.engine.dim());
+        match (&mut self.engine, codec) {
+            (Engine::Hnsw(h), Some(codec)) if h.len() >= QUANTIZE_FROM => {
+                h.quantize_with(codec, &Work { threads, stop })
             }
             _ => Ok(true),
         }
     }
 
-    /// Codec train karne ke liye graph storage se dobara banna chahiye: ya ab tak train hua hi nahi aur vectors kaafi
-    /// ho gaye, ya naya data purane se bahut alag hai.
+    /// Codec (ya IVF ke centroids) train karne ke liye index storage se dobara banna chahiye: ya ab tak train hua hi
+    /// nahi aur vectors kaafi ho gaye, ya naya data purane se bahut alag hai.
     pub(crate) fn needs_retrain(&self) -> bool {
-        if self.hnsw.is_quantized() {
-            self.hnsw.needs_retrain()
-        } else {
-            !self.quantization.is_none() && self.hnsw.len() >= QUANTIZE_FROM
+        match &self.engine {
+            Engine::Ivf(i) => i.needs_retrain(),
+            Engine::Hnsw(h) if h.is_quantized() => h.needs_retrain(),
+            Engine::Hnsw(h) => !self.quantization.is_none() && h.len() >= QUANTIZE_FROM,
         }
     }
 
     /// `k` nateejon ke liye `ef` wali beam se kitne candidates maange jaayein (baad mein asli vectors se rerank).
     pub(crate) fn candidates(&self, k: usize, ef: usize) -> usize {
-        if self.hnsw.is_quantized() {
+        if self.engine.is_quantized() {
             self.quantization.candidates(k, ef)
         } else {
             k
@@ -191,7 +197,7 @@ impl AnnIndex {
             self.add(pk, &v, &[], ts)?;
         }
         assert!(self.link(ts, 4, &AtomicBool::new(false))?);
-        self.retune_if_needed();
+        self.retune_if_needed(4, &AtomicBool::new(false));
         Ok(())
     }
 
@@ -199,13 +205,13 @@ impl AnnIndex {
     // abhi ki ginti darj kar lo, taaki wahi tune dobara shuru na ho.
     pub(crate) fn claim_retune(&self) -> Option<f64> {
         let target = self.target.filter(|_| self.retune_due())?;
-        self.tuned_rows.store(self.hnsw.len(), Ordering::Relaxed);
+        self.tuned_rows.store(self.engine.len(), Ordering::Relaxed);
         Some(target)
     }
 
     /// Tune ka waqt aa gaya?
     pub(crate) fn retune_due(&self) -> bool {
-        let rows = self.hnsw.len();
+        let rows = self.engine.len();
         let last = self.tuned_rows.load(Ordering::Relaxed);
         self.target.is_some() && rows > 0 && (last == 0 || rows >= last.saturating_mul(2))
     }
@@ -214,22 +220,41 @@ impl AnnIndex {
         self.tuned_ef.store(ef, Ordering::Relaxed);
     }
 
-    // Isi thread par tune (pehla build: graph abhi kisi ko dikha hi nahi). Baad ke tune indexer alag thread par karta
-    // hai, aur quantized graph ka tune storage ke vectors se (`indexer/retune.rs`).
-    pub(crate) fn retune_if_needed(&self) {
-        if self.hnsw.is_quantized() {
+    // Isi thread par tune (index abhi kisi ko dikha hi nahi). Baad ke tune indexer background mein karta hai, aur
+    // quantized graph ka tune storage ke vectors se (`indexer/retune.rs`). `threads`, `stop` sirf IVF ke liye.
+    pub(crate) fn retune_if_needed(&self, threads: usize, stop: &AtomicBool) {
+        if self.engine.is_quantized() {
             return;
         }
         if let Some(target) = self.claim_retune() {
-            if let Some(ef) = self.hnsw.tune_ef(target, TUNE_K, TUNE_SAMPLES) {
+            let tuned = match &self.engine {
+                Engine::Hnsw(h) => h.tune_ef(target, TUNE_K, TUNE_SAMPLES),
+                Engine::Ivf(i) => {
+                    let lend = |f: &mut dyn FnMut(&Ivf)| f(i);
+                    tune_on(&lend, target, TUNE_K, TUNE_SAMPLES, &Work { threads, stop })
+                }
+            };
+            if let Some(ef) = tuned {
                 self.set_tuned_ef(ef);
             }
         }
     }
 
-    /// Auto-tune se chuna `ef` (target na ho ya khaali index ho to `None`).
+    /// Auto-tune se chuna `ef` / `nprobe` (target na ho ya khaali index ho to `None`).
     pub fn tuned_ef(&self) -> Option<usize> {
         Some(self.tuned_ef.load(Ordering::Relaxed)).filter(|&ef| ef > 0)
+    }
+
+    /// Graph; ye IVF index ho to `Err`.
+    pub(crate) fn hnsw(&self) -> Result<&Hnsw> {
+        let wrong = || ModelError::NotFound("HNSW graph (ye index IVF hai)".into());
+        self.engine.hnsw().ok_or_else(wrong)
+    }
+
+    /// IVF index; ye graph ho to `Err`.
+    pub(crate) fn ivf(&self) -> Result<&Ivf> {
+        let wrong = || ModelError::NotFound("IVF index (ye index HNSW hai)".into());
+        self.engine.ivf().ok_or_else(wrong)
     }
 
     // Is partition value ka group; nayi value ho to agla khaali number (`keep_group` tak darj nahi).
@@ -239,7 +264,7 @@ impl AnnIndex {
     }
 
     fn keep_group(&mut self, part: &[u8], group: u32) {
-        if self.hnsw.is_grouped() && !self.parts.contains_key(part) {
+        if self.engine.is_grouped() && !self.parts.contains_key(part) {
             self.parts.insert(part.to_vec(), group);
         }
     }
@@ -250,11 +275,11 @@ impl AnnIndex {
         pk: &[u8],
         change: Option<&LogVector>,
         ts: u64,
-    ) -> Result<Option<PlannedInsert>> {
+    ) -> Result<Option<Plan>> {
         match change {
             Some(c) if !self.is_stale(pk, ts) => {
                 let group = self.group_for(&c.part);
-                Ok(Some(self.hnsw.plan_insert(&c.vector, group)?))
+                Ok(Some(self.engine.plan_insert(&c.vector, group)?))
             }
             _ => Ok(None),
         }
@@ -270,7 +295,7 @@ impl AnnIndex {
         &mut self,
         pk: &[u8],
         change: Option<&LogVector>,
-        plan: Option<PlannedInsert>,
+        plan: Option<Plan>,
         ts: u64,
     ) -> Result<()> {
         if self.is_stale(pk, ts) {
@@ -281,7 +306,7 @@ impl AnnIndex {
             node: Some(old), ..
         }) = self.pks.get(pk)
         {
-            self.hnsw.delete(*old);
+            self.engine.delete(*old);
             self.rev.remove(old);
         }
         let node = match plan {
@@ -289,8 +314,11 @@ impl AnnIndex {
                 // Har baar naya node id: purane ko soft-delete ho chuka, graph mein raaste ke liye rehta hai.
                 let node = self.next_node;
                 self.next_node += 1;
-                let group = plan.group();
-                self.hnsw.finish_insert(node, plan)?;
+                let group = match &plan {
+                    Plan::Hnsw(p) => p.group(),
+                    Plan::Ivf(_) => 0,
+                };
+                self.engine.finish_insert(node, plan)?;
                 if let Some(c) = change {
                     self.keep_group(&c.part, group);
                 }
@@ -300,6 +328,7 @@ impl AnnIndex {
             None => None,
         };
         self.pks.insert(pk.to_vec(), Entry { node, ts });
+        self.note_change(pk, ts);
         Ok(())
     }
 
@@ -317,17 +346,17 @@ impl AnnIndex {
     /// Graph aur pk <-> node naksho ki RAM ka andaaza.
     pub fn memory_bytes(&self) -> usize {
         // Har pk do naksho (`pks`, `rev`) mein: ~2 x (key + 48 bytes entry overhead). pk ki lambai ka andaaza 16.
-        self.hnsw.memory_bytes() + (self.pks.len() + self.rev.len()) * 64
+        self.engine.memory_bytes() + (self.pks.len() + self.rev.len()) * 64
     }
 
     /// Live vectors ki ginti.
     pub fn len(&self) -> usize {
-        self.hnsw.len()
+        self.engine.len()
     }
 
     /// Koi live vector nahi?
     pub fn is_empty(&self) -> bool {
-        self.hnsw.is_empty()
+        self.engine.len() == 0
     }
 }
 
@@ -455,6 +484,17 @@ impl ModelDb {
     /// Saare bane hue ANN graphs ki RAM ka andaaza (graph lock nahi leta: indexer har batch ke baad number likhta hai).
     pub fn ann_memory_bytes(&self) -> usize {
         self.indexer.memory_bytes()
+    }
+
+    /// IVF index ke drift ke naap. `None` = index abhi bana nahi, ya HNSW hai.
+    pub fn ivf_metrics(&self, vector_index_id: u32) -> Option<IvfMetrics> {
+        self.indexer.ivf_metrics(vector_index_id)
+    }
+
+    /// IVF index mein sirf lists tedhi hui hon (ek list bahut badi) to poore retrain ki jagah badi list ko do mein
+    /// baanto. Sasta, par baaki centroids purane rehte hain. Shuru mein band.
+    pub fn set_ann_local_split(&self, on: bool) {
+        self.indexer.local_split.store(on, Ordering::Relaxed);
     }
 
     /// Indexer ki haalat: kitne badlav graph mein lagne baaki, kitni der se, waghera.
@@ -972,7 +1012,7 @@ impl ModelTxn {
         Ok(())
     }
 
-    /// Vector column par ANN (HNSW) index chalu karo: schema mein settings likhta hai. Naya schema lautata hai.
+    /// Vector column par ANN (HNSW, ya `settings.ivf` ho to IVF) index chalu karo: schema mein settings likhta hai. Naya schema lautata hai.
     /// Pehle se ho to settings badal jaati hain (graph agli baar phir se banta hai).
     pub fn enable_ann(
         &mut self,
@@ -1196,22 +1236,21 @@ impl ModelTxn {
         Ok(scored.into_iter().map(|(_, pk)| pk).collect())
     }
 
-    // `(indexed_ts, read_ts]` ke saare badle hue vectors, query se paas wale pehle.
-    pub(crate) fn delta_scored(
+    // `(indexed_ts, read_ts]` mein badle har pk ki aakhri log value (delete samet).
+    pub(crate) fn delta_latest(
         &self,
         vc: &VectorColDef,
         indexed_ts: u64,
-        query: &[f32],
         accept: Option<&HashSet<&[u8]>>,
-    ) -> Result<Vec<(f32, Vec<u8>)>> {
+    ) -> Result<HashMap<Vec<u8>, impl std::ops::Deref<Target = [u8]>>> {
+        let mut latest = HashMap::new();
         if self.txn.read_ts().0 <= indexed_ts {
-            return Ok(Vec::new());
+            return Ok(latest);
         }
         let prefix = ann_log_prefix(vc.index_id);
         let end = prefix_end(&prefix)
             .ok_or_else(|| ModelError::Decode("prefix ka upper bound nahi".into()))?;
         // ts order mein padhte hain: map mein aakhri value hi bachti hai.
-        let mut latest = HashMap::new();
         for item in self
             .txn
             .scan(&log_from(vc.index_id, indexed_ts + 1), &end)?
@@ -1222,6 +1261,18 @@ impl ModelTxn {
                 latest.insert(pk.to_vec(), value);
             }
         }
+        Ok(latest)
+    }
+
+    // `(indexed_ts, read_ts]` ke saare badle hue vectors, query se paas wale pehle.
+    pub(crate) fn delta_scored(
+        &self,
+        vc: &VectorColDef,
+        indexed_ts: u64,
+        query: &[f32],
+        accept: Option<&HashSet<&[u8]>>,
+    ) -> Result<Vec<(f32, Vec<u8>)>> {
+        let latest = self.delta_latest(vc, indexed_ts, accept)?;
         let mut scored = Vec::with_capacity(latest.len());
         for (pk, value) in latest {
             if let Some(c) = decode_log_value(&value, usize::from(vc.dim))? {
@@ -1232,8 +1283,8 @@ impl ModelTxn {
         Ok(scored)
     }
 
-    /// Is column ke graph ka auto-tuned `ef`, `k` nateejon ke liye (recall target ho tabhi; dekho `Hnsw::ef_for_k`).
-    /// Graph na bana ho to banata hai.
+    /// Is column ke index ka auto-tuned `ef` (IVF: `nprobe`), `k` nateejon ke liye (recall target ho tabhi; dekho
+    /// `Hnsw::ef_for_k`). Index na bana ho to banata hai.
     pub fn tuned_ef(&self, schema: &TableSchema, column: &str, k: usize) -> Result<Option<usize>> {
         let col = schema
             .columns
@@ -1246,8 +1297,12 @@ impl ModelTxn {
             .find(|v| v.col == col)
             .ok_or_else(|| ModelError::NotFound(format!("vector column `{column}`")))?;
         let slot = self.db.index(vc)?;
-        self.db
-            .with_graph(&slot, |g| Ok(g.tuned_ef().map(|ef| Hnsw::ef_for_k(ef, k))))
+        self.db.with_graph(&slot, |g| {
+            Ok(g.tuned_ef().map(|tuned| match g.engine {
+                Engine::Hnsw(_) => Hnsw::ef_for_k(tuned, k),
+                Engine::Ivf(_) => crate::ivf::nprobe_for_k(tuned, k),
+            }))
+        })
     }
 
     /// Exact brute-force search (storage se, dekho `ModelStore::vector_search`).
@@ -1261,7 +1316,8 @@ impl ModelTxn {
         ModelStore::vector_search(&self.txn, schema, column, query, k)
     }
 
-    /// Approximate (HNSW) search. `ef` beam ki chaudai (bada = behtar recall, dheema; `max(ef, k)` use hota hai).
+    /// Approximate (HNSW / IVF) search. `ef` beam ki chaudai (bada = behtar recall, dheema; `max(ef, k)` use hota hai).
+    /// IVF index par `ef` = `nprobe`, kitni lists dekhni hain; saari lists ho to jawab [`Self::vector_search`] wala hi.
     ///
     /// Graph pehli baar storage ke vectors se banta hai (bade table par kuch der). Nateeje is transaction ke snapshot
     /// par verify hote hain (upar module doc dekho). Barabari par pk order.
@@ -1300,6 +1356,16 @@ impl ModelTxn {
             return Ok(Vec::new());
         }
         let slot = self.db.index(vc)?;
+        if self.is_ivf(&slot)? {
+            let q = IvfQuery {
+                schema,
+                vc,
+                slot: &slot,
+                query,
+                only: None,
+            };
+            return self.ivf_hits(&q, k, ef);
+        }
         let prefix = vector_prefix(vc.index_id);
         let mut beam = ef.max(k);
         // Kitne nateejon ke liye candidates (TTL se kam padein to badhta hai).
@@ -1309,19 +1375,19 @@ impl ModelTxn {
             let (mut cand, indexed_ts, wider) = self.db.with_graph(&slot, |g| {
                 // f32 graph: beam ke saare candidates verify hote hain. Quantized: sabse paas ke `candidates`, neeche
                 // storage ke asli vectors se rerank.
-                let quantized = g.hnsw.is_quantized();
+                let h = g.hnsw()?;
+                let quantized = h.is_quantized();
                 let take = if quantized {
                     g.candidates(want, beam)
                 } else {
                     beam
                 };
-                let found: Vec<Vec<u8>> = g
-                    .hnsw
+                let found: Vec<Vec<u8>> = h
                     .search(query, take, beam, None)?
                     .into_iter()
                     .filter_map(|(node, _)| g.rev.get(&node).cloned())
                     .collect();
-                Ok((found, g.indexed_ts, take < g.hnsw.len()))
+                Ok((found, g.indexed_ts, take < h.len()))
             })?;
             cand.extend(self.delta_candidates(vc, indexed_ts, query, k, None)?);
             for op in &self.pending {
@@ -1478,7 +1544,12 @@ mod tests {
         assert_eq!(ix.len(), 1);
         let node = ix.pks[b"k".as_slice()].node.unwrap();
         assert_eq!(ix.rev[&node], b"k");
-        let hit = ix.hnsw.search(&[5.0, 5.0], 1, 8, None).unwrap();
+        let hit = ix
+            .engine
+            .hnsw()
+            .unwrap()
+            .search(&[5.0, 5.0], 1, 8, None)
+            .unwrap();
         assert_eq!(hit[0].1, 0.0);
         // Purana delete naye insert ko nahi mita sakta.
         ix.apply(b"k", None, 4).unwrap();
@@ -1512,7 +1583,7 @@ mod tests {
         assert_eq!(ix.tuned_ef(), None);
         ix.load((0..PARALLEL_FROM as u32).map(row).collect(), 1)
             .unwrap();
-        ix.hnsw.check_invariants().unwrap();
+        ix.engine.hnsw().unwrap().check_invariants().unwrap();
         assert_eq!(ix.len(), PARALLEL_FROM);
         assert_eq!(ix.indexed_ts, 1);
         assert!(ix.tuned_ef().unwrap() >= TUNE_K);
@@ -1522,11 +1593,11 @@ mod tests {
             let (pk, v) = row(i);
             ix.apply(&pk, Some(&v), 2).unwrap();
         }
-        ix.retune_if_needed();
+        ix.retune_if_needed(1, &AtomicBool::new(false));
         assert_eq!(ix.tuned_rows.load(Ordering::Relaxed), PARALLEL_FROM);
         let (pk, v) = row(2 * PARALLEL_FROM as u32 - 1);
         ix.apply(&pk, Some(&v), 3).unwrap();
-        ix.retune_if_needed();
+        ix.retune_if_needed(1, &AtomicBool::new(false));
         assert_eq!(ix.tuned_rows.load(Ordering::Relaxed), 2 * PARALLEL_FROM);
         // Target na ho to kabhi tune nahi.
         let mut plain = AnnIndex::new(&vc(), HnswParams::default()).unwrap();
