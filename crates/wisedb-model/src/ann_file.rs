@@ -10,6 +10,9 @@
 //! (parameters + drift ka hisaab) aur CODES. Bina quantization wali files version 1 hi rehti hain, byte-dar-byte
 //! pehle jaisi: purana binary bhi unhe padhta hai, aur version 2 ko saaf mana karke graph dobara banata hai.
 //!
+//! Version 3 (Day 63) = partition column wala index: UPPER ke baad GROUPS (har group ka entry, har node ka group), aur
+//! KEYS ke baad PARTS (har group ki partition value).
+//!
 //! File sirf **cache** hai: source of truth storage ke vectors hain. Isliye kuch bhi shak ho (version, crc, lambai,
 //! params, epoch) to file chhod di jaati hai aur graph vectors se dobara banta hai.
 
@@ -26,6 +29,8 @@ const MAGIC: &[u8; 8] = b"WDBHNSW\0";
 const FORMAT_V1: u8 = 1;
 /// Quantization wale index ki file.
 const FORMAT_V2: u8 = 2;
+/// Partition column wale index ki file.
+const FORMAT_V3: u8 = 3;
 // Disk IO itne bade tukdon mein.
 const IO_BUFFER: usize = 1 << 20;
 
@@ -40,6 +45,8 @@ pub(crate) mod tag {
     pub(crate) const END: u8 = 7;
     pub(crate) const QUANT: u8 = 8;
     pub(crate) const CODES: u8 = 9;
+    pub(crate) const GROUPS: u8 = 10;
+    pub(crate) const PARTS: u8 = 11;
 }
 
 /// Kharab / na samajh aane wali file ka error.
@@ -96,6 +103,8 @@ pub(crate) struct Meta {
     pub(crate) quantization: Quantization,
     /// Codec train ho chuka: file mein f32 vectors nahi, codes hain. (Bahut kam rows wala index f32 par hi rehta hai.)
     pub(crate) coded: bool,
+    /// Partition column (`columns` mein jagah).
+    pub(crate) partition: Option<u32>,
 }
 
 /// Metric ka file wala number.
@@ -139,7 +148,9 @@ impl Meta {
 
     // Is index ki file ka version.
     fn version(&self) -> u8 {
-        if self.quantization.is_none() {
+        if self.partition.is_some() {
+            FORMAT_V3
+        } else if self.quantization.is_none() {
             FORMAT_V1
         } else {
             FORMAT_V2
@@ -166,7 +177,9 @@ impl Meta {
         w.u64(self.tuned_rows)?;
         w.u8(quantization_code(self.quantization))?;
         w.u8(u8::from(self.coded))?;
-        w.put(&[0; 6])?; // aage ke liye khaali jagah
+        // 0 = partition nahi (purani files mein yahan zero hi hain), warna column + 1.
+        w.u32(self.partition.map_or(0, |c| c + 1))?;
+        w.put(&[0; 2])?; // aage ke liye khaali jagah
         w.end()
     }
 
@@ -192,8 +205,9 @@ impl Meta {
             tuned_rows: r.u64()?,
             quantization: quantization_of(r.u8()?)?,
             coded: r.u8()? != 0,
+            partition: r.u32()?.checked_sub(1),
         };
-        let mut spare = [0; 6];
+        let mut spare = [0; 2];
         r.take(&mut spare)?;
         r.end()?;
         Ok(meta)
@@ -296,12 +310,12 @@ impl Reader {
         if &head[..8] != MAGIC {
             return Err(bad("magic galat"));
         }
-        if !(FORMAT_V1..=FORMAT_V2).contains(&head[8]) {
+        if !(FORMAT_V1..=FORMAT_V3).contains(&head[8]) {
             return Err(bad(format!("anjaana format version {}", head[8])));
         }
         let meta = Meta::read(&mut r)?;
         if head[8] != meta.version() {
-            return Err(bad("format version aur quantization mel nahi khaate"));
+            return Err(bad("format version aur index ki settings mel nahi khaate"));
         }
         Ok((r, meta))
     }

@@ -29,12 +29,12 @@ use wisedb_txn::{CommitHandle, Txn, TxnManager};
 
 use crate::catalog::{decode_schema, Catalog};
 use crate::datum::Datum;
-use crate::encoding::{decode_key, encode_key};
+use crate::encoding::{decode_key, encode_datum, encode_key};
 use crate::error::{ModelError, Result};
 use crate::family::TableFamilySpec;
 use crate::hnsw::{Hnsw, HnswParams, PlannedInsert};
 use crate::indexer::{
-    decode_log_value, encode_log_value, log_from, split_log_key, AnnStats, Indexer, Slot,
+    decode_log_value, encode_log_value, log_from, split_log_key, AnnStats, Indexer, LogVector, Slot,
 };
 use crate::inverted::Probe;
 use crate::json_path::JsonPath;
@@ -77,6 +77,8 @@ pub struct AnnIndex {
     pub(crate) pks: HashMap<Vec<u8>, Entry>, // encoded pk -> haal
     pub(crate) rev: HashMap<u64, Vec<u8>>,   // node id -> encoded pk
     pub(crate) next_node: u64,
+    /// Partition column wala index: value ([`partition_value`]) -> graph ka group. Khaali ho chuka group bhi rehta hai.
+    pub(crate) parts: HashMap<Vec<u8>, u32>,
     /// Poore data ka "janam number" (restore par badalta hai): checkpoint file kisi purane data ki to nahi?
     pub(crate) epoch: u64,
     /// Is ts tak ke saare commits graph mein hain; isse aage wale search index log se uthati hai.
@@ -98,8 +100,13 @@ const QUANTIZE_FROM: usize = 1_000;
 
 impl AnnIndex {
     pub(crate) fn new(vc: &VectorColDef, params: HnswParams) -> Result<Self> {
+        let mut hnsw = Hnsw::new(usize::from(vc.dim), vc.metric, params)?;
+        if vc.partition().is_some() {
+            hnsw.enable_groups();
+        }
         Ok(Self {
-            hnsw: Hnsw::new(usize::from(vc.dim), vc.metric, params)?,
+            hnsw,
+            parts: HashMap::new(),
             pks: HashMap::new(),
             rev: HashMap::new(),
             next_node: 0,
@@ -114,9 +121,12 @@ impl AnnIndex {
 
     /// Bulk load ka pehla hissa: ek vector jodo, graph mein link abhi nahi ([`Self::link`] baad mein). Vector seedha
     /// graph ke buffer mein jaata hai, isliye load ke dauran vectors ki doosri copy RAM mein nahi rehti.
-    pub(crate) fn add(&mut self, pk: Vec<u8>, vector: &[f32], ts: u64) -> Result<()> {
+    /// `part` = partition value (partition column na ho to khaali).
+    pub(crate) fn add(&mut self, pk: Vec<u8>, vector: &[f32], part: &[u8], ts: u64) -> Result<()> {
         let node = self.next_node;
-        self.hnsw.push_unlinked(node, vector)?;
+        let group = self.group_for(part);
+        self.hnsw.push_unlinked(node, vector, group)?;
+        self.keep_group(part, group);
         self.next_node += 1;
         self.rev.insert(node, pk.clone());
         self.pks.insert(
@@ -173,7 +183,7 @@ impl AnnIndex {
     #[cfg(test)]
     fn load(&mut self, rows: Vec<(Vec<u8>, Vec<f32>)>, ts: u64) -> Result<()> {
         for (pk, v) in rows {
-            self.add(pk, &v, ts)?;
+            self.add(pk, &v, &[], ts)?;
         }
         assert!(self.link(ts, 4, &AtomicBool::new(false))?);
         self.retune_if_needed();
@@ -217,15 +227,30 @@ impl AnnIndex {
         Some(self.tuned_ef.load(Ordering::Relaxed)).filter(|&ef| ef > 0)
     }
 
+    // Is partition value ka group; nayi value ho to agla khaali number (`keep_group` tak darj nahi).
+    fn group_for(&self, part: &[u8]) -> u32 {
+        let next = self.parts.len() as u32; // groups nodes se zyada nahi, aur nodes u32 mein hain
+        self.parts.get(part).copied().unwrap_or(next)
+    }
+
+    fn keep_group(&mut self, part: &[u8], group: u32) {
+        if self.hnsw.is_grouped() && !self.parts.contains_key(part) {
+            self.parts.insert(part.to_vec(), group);
+        }
+    }
+
     /// `pk` ko `ts` par badalne ka mehnga hissa (graph search), index badle bina: read lock kaafi hai. `None` = delete.
     pub(crate) fn plan(
         &self,
         pk: &[u8],
-        vector: Option<&[f32]>,
+        change: Option<&LogVector>,
         ts: u64,
     ) -> Result<Option<PlannedInsert>> {
-        match vector {
-            Some(v) if !self.is_stale(pk, ts) => Ok(Some(self.hnsw.plan_insert(v)?)),
+        match change {
+            Some(c) if !self.is_stale(pk, ts) => {
+                let group = self.group_for(&c.part);
+                Ok(Some(self.hnsw.plan_insert(&c.vector, group)?))
+            }
             _ => Ok(None),
         }
     }
@@ -235,8 +260,14 @@ impl AnnIndex {
         self.pks.get(pk).is_some_and(|e| e.ts >= ts)
     }
 
-    /// [`Self::plan`] ko index mein likho: `None` = pk delete. Purane ts ka op ignore.
-    pub(crate) fn finish(&mut self, pk: &[u8], plan: Option<PlannedInsert>, ts: u64) -> Result<()> {
+    /// [`Self::plan`] ko index mein likho: `None` = pk delete. Purane ts ka op ignore. `change` = wahi jo plan ko diya.
+    pub(crate) fn finish(
+        &mut self,
+        pk: &[u8],
+        change: Option<&LogVector>,
+        plan: Option<PlannedInsert>,
+        ts: u64,
+    ) -> Result<()> {
         if self.is_stale(pk, ts) {
             return Ok(());
         }
@@ -252,7 +283,11 @@ impl AnnIndex {
                 // Har baar naya node id: purane ko soft-delete ho chuka, graph mein raaste ke liye rehta hai.
                 let node = self.next_node;
                 self.next_node += 1;
+                let group = plan.group();
                 self.hnsw.finish_insert(node, plan)?;
+                if let Some(c) = change {
+                    self.keep_group(&c.part, group);
+                }
                 self.rev.insert(node, pk.to_vec());
                 Some(node)
             }
@@ -265,8 +300,12 @@ impl AnnIndex {
     // `plan` + `finish` ek saath.
     #[cfg(test)]
     pub(crate) fn apply(&mut self, pk: &[u8], vector: Option<&[f32]>, ts: u64) -> Result<()> {
-        let plan = self.plan(pk, vector, ts)?;
-        self.finish(pk, plan, ts)
+        let change = vector.map(|v| LogVector {
+            vector: v.to_vec(),
+            part: Vec::new(),
+        });
+        let plan = self.plan(pk, change.as_ref(), ts)?;
+        self.finish(pk, change.as_ref(), plan, ts)
     }
 
     /// Graph aur pk <-> node naksho ki RAM ka andaaza.
@@ -292,6 +331,8 @@ pub(crate) struct PendingOp {
     pub(crate) index_id: u32,
     pub(crate) pk: Vec<u8>,
     pub(crate) vector: Option<Vec<f32>>,
+    // Partition column wale index mein us row ki value.
+    pub(crate) part: Option<Vec<u8>>,
 }
 
 /// Shared database handle: transactions ka manager + ANN graphs aur unka background indexer.
@@ -615,6 +656,13 @@ fn dump(txn: &Txn, meta_name: &[u8]) -> Result<(Vec<(Vec<u8>, Vec<u8>, u64)>, Op
     Ok((out, meta))
 }
 
+// Partition value ka key roop: barabar values = barabar bytes.
+pub(crate) fn partition_value(value: &Datum) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_datum(&mut out, value);
+    out
+}
+
 // Vector column dhoondo aur query (dim, finite) check karo.
 pub(crate) fn vector_col<'a>(
     schema: &'a TableSchema,
@@ -820,7 +868,7 @@ impl ModelTxn {
             txn.append_log(
                 &ann_log_prefix(op.index_id),
                 &op.pk,
-                &encode_log_value(op.vector.as_deref()),
+                &encode_log_value(op.vector.as_deref(), op.part.as_deref()),
             )?;
             *counts.entry(op.index_id).or_insert(0) += 1;
         }
@@ -940,7 +988,8 @@ impl ModelTxn {
             .ok_or_else(|| ModelError::NotFound(format!("vector column `{column}`")))?;
         vc.hnsw = Some(settings);
         let id = vc.index_id;
-        // Schema badlav kimti aur kam hote hain: hamesha Strict.
+        schema.validate()?; // partition column ke niyam
+                            // Schema badlav kimti aur kam hote hain: hamesha Strict.
         self.txn.note_table_durability(Some(Durability::Strict));
         Catalog::put_schema(&mut self.txn, &schema)?;
         // Purana graph (agar tha) naye settings se nahi bana: commit par hatega, agli search naya banayegi.
@@ -984,10 +1033,15 @@ impl ModelTxn {
                 Some(Datum::Vector(v)) => Some(v.clone()),
                 _ => None,
             };
+            let part = match (row, vc.partition()) {
+                (Some(row), Some(col)) => Some(partition_value(&row[col])),
+                _ => None,
+            };
             self.pending.push(PendingOp {
                 index_id: vc.index_id,
                 pk: pk_bytes.clone(),
                 vector,
+                part,
             });
         }
         Ok(())
@@ -1130,6 +1184,19 @@ impl ModelTxn {
         k: usize,
         accept: Option<&HashSet<&[u8]>>,
     ) -> Result<Vec<Vec<u8>>> {
+        let mut scored = self.delta_scored(vc, indexed_ts, query, accept)?;
+        scored.truncate(k.saturating_add(self.pending.len()));
+        Ok(scored.into_iter().map(|(_, pk)| pk).collect())
+    }
+
+    // `(indexed_ts, read_ts]` ke saare badle hue vectors, query se paas wale pehle.
+    pub(crate) fn delta_scored(
+        &self,
+        vc: &VectorColDef,
+        indexed_ts: u64,
+        query: &[f32],
+        accept: Option<&HashSet<&[u8]>>,
+    ) -> Result<Vec<(f32, Vec<u8>)>> {
         if self.txn.read_ts().0 <= indexed_ts {
             return Ok(Vec::new());
         }
@@ -1150,13 +1217,12 @@ impl ModelTxn {
         }
         let mut scored = Vec::with_capacity(latest.len());
         for (pk, value) in latest {
-            if let Some(v) = decode_log_value(&value, usize::from(vc.dim))? {
-                scored.push((distance(vc.metric, query, &v), pk));
+            if let Some(c) = decode_log_value(&value, usize::from(vc.dim))? {
+                scored.push((distance(vc.metric, query, &c.vector), pk));
             }
         }
         scored.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        scored.truncate(k.saturating_add(self.pending.len()));
-        Ok(scored.into_iter().map(|(_, pk)| pk).collect())
+        Ok(scored)
     }
 
     /// Is column ke graph ka auto-tuned `ef`, `k` nateejon ke liye (recall target ho tabhi; dekho `Hnsw::ef_for_k`).

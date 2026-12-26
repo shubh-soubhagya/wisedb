@@ -6,6 +6,7 @@
 //!              [--out results] [--build-threads 1] [--targets 0.9,0.95]
 //! vecbench run ... --base all --variants legacy,legacy+simd,all   # ek build, kai layouts (A/B)
 //! vecbench run ... --quant none,sq8,pq,pq16,binary --rerank 1,2,4,8,16,beam   # ek graph, kai quantizers (Day 62)
+//! vecbench run ... --filter none,sq8 --gamma 2,4 --m 16 --efc 200   # filtered search ke modes (Day 63)
 //! vecbench chart <out.svg> <title> <label=file.csv>... [--col qps_1t|qps_mt]
 //! ```
 //! `<dir>` mein `base.fvecs`, `query.fvecs`, `gt.ivecs`. `--limit` se base chhota karo to ground truth yahin
@@ -16,12 +17,12 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use rayon::prelude::*;
-use wisedb_model::{FlatIndex, Metric};
+use wisedb_model::{FlatIndex, Metric, Quantization};
 use wisedb_vecbench::ab::ab;
 use wisedb_vecbench::data::{read_fvecs, read_ivecs, Matrix};
 use wisedb_vecbench::index::ALL_VARIANTS;
 use wisedb_vecbench::run::{sweep, Config};
-use wisedb_vecbench::{chart, quant, sys};
+use wisedb_vecbench::{chart, filter, quant, sys};
 
 // "10,20" -> [10, 20].
 fn list(s: &str) -> Result<Vec<usize>, String> {
@@ -80,7 +81,10 @@ fn run(args: &[String]) -> Result<(), String> {
     // File ka ground truth poore base ke liye hai: koi id `base` se bahar ho to base kata hua hai.
     let cut = file_gt.iter().flatten().any(|&i| i as usize >= base.len());
     base.truncate(limit);
-    let gt = if cut {
+    // Filter ka apna ground truth hota hai.
+    let gt = if opt.contains_key("filter") {
+        Vec::new()
+    } else if cut {
         println!("subset {}: ground truth brute force se...", base.len());
         ground_truth(&base, &queries, metric)?
     } else {
@@ -122,6 +126,24 @@ fn run(args: &[String]) -> Result<(), String> {
         base.dim,
         queries.len()
     );
+    if let Some(kinds) = opt.get("filter") {
+        let kinds = kinds
+            .split(',')
+            .map(|k| match k {
+                "none" => Ok(Quantization::None),
+                "sq8" => Ok(Quantization::Sq8),
+                "pq" => Ok(Quantization::Pq),
+                "binary" => Ok(Quantization::Binary),
+                _ => Err(format!("quantizer? {k}")),
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        // `--gamma 0`: gamma aur per-label graphs ke bina.
+        let mut gammas = list(&get("gamma", "2,4"))?;
+        gammas.retain(|&g| g > 1);
+        filter::sweep(&cfg, &kinds, &gammas, base, queries).map_err(io)?;
+        println!("peak RSS {} MB", sys::peak_rss_bytes() >> 20);
+        return Ok(());
+    }
     match (opt.get("quant"), opt.get("base")) {
         (Some(codecs), _) => {
             let codecs: Vec<String> = codecs.split(',').map(str::to_string).collect();

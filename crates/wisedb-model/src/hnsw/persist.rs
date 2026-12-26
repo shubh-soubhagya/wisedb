@@ -37,7 +37,7 @@ impl Hnsw {
         self.entry.map(|(n, level)| (n, level as u32))
     }
 
-    /// NODES, LINKS0 aur UPPER sections.
+    /// NODES, LINKS0, UPPER, aur groups ho to GROUPS sections.
     pub(crate) fn write_graph(&self, w: &mut Writer) -> io::Result<()> {
         let count = self.ids.len() as u32;
         w.begin(tag::NODES, u64::from(count) * NODE_BYTES)?;
@@ -76,7 +76,8 @@ impl Hnsw {
                 w.u32(x)?;
             }
         }
-        w.end()
+        w.end()?;
+        self.write_groups(w)
     }
 
     /// Vectors codes ke roop mein hain?
@@ -196,6 +197,9 @@ impl Hnsw {
         }
         r.end()?;
 
+        if meta.partition.is_some() {
+            g.read_groups(r)?;
+        }
         keys(r, &g)?;
 
         if meta.coded {
@@ -233,7 +237,7 @@ impl Hnsw {
         }
         g.recount();
 
-        g.entry = (count > 0).then_some((meta.entry.0, meta.entry.1 as usize));
+        g.entry = (count > 0 && !g.is_grouped()).then_some((meta.entry.0, meta.entry.1 as usize));
         g.rng_state = meta.rng_state;
         if g.entry.is_some_and(|(n, _)| n >= count) {
             return Err(bad("entry node hai hi nahi"));

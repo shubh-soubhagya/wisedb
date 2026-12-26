@@ -3,6 +3,7 @@
     python -I table.py curve <file.csv>                      # har ef ki ek line
     python -I table.py at <label=file.csv>...                # recall 0.95 / 0.99 par QPS, ek line per file
     python -I table.py quant <folder> [target]               # Day 62: quantizer x rerank
+    python -I table.py filter <folder> [target]              # Day 63: filter workload x mode (folder = <dataset>/<quantizer>)
 
 "Recall par QPS": do paas ke ef points ke beech log(QPS) ko recall ke saath seedha maan kar. Curve us recall tak na
 pahunche (ya pehla point hi usse upar ho) to "n/a" ya ">=" likhte hain: andaaza bahar tak nahi badhate.
@@ -80,9 +81,37 @@ def quant(folder, target=0.95):
         print()
 
 
+def filtered(folder, target=0.95):
+    """Har workload ki ek line, har mode ka `QPS@target`; bracket = target nahi mila, sabse unchi recall."""
+    target = float(target)
+    files = [f for f in os.listdir(folder) if f.endswith(".csv") and "_" in f]
+    files.sort(key=lambda f: (["random", "near", "far"].index(f.split("_")[0]), float(f[:-4].split("_")[1])))
+    modes = []
+    for f in files:
+        for r in rows(os.path.join(folder, f)):
+            if r["mode"] not in modes:
+                modes.append(r["mode"])
+    print(f"QPS@{target}, 1 thread:\n")
+    print("| filter | asli hissa | " + " | ".join(modes) + " |")
+    print("|" + "---|" * (2 + len(modes)))
+    for f in files:
+        data = rows(os.path.join(folder, f))
+        cells = []
+        for m in modes:
+            mine = [r for r in data if r["mode"] == m]
+            got = at_recall(mine, target, "qps_1t")
+            best = max((float(r["recall10"]) for r in mine), default=0.0)
+            cells.append(f"({best:.2f})" if got == "n/a" else got.replace(">=", "") if m == "pre" else got)
+        name, level = f[:-4].split("_")
+        print(f"| {name} {float(level) * 100:g}% | {float(data[0]['share']) * 100:.1f}% | " + " | ".join(cells) + " |")
+    print()
+
+
 if __name__ == "__main__":
     mode, *args = sys.argv[1:]
     if mode == "quant":
         quant(*args)
+    elif mode == "filter":
+        filtered(*args)
     else:
         curve(args[0]) if mode == "curve" else at(args)

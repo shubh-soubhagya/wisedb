@@ -28,12 +28,17 @@ use std::time::{Duration, Instant};
 
 use wisedb_txn::{Txn, TxnManager};
 
-use crate::ann::{ann_epoch, rd, wr, AnnIndex, TUNE_K, TUNE_SAMPLES};
+use crate::ann::{ann_epoch, partition_value, rd, wr, AnnIndex, TUNE_K, TUNE_SAMPLES};
 use crate::ann_file;
+use crate::catalog::decode_schema;
+use crate::datum::Datum;
 use crate::error::{ModelError, Result};
 use crate::hnsw::{tune_on, Hnsw, HnswParams, Lend};
-use crate::keys::{ann_log_prefix, meta_key, prefix_end, vector_prefix};
-use crate::schema::VectorColDef;
+use crate::keys::{
+    ann_log_prefix, catalog_prefix, meta_key, prefix_end, row_prefix, vector_prefix,
+};
+use crate::schema::{TableSchema, VectorColDef};
+use crate::store::decode_row;
 use crate::vector::decode_vector;
 
 mod retune;
@@ -77,25 +82,48 @@ pub struct AnnStats {
     pub retrains: u64,
 }
 
-// Index log ki ek value: vector likha gaya ya hataya gaya.
-pub(crate) fn encode_log_value(vector: Option<&[f32]>) -> Vec<u8> {
-    match vector {
-        Some(v) => {
-            let mut out = vec![1u8];
-            out.extend_from_slice(&crate::vector::encode_vector(v));
+/// Index log mein likha gaya vector, aur (partition column wale index mein) uski partition value.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct LogVector {
+    pub(crate) vector: Vec<f32>,
+    pub(crate) part: Vec<u8>, // partition column na ho to khaali
+}
+
+// Index log ki ek value: vector likha gaya ya hataya gaya. Partition value sirf partition column wale index mein (kind 2).
+pub(crate) fn encode_log_value(vector: Option<&[f32]>, part: Option<&[u8]>) -> Vec<u8> {
+    let Some(v) = vector else {
+        return vec![0u8];
+    };
+    let mut out = match part {
+        None => vec![1u8],
+        Some(p) => {
+            let mut out = vec![2u8];
+            out.extend_from_slice(&(p.len() as u32).to_le_bytes());
+            out.extend_from_slice(p);
             out
         }
-        None => vec![0u8],
-    }
+    };
+    out.extend_from_slice(&crate::vector::encode_vector(v));
+    out
 }
 
 // Log value ko wapas: `None` = delete.
-pub(crate) fn decode_log_value(bytes: &[u8], dim: usize) -> Result<Option<Vec<f32>>> {
-    match bytes.split_first() {
-        Some((0, [])) => Ok(None),
-        Some((1, rest)) => Ok(Some(decode_vector(rest, dim)?)),
-        _ => Err(ModelError::Decode("index log value galat".into())),
-    }
+pub(crate) fn decode_log_value(bytes: &[u8], dim: usize) -> Result<Option<LogVector>> {
+    let bad = || ModelError::Decode("index log value galat".into());
+    let (part, vector) = match bytes.split_first() {
+        Some((0, [])) => return Ok(None),
+        Some((1, rest)) => (&[][..], rest),
+        Some((2, rest)) => {
+            let (len, rest) = rest.split_first_chunk::<4>().ok_or_else(bad)?;
+            rest.split_at_checked(u32::from_le_bytes(*len) as usize)
+                .ok_or_else(bad)?
+        }
+        _ => return Err(bad()),
+    };
+    Ok(Some(LogVector {
+        vector: decode_vector(vector, dim)?,
+        part: part.to_vec(),
+    }))
 }
 
 // Log key (`prefix ++ ts ++ pk`) se (ts, pk).
@@ -417,7 +445,15 @@ impl Indexer {
         let snap = self.manager.begin();
         let ts = snap.read_ts().0;
         ix.epoch = ann_epoch(&snap)?;
-        let prefix = vector_prefix(vc.index_id);
+        // Partition value vector ke saath nahi, row mein hai (row mein vector bhi hota hai): tab rows ka scan.
+        let rows = match vc.partition() {
+            Some(col) => Some((col, table_of(&snap, vc.index_id)?)),
+            None => None,
+        };
+        let prefix = match &rows {
+            Some((_, table)) => row_prefix(table.id),
+            None => vector_prefix(vc.index_id),
+        };
         let end = prefix_end(&prefix)
             .ok_or_else(|| ModelError::Decode("prefix ka upper bound nahi".into()))?;
         for item in snap.scan(&prefix, &end)? {
@@ -425,9 +461,17 @@ impl Indexer {
                 return Err(stopped());
             }
             let (key, value) = item?;
-            let v = decode_vector(&value, usize::from(vc.dim))?;
+            let pk = key[prefix.len()..].to_vec();
             // Seedha graph ke buffer mein: saare vectors ki alag list nahi banti.
-            ix.add(key[prefix.len()..].to_vec(), &v, ts)?;
+            if let Some((col, table)) = &rows {
+                let row = decode_row(&value, table.columns.len())?;
+                if let (Some(Datum::Vector(v)), Some(part)) = (row.get(vc.col), row.get(*col)) {
+                    ix.add(pk, v, &partition_value(part), ts)?;
+                }
+            } else {
+                let v = decode_vector(&value, usize::from(vc.dim))?;
+                ix.add(pk, &v, &[], ts)?;
+            }
         }
         drop(snap); // graph jodne mein minutes lag sakte hain: tab tak MVCC GC na roko
         if ix.link(ts, threads, stop)? {
@@ -676,10 +720,10 @@ impl Indexer {
         drop(txn);
         for (key, value) in &batch {
             let (ts, pk) = split_log_key(key, prefix.len())?;
-            let vector = decode_log_value(value, dim)?;
+            let change = decode_log_value(value, dim)?;
             // Mehnga hissa read lock mein (searches saath chalti hain), write lock sirf links likhne tak.
-            let plan = rd(graph).plan(pk, vector.as_deref(), ts)?;
-            wr(graph).finish(pk, plan, ts)?;
+            let plan = rd(graph).plan(pk, change.as_ref(), ts)?;
+            wr(graph).finish(pk, change.as_ref(), plan, ts)?;
         }
         let more = batch.len() == APPLY_BATCH;
         let indexed = match batch.last() {
@@ -758,6 +802,19 @@ struct Applied {
     more: bool,
     // Is ts tak sab lag gaya.
     indexed: u64,
+}
+
+// Wo table jiska vector index `id` hai.
+fn table_of(txn: &Txn, id: u32) -> Result<TableSchema> {
+    let prefix = catalog_prefix();
+    let end = prefix_end(&prefix).unwrap_or_default();
+    for item in txn.scan(&prefix, &end)? {
+        let schema = decode_schema(&item?.1)?;
+        if schema.vector_cols.iter().any(|v| v.index_id == id) {
+            return Ok(schema);
+        }
+    }
+    Err(ModelError::NotFound(format!("vector index {id} ki table")))
 }
 
 fn all_cores() -> usize {
