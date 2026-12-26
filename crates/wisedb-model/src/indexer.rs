@@ -41,6 +41,7 @@ use crate::schema::{TableSchema, VectorColDef};
 use crate::store::decode_row;
 use crate::vector::decode_vector;
 
+mod install;
 mod retune;
 mod upkeep;
 pub use upkeep::CheckpointHook;

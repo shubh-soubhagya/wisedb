@@ -6,6 +6,7 @@
 pub mod ann;
 mod ann_file;
 pub mod catalog;
+mod checkpoint;
 pub mod datum;
 pub mod encoding;
 pub mod error;
@@ -29,6 +30,7 @@ pub mod vector;
 
 pub use ann::{ConflictRow, ModelCommitHandle, ModelDb, ModelTxn};
 pub use catalog::Catalog;
+pub use checkpoint::meta_storage_key;
 pub use datum::Datum;
 pub use encoding::{
     decode_datum, decode_key, encode_datum, encode_key, encode_key_datum, SortOrder,

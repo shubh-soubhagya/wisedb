@@ -45,11 +45,13 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::iter::Peekable;
 use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use std::time::Instant;
 
 use bytes::Bytes;
-use wisedb_storage::{CompactionStrategy, MvccDb, MvccEngine, StorageError, Ts, WriteBatch};
+use wisedb_storage::{
+    CompactionStrategy, MvccDb, MvccEngine, PreparedInstall, StorageError, Ts, WriteBatch,
+};
 use xxhash_rust::xxh3::Xxh3;
 
 /// Commit ka durability level (storage ka type; Day 40).
@@ -101,6 +103,10 @@ pub enum TxnError {
     /// Neeche ke storage ka error.
     #[error(transparent)]
     Storage(#[from] StorageError),
+    /// Is transaction ke shuru hone ke baad poora database badal diya gaya (Raft snapshot install, Day 68). Iska snapshot
+    /// ab hai hi nahi: rollback karke dobara try karo.
+    #[error("database snapshot se badal gaya, transaction dobara try karo")]
+    Replaced,
     /// Pehle kisi commit ka disk write fail ho chuka hai: manager ab koi commit nahi leta (restart karo). Jis commit ne ye
     /// error paya uska nateeja anjaan hai (data durable ho chuka ho sakta hai par ack nahi hua).
     #[error("txn manager poisoned (pehle ek commit ka write fail hua): {0}")]
@@ -175,6 +181,11 @@ pub struct TxnManager {
     shards: Shards,
     // Guard keys (schema) ki history: DDL vs writer (decision 0042).
     guards: Guards,
+    // Day 68: poora data badalna (`replace_data`). Commit ise ts lene se `register` tak read mein pakadta hai, install write
+    // mein: install ke waqt koi commit aadhe raaste mein nahi hota. Lock order: gate -> active.
+    gate: RwLock<()>,
+    // Kitni baar data badla. `active` lock ke andar badalta hai, isliye har `Txn` ki generation = uske snapshot ka data.
+    generation: AtomicU64,
     // Aakhri baanta hua ts (durable ho ya na ho).
     last_allotted: AtomicU64,
     // `upto` tak ke saare commits WAL + MemTable mein hain (fsync shayad baaki): pipelined client ka snapshot yahan tak.
@@ -216,6 +227,14 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+// `last_ts` ki value.
+fn decode_ts(bytes: &[u8]) -> Result<u64, StorageError> {
+    let raw = bytes
+        .try_into()
+        .map_err(|_| StorageError::Corruption("last_ts ki value 8 bytes ki nahi".into()))?;
+    Ok(u64::from_le_bytes(raw))
+}
+
 impl TxnManager {
     /// `engine` par manager banata hai. Pichhla aakhri ts storage se padhta hai, isliye restart ke baad ts aage badhte hain.
     pub fn open(engine: Arc<MvccDb>) -> TxnResult<Arc<Self>> {
@@ -227,18 +246,15 @@ impl TxnManager {
     pub fn open_with_window(engine: Arc<MvccDb>, window: usize) -> TxnResult<Arc<Self>> {
         let last = match engine.get_at(LAST_TS_KEY, Ts(u64::MAX))? {
             None => 0,
-            Some(bytes) => {
-                let raw: [u8; 8] = bytes[..].try_into().map_err(|_| {
-                    StorageError::Corruption("last_ts ki value 8 bytes ki nahi".into())
-                })?;
-                u64::from_le_bytes(raw)
-            }
+            Some(bytes) => decode_ts(&bytes)?,
         };
         Ok(Arc::new(Self {
             engine,
             active: Mutex::new(BTreeMap::new()),
             shards: Shards::new(),
             guards: Guards::default(),
+            gate: RwLock::new(()),
+            generation: AtomicU64::new(0),
             last_allotted: AtomicU64::new(last),
             applied: Prefix::new(last, window),
             durable: Prefix::new(last, window),
@@ -322,11 +338,13 @@ impl TxnManager {
         let read_ts = self.durable.upto().max(after.min(self.applied.upto()));
         *active.entry(read_ts).or_insert(0) += 1;
         self.publish_horizon(&active);
+        let generation = self.generation.load(Ordering::SeqCst);
         drop(active);
         // TTL ka waqt pakdo: compaction is se aage ka expired data abhi nahi hataayegi (Drop mein chhootta hai).
         let now = self.engine.pin_time(now);
         Txn {
             manager: Arc::clone(self),
+            generation,
             now,
             expiries: HashMap::new(),
             read_ts: Ts(read_ts),
@@ -514,6 +532,44 @@ impl TxnManager {
         }
     }
 
+    /// Poora database `ready` wale checkpoint se badlo (Raft snapshot install, Day 68).
+    ///
+    /// Commit aur `begin` itni der rukte hain; chalti transactions aage [`TxnError::Replaced`] paati hain (jo scan khula
+    /// hai wo apna purana data poora deta hai). Iske baad ka har `begin` naya data dekhta hai, aur commit ts peeche nahi
+    /// jaata: `max(apna aakhri, naye data ka aakhri)` se aage.
+    ///
+    /// `inside` tab chalta hai jab sab ruke hain aur data abhi purana hai (upar ki caches saaf karne ke liye); uska `Err`
+    /// install rok deta hai.
+    pub fn replace_data(
+        &self,
+        ready: PreparedInstall,
+        inside: impl FnOnce() -> Result<(), StorageError>,
+    ) -> TxnResult<()> {
+        // Commit se pehle padho: kharab ho to kuch badla hi nahi.
+        let incoming = match ready.get_latest(LAST_TS_KEY)? {
+            None => 0,
+            Some(bytes) => decode_ts(&bytes)?,
+        };
+        let _gate = self.gate.write().unwrap_or_else(PoisonError::into_inner);
+        if self.poisoned.get().is_some() {
+            return Err(self.poisoned_error());
+        }
+        // Gate ke andar koi commit append ke beech nahi: bas fsync baaki. Purane handles ko unka jawab mil jaaye.
+        self.await_durable(self.last_allotted.load(Ordering::SeqCst))?;
+        let active = lock(&self.active);
+        // Data badalne se PEHLE: reads apna data uthane ke baad generation dekhte hain, to naya data kabhi purani
+        // transaction ko nahi milta. (Install fail ho to purani transactions bekaar mein dobara chalengi, bas.)
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        inside()?;
+        self.engine.inner().commit_install(ready)?;
+        let last = self.last_allotted.load(Ordering::SeqCst).max(incoming);
+        self.last_allotted.store(last, Ordering::SeqCst);
+        self.applied.jump(last);
+        self.durable.jump(last);
+        self.publish_horizon(&active);
+        Ok(())
+    }
+
     /// Neeche ka storage engine (flush/compact jaise operational kaam ke liye).
     pub fn engine(&self) -> &Arc<MvccDb> {
         &self.engine
@@ -663,6 +719,8 @@ impl Drop for CommitHandle {
 #[derive(Debug)]
 pub struct Txn {
     manager: Arc<TxnManager>,
+    // Day 68: shuru hote waqt ki `TxnManager::generation`.
+    generation: u64,
     read_ts: Ts,
     // Day 51: TTL ke liye "abhi".
     now: u64,
@@ -929,6 +987,16 @@ impl Txn {
         self.guard(key, GuardMode::Exclusive);
     }
 
+    // Data beech mein badla to nahi (Day 68)? Storage se value / iterator lene ke BAAD bulao: install pehle generation
+    // badhata hai, phir data.
+    fn check_current(&self) -> TxnResult<()> {
+        if self.manager.generation.load(Ordering::SeqCst) == self.generation {
+            Ok(())
+        } else {
+            Err(TxnError::Replaced)
+        }
+    }
+
     // Ek key par sabse bada maanga mode yaad rakho.
     fn guard(&mut self, key: &[u8], mode: GuardMode) {
         match self.guards.get_mut(key) {
@@ -983,6 +1051,7 @@ impl Txn {
             .engine
             .get_at_time(&key, Ts(at), self.now)?
             .map(|(v, _)| v);
+        self.check_current()?;
         self.account(0, value.as_ref().map_or(0, Bytes::len))?;
         self.pinned_at.insert(key.clone(), at);
         self.pins
@@ -1085,6 +1154,7 @@ impl Txn {
             Some(_) => None,
             None => engine.get_at_time(key, self.read_ts, self.now)?,
         };
+        self.check_current()?;
         match (base, pending) {
             // Merge row ki TTL nahi badalta.
             (Some((base, expire_at)), Some(ops)) => {
@@ -1143,6 +1213,7 @@ impl Txn {
             .manager
             .engine
             .scan_at_time(start, end, self.read_ts, self.now)?;
+        self.check_current()?;
         // Snapshot ki reserved keys chhupao, errors `TxnError` mein.
         let base = base.filter_map(|item| match item {
             Ok((key, _)) if key.starts_with(RESERVED_PREFIX) => None,
@@ -1366,7 +1437,13 @@ impl Txn {
         let plan = manager.shards.plan(self.writes.keys());
         // Commit ke waqt jin locked keys ke liye rukna pada.
         let mut waited: HashSet<Bytes> = HashSet::new();
-        let commit_ts = loop {
+        // `gate`: ts milne se WAL mein darj hone tak data badla nahi ja sakta.
+        let (commit_ts, gate) = loop {
+            let gate = manager.gate.read().unwrap_or_else(PoisonError::into_inner);
+            if let Err(e) = self.check_current() {
+                manager.finish(read_ts);
+                return Err(e);
+            }
             // Guard lock PEHLE (lock order), aur record tak pakde raho: check aur darj ke beech koi DDL na ghuse.
             let mut guarded = manager.guards.lock(&self.guards);
             let mut locked = manager.shards.lock(&plan, &manager.meters);
@@ -1376,6 +1453,8 @@ impl Txn {
                 drop(locked);
                 // Schema guard bhi chhodo: lock holder ke commit ko yahi guard chahiye, pakde rahe to dono atak jaate.
                 drop(guarded);
+                // Gate bhi: install line mein ho to lock holder apna commit shuru hi nahi kar paata.
+                drop(gate);
                 if let Err(e) = self.acquire(&key) {
                     manager.finish(read_ts);
                     return Err(e);
@@ -1409,7 +1488,7 @@ impl Txn {
                 // Keys abhi se history mein (pending): baad wala writer conflict dekhega, chahe mera write disk par na ho.
                 locked.record(&plan, ts);
                 guarded.record(&self.guards, ts, horizon);
-                break ts;
+                break (ts, gate);
             }
             // In-flight seema bhari: locks chhodo, sabse purane ko durable karwao, phir dobara (check bhi dobara).
             drop(locked);
@@ -1479,6 +1558,7 @@ impl Txn {
         match wrote {
             Ok(ticket) => {
                 manager.register(ticket, commit_ts, durability);
+                drop(gate);
                 Ok(CommitHandle {
                     manager,
                     ts: Ts(commit_ts),
@@ -1581,6 +1661,7 @@ impl Snapshot {
                 .manager
                 .engine
                 .scan_at_time(start, end, self.txn.read_ts, self.txn.now)?;
+        self.txn.check_current()?;
         // Andar ki reserved keys user ko nahi dikhtin; errors `TxnError` mein.
         Ok(Box::new(inner.filter_map(|item| match item {
             Ok((key, _)) if key.starts_with(RESERVED_PREFIX) => None,

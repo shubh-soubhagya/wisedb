@@ -461,6 +461,13 @@ impl Default for CatalogCache {
 }
 
 impl CatalogCache {
+    // Poora data badal gaya (Day 68): wo sab bhoolo jo storage ke bytes se nahi jaancha jaata (auto stats, ginti). Table id
+    // wahi ho kar bhi table koi aur ho sakti hai.
+    pub(crate) fn forget_data(&self) {
+        lock(&self.auto).clear();
+        lock(&self.changes).clear();
+    }
+
     // `name` ka schema, `txn` ke snapshot se; JSON decode sirf bytes badalne par.
     pub(crate) fn schema(&self, txn: &Txn, name: &str) -> Result<Option<TableSchema>> {
         let Some(bytes) = txn.get(&catalog_key(name))? else {

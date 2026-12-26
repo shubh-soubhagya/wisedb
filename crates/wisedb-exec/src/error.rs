@@ -116,10 +116,12 @@ impl ExecError {
         use wisedb_txn::TxnError;
         fn txn(e: &TxnError) -> ErrKind {
             match e {
+                // `Replaced` (Day 68): Raft snapshot ne data badal diya, naye data par dobara chalao.
                 // Day 42: deadlock victim / lock wait timeout / locked row badal gayi: sab "dobara try karo".
                 TxnError::Conflict
                 | TxnError::Deadlock
                 | TxnError::LockTimeout
+                | TxnError::Replaced
                 | TxnError::LockedConflict { .. } => ErrKind::Conflict,
                 TxnError::ReservedKey => ErrKind::Invalid,
                 TxnError::DeadlineExceeded => ErrKind::Timeout,
@@ -191,9 +193,17 @@ impl ExecError {
         use wisedb_txn::TxnError;
         match self {
             // Storage (IO/corruption) ya conflict: dono node-local.
-            Self::Txn(TxnError::Storage(_) | TxnError::Conflict | TxnError::Poisoned(_))
+            Self::Txn(
+                TxnError::Storage(_)
+                | TxnError::Conflict
+                | TxnError::Replaced
+                | TxnError::Poisoned(_),
+            )
             | Self::Model(ModelError::Txn(
-                TxnError::Storage(_) | TxnError::Conflict | TxnError::Poisoned(_),
+                TxnError::Storage(_)
+                | TxnError::Conflict
+                | TxnError::Replaced
+                | TxnError::Poisoned(_),
             )) => true,
             _ => false,
         }

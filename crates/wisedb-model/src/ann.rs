@@ -626,6 +626,10 @@ impl ModelDb {
     pub fn drop_ann_indexes(&self) {
         self.indexer.clear();
     }
+
+    pub(crate) fn indexer(&self) -> &Indexer {
+        &self.indexer
+    }
 }
 
 // Meta key: poore data ka epoch (dekho `restore_data_expiring`).

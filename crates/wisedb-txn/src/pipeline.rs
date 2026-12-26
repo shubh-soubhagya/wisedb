@@ -56,6 +56,12 @@ impl Prefix {
         &self.slots[(ts % self.window()) as usize]
     }
 
+    /// Seedha `to` tak poora maano (poora data badla, Day 68). Shart: koi commit in-flight nahi. Peeche kabhi nahi jaata,
+    /// isliye ring mein bachi purani ts aage kisi se match nahi karti.
+    pub(crate) fn jump(&self, to: u64) {
+        self.upto.fetch_max(to, Ordering::SeqCst);
+    }
+
     /// `ts` poora hua. Shart: `ts <= upto + window` (allot karte waqt pakki hoti hai).
     pub(crate) fn mark(&self, ts: u64) {
         // SeqCst zaroori: do threads ts n aur n+1 mark karein to kam se kam ek ko dono dikhein, warna n+1 atak jaata.
