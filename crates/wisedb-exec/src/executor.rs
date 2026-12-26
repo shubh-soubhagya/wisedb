@@ -12,10 +12,11 @@ use std::sync::Arc;
 use serde_json::Value;
 use wisedb_lang::{Expr, IndexKind, KeySpec, Op, OrderKey, PathAssign, Projection, ReadCheck};
 use wisedb_model::{
-    prefilter_threshold, CheckedOptions, ColType, ColumnDef, ConflictMode, DataModel, Datum,
-    Filter, FilterEstimate, HnswSettings, HybridOptions, HybridResult, HybridStrategy, IndexDef,
-    JsonPath, MergeKind, Metric, ModelDb, ModelTxn, PathSeg, TableSchema, VectorColDef,
-    LIST_KEY_US, MAX_JSON_DEPTH, SCAN_ROW_US,
+    default_nlist, prefilter_threshold, prefilter_threshold_ivf, CheckedOptions, ColType,
+    ColumnDef, ConflictMode, DataModel, Datum, Filter, FilterEstimate, HnswSettings, HybridOptions,
+    HybridResult, HybridStrategy, IndexDef, IvfSettings, JsonPath, MergeKind, Metric, ModelDb,
+    ModelTxn, PathSeg, TableSchema, VectorColDef, DEFAULT_NPROBE, LIST_KEY_US, MAX_JSON_DEPTH,
+    SCAN_ROW_US,
 };
 use wisedb_storage::{Component, MemoryAccountant, MemoryUsage, Reservation, Ts, WorkMem};
 
@@ -28,6 +29,20 @@ use crate::session::{ExecLimits, QueryResult, Session};
 
 /// Jab index par `ef` nahi diya: search ka default beam.
 const DEFAULT_EF: usize = 64;
+
+// DDL ka recall target; `fixed` = saath mein haath se di gayi search ki gehraai.
+fn recall_target(recall: Option<usize>, fixed: Option<&str>) -> Result<Option<u8>> {
+    match (recall, fixed) {
+        (None, _) => Ok(None),
+        (Some(1..=100), Some(fixed)) => Err(ExecError::BadValue(format!(
+            "recall target aur {fixed} ek saath nahi"
+        ))),
+        (Some(p @ 1..=100), None) => Ok(Some(p as u8)),
+        (Some(p), _) => Err(ExecError::BadValue(format!(
+            "recall target 1..=100 percent, {p} mila"
+        ))),
+    }
+}
 
 /// Ops chalane wala. Stateless: sab halat `Session` aur database mein hai, to ek executor kai sessions ke liye chalta hai.
 pub struct Executor {
@@ -642,26 +657,26 @@ impl Executor {
                                 })?)
                             }
                         };
-                        let recall = match recall {
-                            None => None,
-                            Some(p @ 1..=100) if ef.is_none() => Some(p as u8),
-                            Some(1..=100) => {
-                                return Err(ExecError::BadValue(
-                                    "recall target aur ef ek saath nahi".into(),
-                                ))
-                            }
-                            Some(p) => {
-                                return Err(ExecError::BadValue(format!(
-                                    "recall target 1..=100 percent, {p} mila"
-                                )))
-                            }
-                        };
                         let settings = HnswSettings {
                             m,
                             ef,
-                            recall,
+                            recall: recall_target(recall, ef.map(|_| "ef"))?,
                             quantization,
                             partition,
+                            ivf: None,
+                        };
+                        txn.enable_ann(&table, &col, settings)?;
+                    }
+                    IndexKind::Ivf {
+                        nlist,
+                        nprobe,
+                        recall,
+                    } => {
+                        self.table(txn, &table)?;
+                        let settings = HnswSettings {
+                            recall: recall_target(recall, nprobe.map(|_| "nprobe"))?,
+                            ivf: Some(IvfSettings { nlist, nprobe }),
+                            ..HnswSettings::default()
                         };
                         txn.enable_ann(&table, &col, settings)?;
                     }
@@ -1417,13 +1432,16 @@ impl Executor {
             .iter()
             .find(|v| v.col == ci)
             .ok_or_else(|| ExecError::BadValue(format!("`{col}` vector column nahi")))?;
-        // Recall target ho to graph ka auto-tuned `ef`, warna DDL wala / default.
+        // Recall target ho to index ka auto-tuned `ef` (IVF: `nprobe`), warna DDL wala / default.
         let ef = match vc.hnsw {
             Some(h) if h.recall.is_some() => txn.tuned_ef(schema, col, k)?,
-            Some(h) => h.ef,
+            Some(h) => h.ivf.map_or(h.ef, |ivf| ivf.nprobe),
             None => None,
         }
-        .unwrap_or(DEFAULT_EF);
+        .unwrap_or(match vc.ivf() {
+            Some(_) => DEFAULT_NPROBE,
+            None => DEFAULT_EF,
+        });
         let cols = schema.columns.iter().map(|c| c.name.clone()).collect();
         let mut used = None;
         let rows: Vec<(Vec<Datum>, f32)> = match filter {
@@ -1478,6 +1496,8 @@ impl Executor {
         let in_graph = self.db.ann_len(vc.index_id).map(|n| n as u64);
         // Khaali table par bane stats se kuch pata nahi chalta.
         let stats = self.db.table_stats(schema).filter(|s| s.rows > 0);
+        // IVF index ki lists (DDL se, warna rows se).
+        let lists = |ivf: IvfSettings, rows: u64| ivf.nlist.unwrap_or(default_nlist(rows as usize));
         if let Some(hnsw) = vc.hnsw {
             // Anjaan column jaisi galti yahin pakdi jaati hai, chahe koi row padhi jaaye ya nahi.
             let source = self.plan_select(schema, Some(f), &[], None)?;
@@ -1505,7 +1525,11 @@ impl Executor {
                         partition,
                         list_us,
                     };
-                    match (known.choose(k, ef, hnsw.quantization), partition) {
+                    let chosen = match hnsw.ivf {
+                        Some(ivf) => known.choose_ivf(k, ef, lists(ivf, rows as u64)),
+                        None => known.choose(k, ef, hnsw.quantization),
+                    };
+                    match (chosen, partition) {
                         (HybridStrategy::Partition, Some(p)) => {
                             (HybridStrategy::Partition, (share / p).min(1.0))
                         }
@@ -1544,7 +1568,10 @@ impl Executor {
                 HybridStrategy::PreFilter
             },
             prefilter_threshold: match in_graph.or(stats.map(|s| s.rows)) {
-                Some(rows) => prefilter_threshold(rows, ef),
+                Some(rows) => match vc.ivf() {
+                    Some(ivf) => prefilter_threshold_ivf(rows, k, ef, lists(ivf, rows)),
+                    None => prefilter_threshold(rows, ef),
+                },
                 None => HybridOptions::default().prefilter_threshold,
             },
         };

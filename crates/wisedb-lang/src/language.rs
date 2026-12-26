@@ -237,6 +237,8 @@ impl OpKind {
                 ("recall", Int, false),
                 ("quantization", SlotKind::Quantization, false),
                 ("partition", Ident, false),
+                ("nlist", Int, false),
+                ("nprobe", Int, false),
             ],
             Self::Insert => &[
                 ("table", Ident, true),
@@ -301,6 +303,8 @@ pub struct Command {
     pub model: DataModel,
     /// `CreateIndex` ki kism: true = Hnsw.
     pub hnsw: bool,
+    /// `CreateIndex` IVF vector index hai (`index = "ivf"`).
+    pub ivf: bool,
     /// `CreateIndex` unique hai (`index = "unique"`).
     pub unique: bool,
     /// `CreateIndex` inverted (JSON) index hai (`index = "inverted"`).
@@ -716,8 +720,9 @@ impl Language {
             }
             let unique = rc.index.as_deref() == Some("unique");
             let inverted = rc.index.as_deref() == Some("inverted");
+            let ivf = rc.index.as_deref() == Some("ivf");
             let hnsw = match rc.index.as_deref() {
-                None | Some("secondary" | "unique" | "inverted") => false,
+                None | Some("secondary" | "unique" | "inverted" | "ivf") => false,
                 Some("hnsw") => true,
                 Some(x) => return Err(invalid(format!("command `{name}`: anjaana index `{x}`"))),
             };
@@ -726,19 +731,21 @@ impl Language {
                     "command `{name}`: `index` sirf CreateIndex par"
                 )));
             }
-            if !hnsw
-                && present
-                    .iter()
+            // Vector index ke options: kaunsa kis kism par.
+            for (n, _, _) in &present {
+                let (allowed, on) = match n.as_str() {
+                    "m" | "ef" => (hnsw, "\"hnsw\""),
                     // `partition` naam ka slot wide-column `CreateTable` mein bhi hai
-                    .any(|(n, _, _)| match n.as_str() {
-                        "m" | "ef" | "recall" => true,
-                        "partition" => kind == OpKind::CreateIndex,
-                        _ => false,
-                    })
-            {
-                return Err(invalid(format!(
-                    "command `{name}`: `m`/`ef`/`recall`/`partition` sirf index = \"hnsw\" par"
-                )));
+                    "partition" => (hnsw || kind != OpKind::CreateIndex, "\"hnsw\""),
+                    "nlist" | "nprobe" => (ivf, "\"ivf\""),
+                    "recall" => (hnsw || ivf, "\"hnsw\" / \"ivf\""),
+                    _ => (true, ""),
+                };
+                if !allowed {
+                    return Err(invalid(format!(
+                        "command `{name}`: slot `{n}` sirf index = {on} par"
+                    )));
+                }
             }
             if !inverted && present.iter().any(|(n, _, _)| n == "path") {
                 return Err(invalid(format!(
@@ -759,9 +766,9 @@ impl Language {
                         "command `{name}`: zaroori slot `col` ya `cols` (dono nahi) chahiye"
                     )));
                 }
-                if hnsw && any("cols") {
+                if (hnsw || ivf) && any("cols") {
                     return Err(invalid(format!(
-                        "command `{name}`: hnsw index ek hi `col` leta hai"
+                        "command `{name}`: vector index ek hi `col` leta hai"
                     )));
                 }
             }
@@ -918,6 +925,7 @@ impl Language {
                 nodes,
                 model,
                 hnsw,
+                ivf,
                 unique,
                 inverted,
                 levels,

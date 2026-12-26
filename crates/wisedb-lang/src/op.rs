@@ -63,6 +63,16 @@ pub enum IndexKind {
         /// Relational: `column[.andar ka path]`. Document: field path; `None` = saare paths.
         path: Option<JsonPath>,
     },
+    // Day 64 (aakhir mein, wahi wajah).
+    /// Vector (IVF) index.
+    Ivf {
+        /// Kitni lists (`None` = rows ki ginti se).
+        nlist: Option<usize>,
+        /// Search kitni lists dekhe (`None` = default, ya recall target se).
+        nprobe: Option<usize>,
+        /// Recall target percent (`None` = auto-tune band).
+        recall: Option<usize>,
+    },
 }
 
 /// Kaun se columns laane hain.

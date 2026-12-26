@@ -1092,6 +1092,12 @@ impl Language {
                             _ => None,
                         },
                     }
+                } else if cmd.ivf {
+                    IndexKind::Ivf {
+                        nlist: uint(c, "nlist")?,
+                        nprobe: uint(c, "nprobe")?,
+                        recall: uint(c, "recall")?,
+                    }
                 } else if first_desc || cmd.unique || !more.is_empty() {
                     IndexKind::Ordered {
                         first_desc,

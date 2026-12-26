@@ -184,6 +184,43 @@ fn every_op_type_parses() {
             ..
         }
     ));
+    // Day 64: IVF index. Options kisi bhi kami ke saath, par HNSW wale nahi.
+    let ivf = |text: &str| match l.parse(text).unwrap() {
+        Op::CreateIndex { col, kind, .. } => (col, kind),
+        op => panic!("{op:?}"),
+    };
+    let kind = |nlist, nprobe, recall| IndexKind::Ivf {
+        nlist,
+        nprobe,
+        recall,
+    };
+    for (text, want) in [
+        ("kw_make kw_ann docs.emb kw_lists", kind(None, None, None)),
+        (
+            "kw_make kw_ann docs.emb kw_lists kw_count 400 kw_probe 12",
+            kind(Some(400), Some(12), None),
+        ),
+        (
+            "kw_make kw_ann docs.emb kw_lists kw_recall 95",
+            kind(None, None, Some(95)),
+        ),
+    ] {
+        let (col, got) = ivf(text);
+        assert_eq!((col.as_str(), &got), ("emb", &want), "{text}");
+        let json = serde_json::to_string(&got).unwrap();
+        assert_eq!(serde_json::from_str::<IndexKind>(&json).unwrap(), got);
+    }
+    for bad in [
+        "kw_make kw_ann docs.emb kw_lists kw_m 8",
+        "kw_make kw_ann docs.emb kw_count 8",
+        "kw_make kw_ann docs.emb kw_lists kw_split_by team",
+    ] {
+        assert!(l.parse(bad).is_err(), "{bad}");
+    }
+    // Day 63 tak ke Raft entry ke bytes.
+    let old = r#"{"Hnsw":{"m":8,"ef":50,"recall":95,"partition":"team"}}"#;
+    let old: IndexKind = serde_json::from_str(old).unwrap();
+    assert!(matches!(old, IndexKind::Hnsw { m: Some(8), .. }));
     // Insert: do rows, mixed literals.
     assert_eq!(
         l.parse("kw_put users ( id, name, ok ) kw_rows ( 1, 'a b', kw_yes ), ( -2, \"c\\\"d\", kw_nil )").unwrap(),

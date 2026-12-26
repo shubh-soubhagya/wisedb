@@ -114,6 +114,12 @@ index = "hnsw"
 pattern = "{{KW_CREATE_VECTOR_INDEX}} <table:ident> . <col:ident> [ {{KW_M}} <m:int> ] [ {{KW_EF}} <ef:int> ] [ {{KW_RECALL}} <recall:int> ] [ {{KW_QUANT}} <quantization:quantization> ] [ {{KW_PARTITION_BY}} <partition:ident> ]"
 quantizers = { none = "{{KW_QUANT_NONE}}", sq8 = "{{KW_SQ8}}", pq = "{{KW_PQ}}", binary = "{{KW_BINARY}}" }
 
+# Day 64: IVF vector index (bulk load, kam memory, jaldi build). Kaunsa kab: docs/decisions/0059.
+[commands.create_ivf_index]
+op = "CreateIndex"
+index = "ivf"
+pattern = "{{KW_CREATE_VECTOR_INDEX}} <table:ident> . <col:ident> {{KW_IVF}} [ {{KW_NLIST}} <nlist:int> ] [ {{KW_NPROBE}} <nprobe:int> ] [ {{KW_RECALL}} <recall:int> ]"
+
 [commands.insert]
 op = "Insert"
 pattern = "{{KW_INSERT}} <table:ident> ( <cols:ident_list> ) {{KW_VALUES}} <rows:row_list> [ {{KW_TTL}} <ttl:int> ]"

@@ -325,6 +325,63 @@ fn hybrid_strategy_follows_selectivity() {
     }
 }
 
+// Day 64: IVF index DDL se: bina filter, filter ke saath (har planner raasta), stats se pehle aur baad. `kw_probe` saari
+// lists ho to jawab bina index wali table jaisa hi.
+#[test]
+fn an_ivf_index_answers_like_an_exact_search() {
+    let env = Env::new(&[
+        "kw_make kw_tbl v (id t_int, n t_int, c t_int, e t_vec(4)) kw_key (id)",
+        "kw_make kw_idx v . c",
+        "kw_make kw_tbl w (id t_int, n t_int, c t_int, e t_vec(4)) kw_key (id)",
+    ]);
+    for table in ["v", "w"] {
+        env.fill(&format!("kw_put {table} (id, n, c, e)"), 3000, |i| {
+            format!("({i}, {i}, {}, {})", i64::from(i % 300 == 0), point(i))
+        });
+    }
+    let ask = |table: &str, cond: &str| {
+        let cond = if cond.is_empty() {
+            String::new()
+        } else {
+            format!("kw_when {cond}")
+        };
+        format!("kw_near 5 kw_in {table} . e kw_to [50, 50, 50, 50] {cond}")
+    };
+    let check = |plans: &[(&str, &str)]| {
+        for (cond, plan) in plans {
+            let (got, want) = (near(&env, &ask("v", cond)), near(&env, &ask("w", cond)));
+            assert_eq!(got, want, "{cond}");
+            let (used, _, _) = env.explain(&ask("v", cond));
+            assert!(used.starts_with(plan), "{cond}: {used}");
+        }
+    };
+    env.auto("kw_make kw_ann v . e kw_lists kw_count 30 kw_probe 30");
+    let conds = ["", "n < 1200", "n < 3", "c == 0", "c == 1", "n > 5000"];
+    check(&conds.map(|c| (c, "Nearest")));
+    env.auto("kw_analyze v");
+    check(&conds.map(|c| (c, "Nearest")));
+    check(&[
+        ("c == 0", "Nearest[PostFilter]"),
+        ("c == 1", "Nearest[PreFilter]"),
+    ]);
+    // Recall target: `nprobe` khud chuna jaata hai, aur default bhi theek chalta hai.
+    for ddl in ["kw_recall 100", "kw_count 30", ""] {
+        env.auto(&format!("kw_make kw_ann v . e kw_lists {ddl}"));
+        assert_eq!(near(&env, &ask("v", "")).len(), 5);
+        assert_eq!(near(&env, &ask("v", "c == 1")).len(), 5);
+    }
+    let mut s = Session::new();
+    for bad in [
+        "kw_count 0",
+        "kw_probe 0",
+        "kw_recall 101",
+        "kw_probe 3 kw_recall 90",
+    ] {
+        let ddl = format!("kw_make kw_ann v . e kw_lists {bad}");
+        assert!(env.run(&mut s, &ddl).is_err(), "{bad}");
+    }
+}
+
 #[test]
 fn a_partitioned_vector_index_is_used_for_its_column() {
     let env = Env::new(&[
