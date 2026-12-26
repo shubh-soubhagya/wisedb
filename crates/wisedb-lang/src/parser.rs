@@ -1087,6 +1087,10 @@ impl Language {
                             Some(Value::Quantization(q)) => q,
                             _ => Quantization::None,
                         },
+                        partition: match c.remove("partition") {
+                            Some(Value::Ident(name)) => Some(name),
+                            _ => None,
+                        },
                     }
                 } else if first_desc || cmd.unique || !more.is_empty() {
                     IndexKind::Ordered {

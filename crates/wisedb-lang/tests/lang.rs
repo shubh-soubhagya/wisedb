@@ -111,6 +111,7 @@ fn every_op_type_parses() {
                 ef: Some(200),
                 recall: None,
                 quantization: Quantization::None,
+                partition: None,
             }
         }
     );
@@ -123,6 +124,7 @@ fn every_op_type_parses() {
                 ef: None,
                 recall: Some(95),
                 quantization: Quantization::None,
+                partition: None,
             },
             ..
         }
@@ -159,6 +161,7 @@ fn every_op_type_parses() {
                 ef: None,
                 recall: None,
                 quantization: Quantization::None,
+                partition: None,
             },
             ..
         }
