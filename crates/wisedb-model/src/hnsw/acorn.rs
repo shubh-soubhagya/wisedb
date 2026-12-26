@@ -12,6 +12,8 @@ use crate::error::Result;
 // Aam raasta kitna aage tak: ummeed ka itna guna, aur chhote `ef` par kam se kam itne nodes.
 const PATIENCE: f64 = 4.0;
 const PATIENCE_BASE: u64 = 256;
+// Door wale nateejon ka raasta mushkil hota hai: wahi `ef` par recall bahut girti hai (SIFT 300k: 0.70, 4 guna par 0.92).
+const FAR_BEAM: usize = 4;
 
 impl Hnsw {
     /// Filter wali search jo apna raasta khud badalti hai. Pehle aam raasta ([`Self::search`]); `share` = kitne hisse
@@ -34,6 +36,7 @@ impl Hnsw {
         if let Some(hits) = self.search_limited(query, k, ef, Some(filter), limit, st)? {
             return Ok((hits, false));
         }
+        let ef = ef.max(k).saturating_mul(FAR_BEAM);
         let hits = self.search_acorn(query, k, ef, filter, seeds, true, st)?;
         Ok((hits, true))
     }

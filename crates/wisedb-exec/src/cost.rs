@@ -19,11 +19,11 @@ const ENTRY: f64 = 0.005;
 // Ek scan kholna.
 const SEEK: f64 = 0.05;
 // Jis column ke stats nahi: `==` aur range ka andaaza.
-const DEFAULT_EQ: f64 = 0.1;
+pub(crate) const DEFAULT_EQ: f64 = 0.1;
 const DEFAULT_RANGE: f64 = 0.33;
 
 // Column `col` par `== value` wali rows ka hissa.
-fn eq_fraction(stats: &TableStats, col: usize, value: &Datum) -> f64 {
+pub(crate) fn eq_fraction(stats: &TableStats, col: usize, value: &Datum) -> f64 {
     stats
         .columns
         .get(&col)
@@ -204,4 +204,13 @@ pub(crate) fn cost(
         0.0
     };
     fixed + variable * part + sort
+}
+
+/// `plan` se matching rows nikaalne ka kharch, poori table ke scan ke hisse mein (1 = utna hi). `share` = matching hissa.
+pub(crate) fn scan_share(schema: &TableSchema, stats: &TableStats, plan: &Plan, share: f64) -> f64 {
+    let shape = (stats.rows as f64 * share, false, false, None);
+    if plan.is_point() {
+        return 1.0 / stats.rows.max(1) as f64;
+    }
+    cost(schema, stats, plan, shape) / cost(schema, stats, &Plan::Full, shape)
 }

@@ -153,6 +153,24 @@ fn every_op_type_parses() {
         assert_eq!(&serde_json::from_str::<IndexKind>(&json).unwrap(), kind);
     }
     assert!(l.parse("kw_make kw_ann docs.emb kw_quant 8").is_err());
+    // Day 63: partition column. Na diya ho to field likha hi nahi jaata (purane Raft entries jaisa).
+    let op = l.parse("kw_make kw_ann docs.emb kw_ef 40 kw_split_by team");
+    let Op::CreateIndex { kind, .. } = op.unwrap() else {
+        panic!("CreateIndex chahiye");
+    };
+    let IndexKind::Hnsw { partition, .. } = &kind else {
+        panic!("{kind:?}");
+    };
+    assert_eq!(partition.as_deref(), Some("team"));
+    let json = serde_json::to_string(&kind).unwrap();
+    assert_eq!(serde_json::from_str::<IndexKind>(&json).unwrap(), kind);
+    let Op::CreateIndex { kind, .. } = l.parse("kw_make kw_ann docs.emb").unwrap() else {
+        panic!("CreateIndex chahiye");
+    };
+    let json = serde_json::to_string(&kind).unwrap();
+    assert!(!json.contains("partition"));
+    assert_eq!(serde_json::from_str::<IndexKind>(&json).unwrap(), kind);
+    assert!(l.parse("kw_make kw_ann docs.emb kw_split_by 8").is_err());
     assert!(matches!(
         l.parse("kw_make kw_ann docs.emb").unwrap(),
         Op::CreateIndex {

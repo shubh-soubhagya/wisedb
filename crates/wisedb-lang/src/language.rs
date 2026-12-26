@@ -729,7 +729,12 @@ impl Language {
             if !hnsw
                 && present
                     .iter()
-                    .any(|(n, _, _)| matches!(n.as_str(), "m" | "ef" | "recall" | "partition"))
+                    // `partition` naam ka slot wide-column `CreateTable` mein bhi hai
+                    .any(|(n, _, _)| match n.as_str() {
+                        "m" | "ef" | "recall" => true,
+                        "partition" => kind == OpKind::CreateIndex,
+                        _ => false,
+                    })
             {
                 return Err(invalid(format!(
                     "command `{name}`: `m`/`ef`/`recall`/`partition` sirf index = \"hnsw\" par"
