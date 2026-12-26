@@ -627,8 +627,19 @@ impl Executor {
                         ef,
                         recall,
                         quantization,
+                        partition,
                     } => {
-                        self.table(txn, &table)?;
+                        let schema = self.table(txn, &table)?;
+                        let partition = match partition {
+                            None => None,
+                            Some(name) => {
+                                let at = schema.columns.iter().position(|c| c.name == name);
+                                Some(at.ok_or_else(|| ExecError::NoSuchColumn {
+                                    table: table.clone(),
+                                    column: name,
+                                })?)
+                            }
+                        };
                         let recall = match recall {
                             None => None,
                             Some(p @ 1..=100) if ef.is_none() => Some(p as u8),
@@ -648,6 +659,7 @@ impl Executor {
                             ef,
                             recall,
                             quantization,
+                            partition,
                         };
                         txn.enable_ann(&table, &col, settings)?;
                     }

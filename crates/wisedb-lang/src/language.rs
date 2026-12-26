@@ -236,6 +236,7 @@ impl OpKind {
                 ("ef", Int, false),
                 ("recall", Int, false),
                 ("quantization", SlotKind::Quantization, false),
+                ("partition", Ident, false),
             ],
             Self::Insert => &[
                 ("table", Ident, true),
@@ -728,10 +729,10 @@ impl Language {
             if !hnsw
                 && present
                     .iter()
-                    .any(|(n, _, _)| n == "m" || n == "ef" || n == "recall")
+                    .any(|(n, _, _)| matches!(n.as_str(), "m" | "ef" | "recall" | "partition"))
             {
                 return Err(invalid(format!(
-                    "command `{name}`: `m`/`ef`/`recall` sirf index = \"hnsw\" par"
+                    "command `{name}`: `m`/`ef`/`recall`/`partition` sirf index = \"hnsw\" par"
                 )));
             }
             if !inverted && present.iter().any(|(n, _, _)| n == "path") {

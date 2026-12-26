@@ -53,6 +53,9 @@ pub enum IndexKind {
         /// Day 62: vectors ka compressed roop (nahi diya = f32). Purane Raft entries mein field nahi.
         #[serde(default, skip_serializing_if = "Quantization::is_none")]
         quantization: Quantization,
+        /// Day 63: is column ki har value ke vectors ka alag graph. Purane Raft entries mein field nahi = `None`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        partition: Option<String>,
     },
     // Day 55 (aakhir mein: purane Raft log entries ka encoding na badle).
     /// JSON ke andar ki values par inverted index. `Op::CreateIndex.col` khaali rehta hai.
