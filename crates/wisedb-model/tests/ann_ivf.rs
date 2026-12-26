@@ -606,11 +606,20 @@ fn searches_and_writes_during_a_retrain_stay_correct() {
         }
         Ok(())
     })));
+    // Koi bhi thread panic ho to baaki ruk jaayein, warna fail hone ki jagah test atak jaata.
+    struct Stop<'a>(&'a AtomicBool);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
     let (stop, searched) = (AtomicBool::new(false), AtomicUsize::new(0));
     std::thread::scope(|scope| {
+        let _stop = Stop(&stop);
         for r in 0..3u64 {
             let (db, s, stop, searched) = (&db, &s, &stop, &searched);
             scope.spawn(move || {
+                let _stop = Stop(stop);
                 let mut n = r;
                 while !stop.load(Ordering::Relaxed) {
                     let (t, q) = (db.begin(), vector(3_000_000 + n));
@@ -637,7 +646,6 @@ fn searches_and_writes_during_a_retrain_stay_correct() {
         until("swap ke baad ki search", || {
             searched.load(Ordering::Relaxed) > seen + 5
         });
-        stop.store(true, Ordering::Relaxed);
     });
     db.wait_ann_indexed();
     assert_exact(&db.begin(), &s, "retrain ke baad");
@@ -806,4 +814,23 @@ fn settings_are_checked_and_saved() {
         let err = t.enable_ann("docs", "emb", bad);
         assert!(matches!(err, Err(ModelError::InvalidSchema(_))), "{why}");
     }
+}
+
+// Barabar doori par chhoti pk pehle, brute force ki tarah; node ids yahan pk ke ulte kram mein bante hain.
+#[test]
+fn equal_distances_are_ordered_by_key_not_by_insert_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let s = create(&db, Metric::L2, ivf(4));
+    insert(&db, &s, 100..400);
+    ready(&db, &s);
+    for i in (0..30).rev() {
+        put(&db, &s, [(i, far(20.0))]);
+    }
+    db.wait_ann_indexed();
+    assert_eq!(db.ann_stats().delta, 0);
+    let t = db.begin();
+    let got = ann(&t, &s, &far(20.0), 5, ALL);
+    assert_eq!(got.iter().map(|h| h.0).collect::<Vec<_>>(), [0, 1, 2, 3, 4]);
+    assert_eq!(got, exact(&t, &s, &far(20.0), 5));
 }

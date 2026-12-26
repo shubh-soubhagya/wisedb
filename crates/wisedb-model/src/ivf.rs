@@ -35,8 +35,8 @@ use upkeep::Drift;
 pub use upkeep::IvfMetrics;
 pub(crate) use upkeep::Rework;
 
-/// `nprobe` na diya ho to.
-pub const DEFAULT_NPROBE: usize = 16;
+/// `nprobe` na diya ho to: 1M SIFT par recall@10 ~0.97, HNSW ke default (`ef` 64) jitni.
+pub const DEFAULT_NPROBE: usize = 64;
 // Isse kam vectors par (khud `nlist` na bataya ho to) ek hi list: poora scan waise bhi microseconds ka hai.
 const ONE_LIST_BELOW: usize = 1_000;
 // Training sample kam se kam itna, ya har centroid par itne vectors.

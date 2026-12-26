@@ -11,6 +11,8 @@ use crate::ivf::{Ivf, IvfParams, PlannedAppend};
 use crate::schema::VectorColDef;
 
 /// Index ka andar wala hissa: vectors `u64` node ids par.
+// Ek index ka ek hi `Engine` hota hai: size ka farq maayne nahi rakhta, `Box` ka ek aur pointer HNSW ko dheema karta.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 pub(crate) enum Engine {
     Hnsw(Hnsw),
