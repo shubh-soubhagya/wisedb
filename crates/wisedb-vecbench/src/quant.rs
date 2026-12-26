@@ -87,10 +87,10 @@ impl VectorIndex for Reranked {
     }
 }
 
-// Cosine: har row unit length (zero vector waisa hi).
-fn unit(m: &Matrix) -> Matrix {
-    let mut out = m.clone();
-    for row in out.data.chunks_mut(m.dim.max(1)) {
+/// Cosine: har row unit length (zero vector waisa hi).
+pub fn unit(mut out: Matrix) -> Matrix {
+    let dim = out.dim.max(1);
+    for row in out.data.chunks_mut(dim) {
         let norm = row.iter().map(|x| x * x).sum::<f32>().sqrt();
         if norm > 0.0 {
             row.iter_mut().for_each(|x| *x /= norm);
@@ -116,7 +116,7 @@ pub fn sweep(
         .map(|c| parse_codec(c, base.dim).ok_or_else(|| other(format!("codec? {c}"))))
         .collect::<io::Result<_>>()?;
     let (base, queries) = if cfg.metric == Metric::Cosine {
-        (unit(base), unit(queries))
+        (unit(base.clone()), unit(queries.clone()))
     } else {
         (base.clone(), queries.clone())
     };

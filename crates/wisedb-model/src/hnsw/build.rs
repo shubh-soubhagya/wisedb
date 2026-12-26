@@ -13,6 +13,8 @@ use crate::error::{ModelError, Result};
 // Shuru ke itne nodes ek hi thread jodta hai: khaali graph mein saare threads ek doosre ko na dekh paayein to graph
 // tukdon mein bant sakta hai.
 const SEQUENTIAL_HEAD: usize = 512;
+// Isse chhota group poora ek hi thread jodta hai.
+const PARALLEL_GROUP: usize = 10_000;
 
 // Poisoned lock se na ghabrao: list har step par valid rehti hai.
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -54,7 +56,7 @@ impl Hnsw {
         }
         let first = self.ids.len();
         for (id, v) in items {
-            self.push_node(id, &v)?; // har vector jodte hi chhoot jaata hai: do copy saath nahi rehtin
+            self.push_node(id, &v, 0)?; // har vector jodte hi chhoot jaata hai: do copy saath nahi rehtin
         }
         self.link_probed(first, threads, &AtomicBool::new(false), probe);
         Ok(())
@@ -62,14 +64,14 @@ impl Hnsw {
 
     /// Node jodo par graph mein link **mat** karo (search ko abhi nahi dikhega). Saare jodne ke baad
     /// [`Self::link_from`]. Isse bada load bina saare vectors ki doosri copy rakhe ho jaata hai.
-    pub(crate) fn push_unlinked(&mut self, id: u64, vector: &[f32]) -> Result<()> {
+    pub(crate) fn push_unlinked(&mut self, id: u64, vector: &[f32], group: u32) -> Result<()> {
         self.check_vec(vector)?;
         if self.codes.is_some() {
             return Err(ModelError::InvalidSchema(
                 "bulk load quantize se pehle hona chahiye".into(),
             ));
         }
-        self.push_node(id, vector)
+        self.push_node(id, vector, group)
     }
 
     /// Node `first` se aage ke saare nodes ko graph mein jodo. `stop` par beech mein ruk kar `false`: tab ye graph
@@ -97,8 +99,9 @@ impl Hnsw {
                 }
                 let q = self.stored_query(i);
                 let level = self.links.level(i);
-                let plan = with_scratch(pooled, |sc| self.plan_links(i, level, &q, sc));
-                self.install_links(i, level, plan);
+                let group = self.group_of(i);
+                let plan = with_scratch(pooled, |sc| self.plan_links(i, group, level, &q, sc));
+                self.install_links(i, group, level, plan);
             }
             return true;
         }
@@ -112,36 +115,67 @@ impl Hnsw {
                 })
                 .collect(),
         );
-        // Khaali graph: pehla naya node entry.
-        let start = self
-            .entry
-            .unwrap_or((first as u32, self.links.level(first as u32)));
-        let entry = Mutex::new(start);
-        let head = end.min(first + SEQUENTIAL_HEAD);
         let graph = &*self; // threads ko sirf padhne wala borrow
-        with_scratch(pooled, |sc| {
-            for i in first..head {
+                            // Khaali graph (ya group): pehla naya node entry.
+        let start = |nodes: &[u32]| {
+            let (n, group) = (nodes[0], graph.group_of(nodes[0]));
+            Mutex::new(graph.entry_of(group).unwrap_or((n, graph.links.level(n))))
+        };
+        let connect = |nodes: &[u32], entry: &Mutex<(u32, usize)>, sc: &mut Scratch| {
+            for &i in nodes {
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
-                graph.connect_locked(i as u32, &locked, &entry, sc, probe);
+                graph.connect_locked(i, &locked, entry, sc, probe);
             }
-        });
-        let next = AtomicUsize::new(head);
-        std::thread::scope(|s| {
-            for _ in 0..threads {
-                s.spawn(|| {
-                    with_scratch(pooled, |sc| loop {
-                        let i = next.fetch_add(1, Ordering::Relaxed);
-                        if i >= end || stop.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        graph.connect_locked(i as u32, &locked, &entry, sc, probe);
+        };
+        let batches = self.batches(first as u32);
+        let entries: Vec<Mutex<(u32, usize)>> = batches.iter().map(|b| start(b)).collect();
+        // Chhote groups: har ek poora ek hi thread par, threads groups baant lete hain.
+        let small = |b: &Vec<u32>| graph.is_grouped() && b.len() < PARALLEL_GROUP;
+        let next = AtomicUsize::new(0);
+        if batches.iter().any(small) {
+            std::thread::scope(|s| {
+                for _ in 0..threads {
+                    s.spawn(|| {
+                        with_scratch(pooled, |sc| loop {
+                            let i = next.fetch_add(1, Ordering::Relaxed);
+                            match batches.get(i) {
+                                Some(b) if small(b) => connect(b, &entries[i], sc),
+                                Some(_) => {}
+                                None => break,
+                            }
+                        });
                     });
-                });
-            }
-        });
-        self.entry = Some(entry.into_inner().unwrap_or_else(PoisonError::into_inner));
+                }
+            });
+        }
+        // Bade (aur bina groups wala poora graph): ek-ek karke, har ek par saare threads.
+        for (nodes, entry) in batches.iter().zip(&entries).filter(|(b, _)| !small(b)) {
+            let (head, rest) = nodes.split_at(nodes.len().min(SEQUENTIAL_HEAD));
+            with_scratch(pooled, |sc| connect(head, entry, sc));
+            let next = AtomicUsize::new(0);
+            std::thread::scope(|s| {
+                for _ in 0..threads {
+                    s.spawn(|| {
+                        with_scratch(pooled, |sc| loop {
+                            let i = next.fetch_add(1, Ordering::Relaxed);
+                            match rest.get(i..=i) {
+                                Some(one) if !stop.load(Ordering::Relaxed) => {
+                                    connect(one, entry, sc)
+                                }
+                                _ => break,
+                            }
+                        });
+                    });
+                }
+            });
+        }
+        for (nodes, entry) in batches.iter().zip(entries) {
+            let group = self.group_of(nodes[0]);
+            let entry = entry.into_inner().unwrap_or_else(PoisonError::into_inner);
+            self.set_entry(group, entry);
+        }
         // Lists ko asli layout mein wapas.
         for (n, lists) in locked.0.into_iter().enumerate() {
             let lists = lists.into_inner().unwrap_or_else(PoisonError::into_inner);
@@ -186,7 +220,18 @@ impl Hnsw {
         let mut plan = Vec::with_capacity(level.min(top) + 1); // (layer, chune hue neighbours)
         for layer in (0..=level.min(top)).rev() {
             let ef = self.params.ef_construction;
-            self.search_layer(g, &q, &eps, ef, layer, 0, &|n| n != idx, &mut st, sc);
+            self.search_layer(
+                g,
+                &q,
+                &eps,
+                ef,
+                layer,
+                0,
+                &|n| n != idx,
+                u64::MAX,
+                &mut st,
+                sc,
+            );
             std::mem::swap(&mut eps, &mut sc.found);
             plan.push((
                 layer,

@@ -75,6 +75,14 @@ pub fn check_merge(schema: &TableSchema, col: usize, kind: MergeKind, value: &Da
     if schema.inverted.iter().any(|ix| ix.col == Some(col)) {
         return bad("indexed column par merge abhi mana hai");
     }
+    // Partition column badle to vector ko doosre graph mein jaana hai: uske liye poora row write chahiye (Day 63).
+    if schema
+        .vector_cols
+        .iter()
+        .any(|v| v.partition() == Some(col))
+    {
+        return bad("vector index ke partition column par merge mana hai");
+    }
     if *value == Datum::Null {
         return bad("value null nahi ho sakti");
     }

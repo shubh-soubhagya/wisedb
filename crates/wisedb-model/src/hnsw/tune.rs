@@ -269,6 +269,7 @@ impl Hnsw {
                 0,
                 patience,
                 &accept,
+                u64::MAX,
                 &mut st,
                 sc,
             );

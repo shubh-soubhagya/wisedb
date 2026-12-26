@@ -140,6 +140,9 @@ pub struct HnswSettings {
     /// Day 62: graph mein f32 vectors ki jagah compressed codes.
     #[serde(default, skip_serializing_if = "Quantization::is_none")]
     pub quantization: Quantization,
+    /// Day 63: `Some(column)` = is column ki har value ke vectors ka alag graph (tenant id jaisa column).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partition: Option<usize>,
 }
 
 /// Vector column ka index-setting.
@@ -157,6 +160,13 @@ pub struct VectorColDef {
     /// `Some` = is column par ANN (HNSW) index bana hai; `None` = sirf exact (brute-force) search.
     #[serde(default)]
     pub hnsw: Option<HnswSettings>,
+}
+
+impl VectorColDef {
+    /// ANN index ka partition column (`columns` mein jagah).
+    pub fn partition(&self) -> Option<usize> {
+        self.hnsw.and_then(|h| h.partition)
+    }
 }
 
 /// Relational table par secondary index (value -> primary key).
@@ -439,6 +449,22 @@ impl TableSchema {
             }
             if !seen.insert(v.col) {
                 return Err(invalid(format!("`{}` do baar vector_cols mein", col.name)));
+            }
+            if let Some(p) = v.partition() {
+                let part = self
+                    .columns
+                    .get(p)
+                    .ok_or_else(|| invalid(format!("partition column {p} range ke bahar")))?;
+                if !part.ty.is_keyable() {
+                    return Err(invalid(format!(
+                        "`{}` ka type partition column nahi ban sakta",
+                        part.name
+                    )));
+                }
+                // `ef` ka auto-tune poore graph ki recall naapta hai, groups ki nahi.
+                if v.hnsw.is_some_and(|h| h.recall.is_some()) {
+                    return Err(invalid("partition column ke saath recall target nahi"));
+                }
             }
         }
         Ok(())

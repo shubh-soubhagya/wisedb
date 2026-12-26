@@ -150,6 +150,7 @@ impl AnnIndex {
             tuned_rows: self.tuned_rows.load(Ordering::Relaxed) as u64,
             quantization: self.quantization,
             coded: self.hnsw.is_quantized(),
+            partition: vc.partition().map(|c| c as u32), // columns 1024 tak
         }
     }
 
@@ -168,13 +169,25 @@ impl AnnIndex {
             w.u32(pk.len() as u32)?;
             w.put(pk)?;
         }
-        w.end()
+        w.end()?;
+        if self.hnsw.is_grouped() {
+            // PARTS section: group ke kram mein uski partition value.
+            let mut parts: Vec<(&u32, &Vec<u8>)> = self.parts.iter().map(|(p, g)| (g, p)).collect();
+            parts.sort();
+            w.begin(tag::PARTS, parts.iter().map(|p| 4 + p.1.len() as u64).sum())?;
+            for (_, part) in parts {
+                w.u32(part.len() as u32)?;
+                w.put(part)?;
+            }
+            w.end()?;
+        }
+        Ok(())
     }
 
     // File ka baaki hissa (META ke baad) padho.
     fn read(&mut self, mut r: Reader, meta: &Meta, vc: &VectorColDef) -> io::Result<()> {
         let ts = meta.last_applied_ts;
-        let (pks, rev) = (&mut self.pks, &mut self.rev);
+        let (pks, rev, parts) = (&mut self.pks, &mut self.rev, &mut self.parts);
         let read_keys = |r: &mut Reader, g: &Hnsw| {
             r.begin(tag::KEYS)?;
             pks.reserve(g.len());
@@ -191,7 +204,17 @@ impl AnnIndex {
                 }
                 rev.insert(id, pk);
             }
-            r.end()
+            r.end()?;
+            if g.is_grouped() {
+                r.begin(tag::PARTS)?;
+                for group in 0..g.group_count() as u32 {
+                    if parts.insert(r.bytes()?, group).is_some() {
+                        return Err(bad("ek partition ke do groups"));
+                    }
+                }
+                r.end()?;
+            }
+            Ok(())
         };
         let params = self.hnsw.params();
         self.hnsw = Hnsw::read_graph(&mut r, meta, vc.metric, params, read_keys)?;
@@ -314,6 +337,7 @@ impl Indexer {
             && meta.dim == want.dim
             && meta.metric == want.metric
             && meta.quantization == want.quantization
+            && meta.partition == want.partition
             && (meta.m, meta.ef_construction, meta.seed)
                 == (want.m, want.ef_construction, want.seed);
         let problem = if !same {

@@ -29,11 +29,14 @@ use crate::schema::Metric;
 use crate::simd::{self, Kernels, Kind};
 use crate::vector::{distance, is_finite, score_cosine};
 
+mod acorn;
 mod build;
 mod codes;
+mod groups;
 pub(crate) mod persist;
 mod tune;
 use codes::{Codes, Query};
+use groups::Groups;
 pub use tune::Reorder;
 pub(crate) use tune::{smallest_ef, tune_on, Lend};
 /// Graph ke parameters.
@@ -316,12 +319,20 @@ struct LayerPlan {
 #[must_use = "`finish_insert` ke bina vector graph mein nahi jaata"]
 pub(crate) struct PlannedInsert {
     idx: u32,
+    group: u32,
     level: usize,
     rng_state: u64,
     q: Vec<f32>,
     // Quantized graph: node ki code row aur uska quantization error.
     code: Option<(Vec<u8>, f32)>,
     layers: Vec<LayerPlan>,
+}
+
+impl PlannedInsert {
+    /// Kis group ke liye bana.
+    pub(crate) fn group(&self) -> u32 {
+        self.group
+    }
 }
 
 /// Approximate nearest-neighbour graph.
@@ -340,7 +351,9 @@ pub struct Hnsw {
     deleted: Vec<bool>,
     links: Links,
     by_id: HashMap<u64, u32>,    // external id -> abhi ka (live) node
-    entry: Option<(u32, usize)>, // (node, top layer)
+    entry: Option<(u32, usize)>, // (node, top layer); groups wale graph mein hamesha `None`
+    // Day 63: `Some` = kai alag chhote graphs, har ek ka apna entry.
+    groups: Option<Groups>,
     live: usize,
     rng_state: u64,
     // Graph ki RAM ka andaaza, har insert par badhta hai (soft delete se ghat-ta nahi: node RAM mein rehta hai).
@@ -395,6 +408,7 @@ impl Hnsw {
             deleted: Vec::new(),
             by_id: HashMap::new(),
             entry: None,
+            groups: None,
             live: 0,
             bytes: 0,
         })
@@ -543,7 +557,7 @@ impl Hnsw {
     }
 
     // Layer par beam search; jawab `sc.found` mein (ascending). `accept` batata hai ki node nateeje mein ginna hai ya
-    // nahi (traverse sab hote hain).
+    // nahi (traverse sab hote hain). Itne (`limit`) nodes dekhne par bhi `ef` nateeje na mile hon to ruk kar `false`.
     #[allow(clippy::too_many_arguments)]
     fn search_layer<G: Adjacency>(
         &self,
@@ -554,9 +568,10 @@ impl Hnsw {
         layer: usize,
         patience: usize,
         accept: &dyn Fn(u32) -> bool,
+        limit: u64,
         st: &mut SearchStats,
         sc: &mut Scratch,
-    ) {
+    ) -> bool {
         let pooled = self.options.visited_pool;
         sc.begin(self.ids.len(), pooled);
         // Buffers scratch se nikalte hain (borrow alag rahe), kaam ke baad wapas rakhte hain.
@@ -586,10 +601,16 @@ impl Hnsw {
         }
         // Early termination: lagatar kitne expansions se results nahi sudhre (`patience` 0 = band; build mein 0).
         let mut stale = 0;
+        let mut finished = true;
+        let started = st.nodes_visited;
         while let Some(Reverse(c)) = cands.pop() {
             st.heap_ops += 1; // candidate pop
             if results.len() >= ef && results.worst().is_some_and(|worst| c > worst) {
                 break; // baaki sab candidates results ke sabse door se bhi door hain
+            }
+            if st.nodes_visited - started > limit && results.len() < ef {
+                finished = false;
+                break;
             }
             // Pehle sirf naye padosi chhaanto, taaki prefetch unhi ka ho jinka distance nikalna hai.
             todo.clear();
@@ -652,6 +673,7 @@ impl Hnsw {
         sc.sorted = sorted;
         sc.todo = todo;
         sc.decode = decode;
+        finished
     }
 
     // Heuristic (paper ka Algorithm 4): candidate tabhi lo jab wo query ke, pehle chune hue sabhi se zyada nazdeek ho.
@@ -695,21 +717,21 @@ impl Hnsw {
 
     /// Vector jodo. Is `id` ka pehle se ho to purana soft-delete hota hai (update).
     pub fn insert(&mut self, id: u64, vector: Vec<f32>) -> Result<()> {
-        let plan = self.plan_insert(&vector)?;
+        let plan = self.plan_insert(&vector, 0)?;
         self.finish_insert(id, plan)
     }
 
     /// Insert ka mehnga hissa (beam search + heuristic), graph badle bina: iske dauran searches chalti rehti hain.
-    /// Nateeja [`Self::finish_insert`] ko do.
-    pub(crate) fn plan_insert(&self, vector: &[f32]) -> Result<PlannedInsert> {
+    /// Nateeja [`Self::finish_insert`] ko do. `group`: groups wale graph mein vector ka group (warna 0).
+    pub(crate) fn plan_insert(&self, vector: &[f32], group: u32) -> Result<PlannedInsert> {
         self.check_vec(vector)?;
         let mut q = Vec::new();
         self.prepare(vector, &mut q);
-        self.plan_prepared(q)
+        self.plan_prepared(q, group)
     }
 
     // `q` = andar wala (normalize ho chuka) vector.
-    fn plan_prepared(&self, v: Vec<f32>) -> Result<PlannedInsert> {
+    fn plan_prepared(&self, v: Vec<f32>, group: u32) -> Result<PlannedInsert> {
         let idx = self.next_index()?;
         let (level, rng_state) = self.draw_level();
         let mut q = Query {
@@ -718,10 +740,11 @@ impl Hnsw {
         };
         self.fill_table(&mut q);
         let layers = with_scratch(self.options.visited_pool, |sc| {
-            self.plan_links(idx, level, &q, sc)
+            self.plan_links(idx, group, level, &q, sc)
         });
         Ok(PlannedInsert {
             idx,
+            group,
             level,
             rng_state,
             code: self.codes.as_ref().map(|c| c.encode_row(&q.v)),
@@ -736,11 +759,11 @@ impl Hnsw {
         let plan = if plan.idx == self.next_index()? {
             plan
         } else {
-            self.plan_prepared(plan.q)?
+            self.plan_prepared(plan.q, plan.group)?
         };
         self.rng_state = plan.rng_state;
-        self.push_prepared(id, &plan.q, plan.code, plan.level);
-        self.install_links(plan.idx, plan.level, plan.layers);
+        self.push_prepared(id, plan.group, &plan.q, plan.code, plan.level);
+        self.install_links(plan.idx, plan.group, plan.level, plan.layers);
         Ok(())
     }
 
@@ -751,19 +774,26 @@ impl Hnsw {
     }
 
     // Node ko storage mein jodo (graph mein link abhi nahi).
-    fn push_node(&mut self, id: u64, vector: &[f32]) -> Result<()> {
+    fn push_node(&mut self, id: u64, vector: &[f32], group: u32) -> Result<()> {
         self.next_index()?;
         let (level, rng_state) = self.draw_level();
         self.rng_state = rng_state;
         let mut q = Vec::new();
         self.prepare(vector, &mut q);
         let code = self.codes.as_ref().map(|c| c.encode_row(&q));
-        self.push_prepared(id, &q, code, level);
+        self.push_prepared(id, group, &q, code, level);
         Ok(())
     }
 
     // Taiyaar vector `q` wala node arrays mein jodo.
-    fn push_prepared(&mut self, id: u64, q: &[f32], code: Option<(Vec<u8>, f32)>, level: usize) {
+    fn push_prepared(
+        &mut self,
+        id: u64,
+        group: u32,
+        q: &[f32],
+        code: Option<(Vec<u8>, f32)>,
+        level: usize,
+    ) {
         if self.by_id.contains_key(&id) {
             self.delete(id);
         }
@@ -774,6 +804,7 @@ impl Hnsw {
             _ => self.vectors.push(q),
         }
         self.deleted.push(false);
+        self.join_group(idx, group);
         self.links.push_node(level);
         self.count_node(level);
         self.by_id.insert(id, idx);
@@ -787,12 +818,22 @@ impl Hnsw {
             Some(codes) => codes.bytes_per_node(),
         };
         self.bytes += vector + self.links.bytes_per_node(level, self.params.m) + 40;
+        if self.is_grouped() {
+            self.bytes += 8; // node -> group, aur group ki list mein node
+        }
     }
 
     // Node `idx` ke liye har layer ke links tay karo, kuch badle bina. `idx` storage mein ho ya na ho, dono chalta hai.
     // Ek layer ke naye links doosri layer ki search nahi badalte, isliye saari layers ek saath tay ho sakti hain.
-    fn plan_links(&self, idx: u32, level: usize, q: &Query, sc: &mut Scratch) -> Vec<LayerPlan> {
-        let Some((entry, top)) = self.entry else {
+    fn plan_links(
+        &self,
+        idx: u32,
+        group: u32,
+        level: usize,
+        q: &Query,
+        sc: &mut Scratch,
+    ) -> Vec<LayerPlan> {
+        let Some((entry, top)) = self.entry_of(group) else {
             return Vec::new(); // pehla node: kisi se judna nahi
         };
         let mut st = SearchStats::default(); // insert ke counters koi nahi padhta
@@ -828,6 +869,7 @@ impl Hnsw {
                 layer,
                 0,
                 &|n| n != idx, // naye node ko apne aap se na milao
+                u64::MAX,
                 &mut st,
                 sc,
             );
@@ -854,7 +896,7 @@ impl Hnsw {
     }
 
     // Tay kiye hue links graph mein likho; node sabse ooncha ho to wahi naya entry.
-    fn install_links(&mut self, idx: u32, level: usize, plan: Vec<LayerPlan>) {
+    fn install_links(&mut self, idx: u32, group: u32, level: usize, plan: Vec<LayerPlan>) {
         for LayerPlan { layer, own, full } in plan {
             self.links.set(idx, layer, &own);
             let max = self.max_links(layer);
@@ -868,8 +910,8 @@ impl Hnsw {
                 self.links.set(from, layer, &list);
             }
         }
-        if self.entry.is_none_or(|(_, top)| level > top) {
-            self.entry = Some((idx, level));
+        if self.entry_of(group).is_none_or(|(_, top)| level > top) {
+            self.set_entry(group, (idx, level));
         }
     }
 
@@ -905,6 +947,7 @@ impl Hnsw {
         match self.by_id.remove(&id) {
             Some(idx) => {
                 self.deleted[idx as usize] = true;
+                self.leave_group(idx);
                 self.live -= 1;
                 true
             }
@@ -936,16 +979,52 @@ impl Hnsw {
         filter: Option<&dyn Fn(u64) -> bool>,
         st: &mut SearchStats,
     ) -> Result<Vec<(u64, f32)>> {
+        let found = self.search_limited(query, k, ef, filter, u64::MAX, st)?;
+        Ok(found.unwrap_or_default()) // bina seema ke hamesha `Some`
+    }
+
+    // `search_with_stats`, par `limit` nodes dekhne tak `ef` nateeje na mile hon to `None`.
+    fn search_limited(
+        &self,
+        query: &[f32],
+        k: usize,
+        ef: usize,
+        filter: Option<&dyn Fn(u64) -> bool>,
+        limit: u64,
+        st: &mut SearchStats,
+    ) -> Result<Option<Vec<(u64, f32)>>> {
         self.check_vec(query)?;
-        let Some((entry, top)) = self.entry else {
-            return Ok(Vec::new());
-        };
         if k == 0 || self.live == 0 {
-            return Ok(Vec::new());
+            return Ok(Some(Vec::new()));
         }
+        if let Some(groups) = &self.groups {
+            return Ok(Some(self.search_all_groups(
+                groups,
+                query,
+                (k, ef),
+                filter,
+                st,
+            )));
+        }
+        let Some(entry) = self.entry else {
+            return Ok(Some(Vec::new()));
+        };
+        Ok(self.search_from(entry, query, (k, ef), filter, limit, st))
+    }
+
+    // Ek graph ki poori search, uske `entry` se. `query` jaanchi ja chuki ho.
+    fn search_from(
+        &self,
+        (entry, top): (u32, usize),
+        query: &[f32],
+        (k, ef): (usize, usize),
+        filter: Option<&dyn Fn(u64) -> bool>,
+        limit: u64,
+        st: &mut SearchStats,
+    ) -> Option<Vec<(u64, f32)>> {
         let accept =
             |n: u32| !self.deleted[n as usize] && filter.is_none_or(|f| f(self.ids[n as usize]));
-        Ok(with_scratch(self.options.visited_pool, |sc| {
+        with_scratch(self.options.visited_pool, |sc| {
             let mut q = std::mem::take(&mut sc.query);
             self.prepare_query(query, &mut q);
             let mut cur = Cand {
@@ -957,7 +1036,7 @@ impl Hnsw {
                 cur = self.greedy(&self.links, &q, cur, layer, st, &mut sc.decode);
             }
             let patience = self.options.patience;
-            self.search_layer(
+            let finished = self.search_layer(
                 &self.links,
                 &q,
                 &[cur],
@@ -965,25 +1044,32 @@ impl Hnsw {
                 0,
                 patience,
                 &accept,
+                limit,
                 st,
                 sc,
             );
-            let scale = q.scale.unwrap_or(1.0);
-            sc.query = q;
-            // Jawab ka yahi ek allocation.
-            let mut out: Vec<(u64, f32)> = Vec::with_capacity(sc.found.len());
-            out.extend(sc.found.iter().map(|c| {
-                let d = if self.metric == Metric::L2 {
-                    c.d.max(0.0).sqrt() // code ka andaaza 0 se neeche ja sakta hai
-                } else {
-                    c.d / scale // wapas asli query ke paimane par
-                };
-                (self.ids[c.n as usize], d)
-            }));
-            out.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
-            out.truncate(k);
-            out
-        }))
+            let out = self.take_found(sc, q, k);
+            finished.then_some(out)
+        })
+    }
+
+    // `sc.found` (ascending) se bahar ka jawab: asli ids aur asli paimane ke distance. `q` ki kaapi wapas scratch mein.
+    fn take_found(&self, sc: &mut Scratch, q: Query, k: usize) -> Vec<(u64, f32)> {
+        let scale = q.scale.unwrap_or(1.0);
+        sc.query = q;
+        // Jawab ka yahi ek allocation.
+        let mut out: Vec<(u64, f32)> = Vec::with_capacity(sc.found.len());
+        out.extend(sc.found.iter().map(|c| {
+            let d = if self.metric == Metric::L2 {
+                c.d.max(0.0).sqrt() // code ka andaaza 0 se neeche ja sakta hai
+            } else {
+                c.d / scale // wapas asli query ke paimane par
+            };
+            (self.ids[c.n as usize], d)
+        }));
+        out.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+        out.truncate(k);
+        out
     }
 
     /// **Wahi graph**, doosre speed flags / layout ke saath (A/B naapne ke liye: build dobara nahi). Stored vectors se
@@ -992,6 +1078,11 @@ impl Hnsw {
         if self.codes.is_some() {
             return Err(ModelError::InvalidSchema(
                 "quantized graph mein f32 vectors nahi: pehle relayout, phir quantize".into(),
+            ));
+        }
+        if self.is_grouped() {
+            return Err(ModelError::InvalidSchema(
+                "groups wale graph ka relayout nahi".into(),
             ));
         }
         if self.normalizes() && !options.normalize_cosine {
@@ -1047,6 +1138,9 @@ impl Hnsw {
                     }
                 }
             }
+        }
+        if let Some(groups) = &self.groups {
+            return self.check_groups(groups);
         }
         match self.entry {
             Some((e, top)) if self.links.level(e) == top => {
