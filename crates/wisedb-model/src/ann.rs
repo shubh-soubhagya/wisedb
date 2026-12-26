@@ -44,8 +44,11 @@ use crate::keys::{
     vector_prefix, DATA_END,
 };
 use crate::merge::{MergeKind, RowMerge};
+use crate::quant::{Codec, Work};
 use crate::range::KeyRange;
-use crate::schema::{ConflictMode, DataModel, HnswSettings, TableSchema, VectorColDef};
+use crate::schema::{
+    ConflictMode, DataModel, HnswSettings, Quantization, TableSchema, VectorColDef,
+};
 use crate::stats::CatalogCache;
 use crate::store::{Keyed, ModelStore, VectorHit, WideRow};
 use crate::vector::{decode_vector, distance};
@@ -79,6 +82,8 @@ pub struct AnnIndex {
     /// Is ts tak ke saare commits graph mein hain; isse aage wale search index log se uthati hai.
     pub(crate) indexed_ts: u64,
     target: Option<f64>, // recall target (0..=1); `None` = auto-tune band
+    /// Schema mein maangi gayi quantization (graph mein sach mein hai ya nahi: `hnsw.is_quantized()`).
+    pub(crate) quantization: Quantization,
     pub(crate) tuned_ef: AtomicUsize, // chuna hua `ef` (0 = abhi nahi). Atomic: tune read lock mein chalta hai.
     pub(crate) tuned_rows: AtomicUsize, // tune ke waqt kitne live vectors the
 }
@@ -88,6 +93,8 @@ pub(crate) const TUNE_K: usize = 10;
 pub(crate) const TUNE_SAMPLES: usize = 200;
 // Itne se bade bulk build par saare cores; chhote par ek thread (graph har baar same).
 const PARALLEL_FROM: usize = 10_000;
+// Itne vectors se kam par codec train nahi hota: graph f32 par hi rehta hai (memory waise bhi thodi).
+const QUANTIZE_FROM: usize = 1_000;
 
 impl AnnIndex {
     pub(crate) fn new(vc: &VectorColDef, params: HnswParams) -> Result<Self> {
@@ -99,6 +106,7 @@ impl AnnIndex {
             epoch: 0,
             indexed_ts: 0,
             target: vc.hnsw.and_then(|h| h.recall).map(|p| f64::from(p) / 100.0),
+            quantization: vc.hnsw.map_or(Quantization::None, |h| h.quantization),
             tuned_ef: AtomicUsize::new(0),
             tuned_rows: AtomicUsize::new(0),
         })
@@ -123,14 +131,43 @@ impl AnnIndex {
 
     /// Bulk load ka doosra hissa: jode hue saare vectors ka graph banao (bade sets par `threads` threads). `ts` = load ka
     /// snapshot. `stop` par `false`: tab ye index adhoora hai, phenk do.
-    pub(crate) fn link(&mut self, ts: u64, threads: usize, stop: &AtomicBool) -> bool {
-        let threads = if self.hnsw.len() >= PARALLEL_FROM {
+    ///
+    /// Quantization maangi ho to links poore f32 par bante hain, phir vectors codes mein badal jaate hain.
+    pub(crate) fn link(&mut self, ts: u64, threads: usize, stop: &AtomicBool) -> Result<bool> {
+        let linkers = if self.hnsw.len() >= PARALLEL_FROM {
             threads
         } else {
             1
         };
         self.indexed_ts = ts;
-        self.hnsw.link_from(0, threads, stop)
+        if !self.hnsw.link_from(0, linkers, stop) {
+            return Ok(false);
+        }
+        match Codec::new(self.quantization, self.hnsw.dim()) {
+            Some(codec) if self.hnsw.len() >= QUANTIZE_FROM => {
+                self.hnsw.quantize_with(codec, &Work { threads, stop })
+            }
+            _ => Ok(true),
+        }
+    }
+
+    /// Codec train karne ke liye graph storage se dobara banna chahiye: ya ab tak train hua hi nahi aur vectors kaafi
+    /// ho gaye, ya naya data purane se bahut alag hai.
+    pub(crate) fn needs_retrain(&self) -> bool {
+        if self.hnsw.is_quantized() {
+            self.hnsw.needs_retrain()
+        } else {
+            !self.quantization.is_none() && self.hnsw.len() >= QUANTIZE_FROM
+        }
+    }
+
+    /// `k` nateejon ke liye graph se kitne candidates maange jaayein (baad mein asli vectors se rerank).
+    pub(crate) fn candidates(&self, k: usize) -> usize {
+        if self.hnsw.is_quantized() {
+            self.quantization.candidates(k)
+        } else {
+            k
+        }
     }
 
     #[cfg(test)]
@@ -138,7 +175,7 @@ impl AnnIndex {
         for (pk, v) in rows {
             self.add(pk, &v, ts)?;
         }
-        assert!(self.link(ts, 4, &AtomicBool::new(false)));
+        assert!(self.link(ts, 4, &AtomicBool::new(false))?);
         self.retune_if_needed();
         Ok(())
     }
@@ -146,24 +183,32 @@ impl AnnIndex {
     // Tune ka waqt aa gaya (target hai, aur data pichhli tuning se do guna ya tune hua hi nahi) to target lautao aur
     // abhi ki ginti darj kar lo, taaki wahi tune dobara shuru na ho.
     pub(crate) fn claim_retune(&self) -> Option<f64> {
-        let target = self.target?;
+        let target = self.target.filter(|_| self.retune_due())?;
+        self.tuned_rows.store(self.hnsw.len(), Ordering::Relaxed);
+        Some(target)
+    }
+
+    /// Tune ka waqt aa gaya?
+    pub(crate) fn retune_due(&self) -> bool {
         let rows = self.hnsw.len();
         let last = self.tuned_rows.load(Ordering::Relaxed);
-        if rows == 0 || (last != 0 && rows < last.saturating_mul(2)) {
-            return None;
-        }
-        self.tuned_rows.store(rows, Ordering::Relaxed);
-        Some(target)
+        self.target.is_some() && rows > 0 && (last == 0 || rows >= last.saturating_mul(2))
     }
 
     pub(crate) fn set_tuned_ef(&self, ef: usize) {
         self.tuned_ef.store(ef, Ordering::Relaxed);
     }
 
-    // Isi thread par tune (pehla build: graph abhi kisi ko dikha hi nahi). Baad ke tune indexer alag thread par karta hai.
+    // Isi thread par tune (pehla build: graph abhi kisi ko dikha hi nahi). Baad ke tune indexer alag thread par karta
+    // hai, aur quantized graph ka tune storage ke vectors se (`indexer/retune.rs`).
     pub(crate) fn retune_if_needed(&self) {
+        if self.hnsw.is_quantized() {
+            return;
+        }
         if let Some(target) = self.claim_retune() {
-            self.set_tuned_ef(self.hnsw.tune_ef(target, TUNE_K, TUNE_SAMPLES));
+            if let Some(ef) = self.hnsw.tune_ef(target, TUNE_K, TUNE_SAMPLES) {
+                self.set_tuned_ef(ef);
+            }
         }
     }
 
@@ -387,7 +432,8 @@ impl ModelDb {
         self.indexer.checkpoint(vector_index_id)
     }
 
-    /// Is index ke deleted nodes 20% se zyada hon to graph dobara bana kar badlo. `false` = zaroorat nahi thi.
+    /// Is index ke deleted nodes 20% se zyada hon (ya quantization codec dobara train karna ho) to graph dobara bana
+    /// kar badlo. `false` = zaroorat nahi thi.
     pub fn clean_ann(&self, vector_index_id: u32) -> Result<bool> {
         self.indexer.clean(vector_index_id)
     }
@@ -1183,16 +1229,22 @@ impl ModelTxn {
         let slot = self.db.index(vc)?;
         let prefix = vector_prefix(vc.index_id);
         let mut beam = ef.max(k);
+        // Kitne nateejon ke liye candidates (TTL se kam padein to badhta hai).
+        let mut want = k;
         let hits = loop {
             // Candidates: graph ke nateeje + graph mein na lage commits + is transaction ke apne (uncommitted) upserts.
             let (mut cand, indexed_ts, wider) = self.db.with_graph(&slot, |g| {
+                // f32 graph: beam ke saare candidates verify hote hain. Quantized: sirf sabse paas ke
+                // `candidates(want)`, neeche storage ke asli vectors se rerank.
+                let quantized = g.hnsw.is_quantized();
+                let take = if quantized { g.candidates(want) } else { beam };
                 let found: Vec<Vec<u8>> = g
                     .hnsw
-                    .search(query, beam, beam, None)?
+                    .search(query, take, beam, None)?
                     .into_iter()
                     .filter_map(|(node, _)| g.rev.get(&node).cloned())
                     .collect();
-                Ok((found, g.indexed_ts, beam < g.hnsw.len()))
+                Ok((found, g.indexed_ts, take < g.hnsw.len()))
             })?;
             cand.extend(self.delta_candidates(vc, indexed_ts, query, k, None)?);
             for op in &self.pending {
@@ -1217,6 +1269,7 @@ impl ModelTxn {
                 break hits;
             }
             beam = beam.saturating_mul(2);
+            want = want.saturating_mul(2);
         };
         let mut hits = hits;
         hits.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
@@ -1369,6 +1422,7 @@ mod tests {
                 m: None,
                 ef: None,
                 recall: Some(90),
+                ..HnswSettings::default()
             }),
             ..vc()
         };

@@ -18,6 +18,7 @@ pub mod inverted;
 pub mod json_path;
 pub mod keys;
 pub mod merge;
+pub mod quant;
 pub mod range;
 mod rowlock;
 pub mod schema;
@@ -43,8 +44,8 @@ pub use merge::{MergeKind, RowMerge};
 pub use range::{Bound, KeyRange};
 pub use rowlock::row_lock_key;
 pub use schema::{
-    ColType, ColumnDef, ConflictMode, DataModel, HnswSettings, IndexDef, Metric, TableSchema,
-    VectorColDef,
+    ColType, ColumnDef, ConflictMode, DataModel, HnswSettings, IndexDef, Metric, Quantization,
+    TableSchema, VectorColDef,
 };
 pub use stats::{stat_value, ColumnStats, TableStats, TermStats};
 pub use store::{Keyed, ModelStore, VectorHit, WideRow};

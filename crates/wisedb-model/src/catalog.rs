@@ -23,6 +23,8 @@ const SCHEMA_FORMAT_V2: u8 = 2;
 const SCHEMA_FORMAT_V3: u8 = 3;
 /// Version 4 (Day 60): vector index ka recall target. Purana binary ise ignore karke galat `ef` na chalaye.
 const SCHEMA_FORMAT_V4: u8 = 4;
+/// Version 5 (Day 62): vector index par quantization. Purana binary ise ignore karke poore f32 RAM mein na rakhe.
+const SCHEMA_FORMAT_V5: u8 = 5;
 
 /// Catalog operations (state nahi: sab kuch transaction ke zariye storage mein).
 #[derive(Debug, Clone, Copy, Default)]
@@ -94,7 +96,13 @@ pub fn encode_schema(schema: &TableSchema) -> Result<Vec<u8>> {
         .vector_cols
         .iter()
         .any(|v| v.hnsw.is_some_and(|h| h.recall.is_some()));
-    let mut out = vec![if v4 {
+    let v5 = schema
+        .vector_cols
+        .iter()
+        .any(|v| v.hnsw.is_some_and(|h| !h.quantization.is_none()));
+    let mut out = vec![if v5 {
+        SCHEMA_FORMAT_V5
+    } else if v4 {
         SCHEMA_FORMAT_V4
     } else if !schema.inverted.is_empty() {
         SCHEMA_FORMAT_V3
@@ -112,10 +120,8 @@ pub fn encode_schema(schema: &TableSchema) -> Result<Vec<u8>> {
 pub fn decode_schema(bytes: &Bytes) -> Result<TableSchema> {
     match bytes.first() {
         // saare versions ka JSON ek hi struct mein: v1 mein naye fields default ho jaate hain
-        Some(&(SCHEMA_FORMAT_V1 | SCHEMA_FORMAT_V2 | SCHEMA_FORMAT_V3 | SCHEMA_FORMAT_V4)) => {
-            serde_json::from_slice(&bytes[1..])
-                .map_err(|e| ModelError::Decode(format!("schema decode: {e}")))
-        }
+        Some(&(SCHEMA_FORMAT_V1..=SCHEMA_FORMAT_V5)) => serde_json::from_slice(&bytes[1..])
+            .map_err(|e| ModelError::Decode(format!("schema decode: {e}"))),
         Some(v) => Err(ModelError::Decode(format!(
             "anjaana schema format version {v}"
         ))),

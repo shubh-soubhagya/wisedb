@@ -2,7 +2,7 @@
 
 use std::collections::{BinaryHeap, HashSet, VecDeque};
 
-use super::{with_scratch, Adjacency, Cand, Hnsw, SearchStats};
+use super::{with_scratch, Adjacency, Cand, Hnsw, Query, SearchStats};
 use crate::hnsw_store::Links;
 
 /// Nodes ka naya kram.
@@ -128,13 +128,21 @@ impl Hnsw {
         for (new, &old) in order.iter().enumerate() {
             new_of[old as usize] = new as u32;
         }
-        let mut vectors = self.vectors.empty_like(self.dim);
+        match &mut self.codes {
+            Some(codes) => codes.reorder(&order),
+            None => {
+                let mut vectors = self.vectors.empty_like(self.dim);
+                let mut buf = Vec::new();
+                for &old in &order {
+                    vectors.push(self.vectors.get(old, &mut buf));
+                }
+                self.vectors = vectors;
+            }
+        }
         let mut links = Links::new(self.options.flat_links, self.params.m * 2);
         let mut ids = Vec::with_capacity(n);
         let mut deleted = Vec::with_capacity(n);
-        let mut buf = Vec::new();
         for &old in &order {
-            vectors.push(self.vectors.get(old, &mut buf));
             links.push_node(self.links.level(old));
             ids.push(self.ids[old as usize]);
             deleted.push(self.deleted[old as usize]);
@@ -151,7 +159,6 @@ impl Hnsw {
             *node = new_of[*node as usize];
         }
         self.entry = Some((new_of[entry as usize], top));
-        self.vectors = vectors;
         self.links = links;
         self.ids = ids;
         self.deleted = deleted;
@@ -173,7 +180,7 @@ impl Hnsw {
     // Nodes `from..to` (bina `skip`) ko `q` ke top-`k` heap mein milao (brute force ka ek tukda).
     fn scan_top(
         &self,
-        q: &[f32],
+        q: &Query,
         skip: u32,
         k: usize,
         (from, to): (u32, u32),
@@ -203,13 +210,19 @@ impl Hnsw {
     /// Query = koi stored vector, aur **wahi node graph se gayab** (leave-one-out): na ground truth mein, na jawab mein,
     /// na traversal mein. Sirf jawab se hatana kaafi nahi: us node ki apni neighbour list hi lagbhag jawab hai. (0.80
     /// target par asli recall 0.60 nikalta tha.) Phir bhi andaaza hai: asli queries data se door hon to recall kam hoga.
-    pub fn tune_ef(&self, target: f64, k: usize, samples: usize) -> usize {
+    ///
+    /// Sirf f32 graph par: quantized graph mein exact ground truth ke liye asli vectors hain hi nahi, tab `None`. (DB
+    /// aise graph ko storage ke vectors se tune karta hai: `indexer/retune.rs`.)
+    pub fn tune_ef(&self, target: f64, k: usize, samples: usize) -> Option<usize> {
+        if self.codes.is_some() {
+            return None;
+        }
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-        tune_on(self, target, k, samples, threads)
+        Some(tune_on(self, target, k, samples, threads))
     }
 
     // `search` jaisa, par node `skip` ko graph mein maante hi nahi. Top-`k` ids.
-    fn search_without(
+    pub(crate) fn search_without(
         &self,
         query: &[f32],
         (skip, end): (u32, u32),
@@ -236,8 +249,8 @@ impl Hnsw {
             (entry, top)
         };
         with_scratch(self.options.visited_pool, |sc| {
-            let mut q = Vec::new();
-            self.prepare(query, &mut q);
+            let mut q = Query::default();
+            self.prepare_query(query, &mut q);
             let mut st = SearchStats::default();
             let mut cur = Cand {
                 d: self.score_to(&q, start, &mut sc.decode),
@@ -299,7 +312,11 @@ pub(crate) fn tune_on<L: Lend>(
     let Some((queries, end)) = picked else {
         return k.max(1); // itne kam vectors par har beam sab dekh leti hai
     };
-    let exact_ids = |skip: u32, q: &[f32]| -> HashSet<u64> {
+    let exact_ids = |skip: u32, v: &[f32]| -> HashSet<u64> {
+        let q = &Query {
+            v: v.to_vec(),
+            ..Query::default()
+        };
         let mut heap = BinaryHeap::with_capacity(k + 1);
         for from in (0..end).step_by(TRUTH_CHUNK as usize) {
             let to = end.min(from.saturating_add(TRUTH_CHUNK));
@@ -326,33 +343,60 @@ pub(crate) fn tune_on<L: Lend>(
             .flat_map(|p| p.join().unwrap_or_default())
             .collect()
     });
-    let good_enough = |ef: usize| {
-        let found: usize = queries
+    let hits = |ef: usize| -> usize {
+        queries
             .iter()
             .zip(&truth)
             .map(|((n, q), want)| {
                 let got = src.lend(|h| h.search_without(q, (*n, end), k, ef));
                 got.iter().filter(|id| want.contains(id)).count()
             })
-            .sum();
-        found as f64 >= target * (truth.len() * k) as f64
+            .sum()
     };
+    let hits = |ef: usize| Ok::<_, std::convert::Infallible>(hits(ef));
+    match smallest_ef(k, target * (truth.len() * k) as f64, false, hits) {
+        Ok(ef) => ef,
+        Err(never) => match never {},
+    }
+}
+
+/// `from` se upar ka sabse chhota `ef` jispar `hits(ef) >= want`; koi na mile to upari seema (4096).
+///
+/// `plateau`: `ef` dugna karne par bhi hits na badhein to wahin ruko aur chhota wala lo. Rerank wali search ka recall
+/// rerank ki gehraai par atak sakta hai; tab bada `ef` sirf dheema karta hai.
+pub(crate) fn smallest_ef<E>(
+    from: usize,
+    want: f64,
+    plateau: bool,
+    mut hits: impl FnMut(usize) -> std::result::Result<usize, E>,
+) -> std::result::Result<usize, E> {
     // Pehle upar ki seema dhoondo (dugna karte hue), phir beech mein binary search.
-    let (mut low, mut high) = (k, k);
-    while !good_enough(high) {
-        if high >= MAX_EF {
-            return MAX_EF;
+    let (mut low, mut high) = (from, from);
+    let mut last = None;
+    loop {
+        let got = hits(high)?;
+        if got as f64 >= want {
+            break;
         }
+        if let Some((ef, before)) = last.filter(|_| plateau) {
+            if got <= before {
+                return Ok(ef);
+            }
+        }
+        if high >= MAX_EF {
+            return Ok(MAX_EF.max(from));
+        }
+        last = Some((high, got));
         low = high + 1;
         high = (high * 2).min(MAX_EF);
     }
     while low < high {
         let mid = (low + high) / 2;
-        if good_enough(mid) {
+        if hits(mid)? as f64 >= want {
             high = mid;
         } else {
             low = mid + 1;
         }
     }
-    high
+    Ok(high)
 }

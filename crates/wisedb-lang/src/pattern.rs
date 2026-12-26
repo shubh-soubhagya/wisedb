@@ -35,6 +35,8 @@ pub enum SlotKind {
     Durability,
     /// Compaction strategy ka word (Day 50).
     Compaction,
+    /// Vector quantization ka word (Day 62).
+    Quantization,
     /// `naam [asc|desc]`, ...
     OrderList,
     /// JSON path `a.b[0]` (Day 55: inverted index ka path).
@@ -67,6 +69,7 @@ impl SlotKind {
             "level" => Self::Level,
             "durability" => Self::Durability,
             "compaction" => Self::Compaction,
+            "quantization" => Self::Quantization,
             "order_list" => Self::OrderList,
             "path" => Self::Path,
             "statement" => Self::Statement,

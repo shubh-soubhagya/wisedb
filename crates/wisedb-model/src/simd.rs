@@ -5,6 +5,9 @@
 //!
 //! SIMD aur portable ke nateeje bit-dar-bit same nahi hote (jodne ka kram alag), farq ~1e-6 relative. Ek hi process
 //! mein hamesha ek hi kernel chalta hai, isliye ordering consistent rehti hai.
+//!
+//! Day 62: compressed codes ke do integer kernels (`l2sq_u8`, `bit_dot`). Ye poore integers hain, isliye har CPU par
+//! jawab **bilkul** same hai.
 
 use std::sync::OnceLock;
 
@@ -21,7 +24,7 @@ pub enum Kind {
     Neon,
 }
 
-/// Ek CPU feature set ke do kernels.
+/// Ek CPU feature set ke kernels.
 #[derive(Clone, Copy, Debug)]
 pub struct Kernels {
     /// Kaunsa hai.
@@ -30,6 +33,10 @@ pub struct Kernels {
     pub l2sq: fn(&[f32], &[f32]) -> f32,
     /// Dot product.
     pub dot: fn(&[f32], &[f32]) -> f32,
+    /// Squared L2 distance do `u8` codes ka (Sq8). 65,535 dims tak `u32` mein samata hai (255^2 * 65535 < 2^32).
+    pub l2sq_u8: fn(&[u8], &[u8]) -> u32,
+    /// Binary code aur 4-bit query (har 64 bits ke 4 bit-planes) ka dot: `(code ke 1 bits, un bits par query ka jod)`.
+    pub bit_dot: fn(&[u8], &[[u64; 4]]) -> (u32, u32),
 }
 
 // Portable: 8 alag accumulators, compiler inhe SIMD lanes mein badal deta hai.
@@ -73,10 +80,37 @@ fn dot_portable(a: &[f32], b: &[f32]) -> f32 {
     sum
 }
 
+fn l2sq_u8_portable(a: &[u8], b: &[u8]) -> u32 {
+    a.iter().zip(b).fold(0u32, |sum, (&x, &y)| {
+        let d = u32::from(x.abs_diff(y));
+        sum.wrapping_add(d * d) // dims ki seema mein overflow hota hi nahi
+    })
+}
+
+// `popcnt` wala kernel bhi yahi loop hai: `count_ones` CPU feature chalu hone par ek instruction ban jaata hai.
+#[inline(always)]
+fn bit_dot_loop(code: &[u8], planes: &[[u64; 4]]) -> (u32, u32) {
+    let (mut ones, mut sum) = (0u32, 0u32);
+    for (bytes, plane) in code.as_chunks::<8>().0.iter().zip(planes) {
+        let bits = u64::from_le_bytes(*bytes);
+        ones += bits.count_ones();
+        for (j, p) in plane.iter().enumerate() {
+            sum += (bits & p).count_ones() << j;
+        }
+    }
+    (ones, sum)
+}
+
+fn bit_dot_portable(code: &[u8], planes: &[[u64; 4]]) -> (u32, u32) {
+    bit_dot_loop(code, planes)
+}
+
 static PORTABLE: Kernels = Kernels {
     kind: Kind::Portable,
     l2sq: l2sq_portable,
     dot: dot_portable,
+    l2sq_u8: l2sq_u8_portable,
+    bit_dot: bit_dot_portable,
 };
 
 #[cfg(target_arch = "x86_64")]
@@ -222,6 +256,43 @@ mod x86 {
         _mm512_reduce_add_ps(total)
     }
 
+    // SAFETY: caller AVX2 ki maujoodgi check kar chuka ho.
+    #[target_feature(enable = "avx2")]
+    unsafe fn l2sq_u8_avx2_impl(a: &[u8], b: &[u8]) -> u32 {
+        let n = a.len().min(b.len());
+        let (pa, pb) = (a.as_ptr(), b.as_ptr());
+        let zero = _mm256_setzero_si256();
+        let mut total = zero;
+        let mut i = 0;
+        while i + 32 <= n {
+            // SAFETY: i + 32 <= n, dono slices kam se kam n lambe.
+            let (x, y) = unsafe {
+                (
+                    _mm256_loadu_si256(pa.add(i).cast()),
+                    _mm256_loadu_si256(pb.add(i).cast()),
+                )
+            };
+            // |x - y|: saturating minus ki ek disha hamesha 0 hoti hai.
+            let d = _mm256_or_si256(_mm256_subs_epu8(x, y), _mm256_subs_epu8(y, x));
+            // u8 -> u16 (kram lane ke andar badalta hai, jod ke liye farq nahi), phir square aur jode mein jod.
+            let (lo, hi) = (_mm256_unpacklo_epi8(d, zero), _mm256_unpackhi_epi8(d, zero));
+            total = _mm256_add_epi32(total, _mm256_madd_epi16(lo, lo));
+            total = _mm256_add_epi32(total, _mm256_madd_epi16(hi, hi));
+            i += 32;
+        }
+        let mut lanes = [0u32; 8];
+        // SAFETY: `lanes` theek 32 bytes ka hai.
+        unsafe { _mm256_storeu_si256(lanes.as_mut_ptr().cast(), total) };
+        let sum = lanes.iter().fold(0u32, |s, &x| s.wrapping_add(x));
+        sum.wrapping_add(super::l2sq_u8_portable(&a[i..n], &b[i..n]))
+    }
+
+    // SAFETY: caller POPCNT ki maujoodgi check kar chuka ho.
+    #[target_feature(enable = "popcnt")]
+    unsafe fn bit_dot_popcnt_impl(code: &[u8], planes: &[[u64; 4]]) -> (u32, u32) {
+        super::bit_dot_loop(code, planes)
+    }
+
     // Ye safe wrappers sirf `super::kernels` deta hai, aur wo pehle CPU feature check karta hai.
     pub(super) fn l2sq_avx2(a: &[f32], b: &[f32]) -> f32 {
         // SAFETY: `kernels(Kind::Avx2)` ne avx2 + fma detect kiye bina ye pointer nahi diya.
@@ -230,6 +301,14 @@ mod x86 {
     pub(super) fn dot_avx2(a: &[f32], b: &[f32]) -> f32 {
         // SAFETY: upar jaisa.
         unsafe { dot_avx2_impl(a, b) }
+    }
+    pub(super) fn l2sq_u8_avx2(a: &[u8], b: &[u8]) -> u32 {
+        // SAFETY: `kernels` Avx2 aur Avx512 dono ke liye avx2 detect karta hai.
+        unsafe { l2sq_u8_avx2_impl(a, b) }
+    }
+    pub(super) fn bit_dot_popcnt(code: &[u8], planes: &[[u64; 4]]) -> (u32, u32) {
+        // SAFETY: `kernels` Avx2 aur Avx512 dono ke liye popcnt detect karta hai.
+        unsafe { bit_dot_popcnt_impl(code, planes) }
     }
     pub(super) fn l2sq_avx512(a: &[f32], b: &[f32]) -> f32 {
         // SAFETY: `kernels(Kind::Avx512)` ne avx512f detect kiye bina ye pointer nahi diya.
@@ -246,6 +325,8 @@ static AVX2: Kernels = Kernels {
     kind: Kind::Avx2,
     l2sq: x86::l2sq_avx2,
     dot: x86::dot_avx2,
+    l2sq_u8: x86::l2sq_u8_avx2,
+    bit_dot: x86::bit_dot_popcnt,
 };
 
 #[cfg(target_arch = "x86_64")]
@@ -253,6 +334,9 @@ static AVX512: Kernels = Kernels {
     kind: Kind::Avx512,
     l2sq: x86::l2sq_avx512,
     dot: x86::dot_avx512,
+    // Integer kernels AVX2 wale hi: har AVX-512 CPU par AVX2 hai, aur ye yahan sach mein test hote hain.
+    l2sq_u8: x86::l2sq_u8_avx2,
+    bit_dot: x86::bit_dot_popcnt,
 };
 
 #[cfg(target_arch = "aarch64")]
@@ -298,6 +382,26 @@ mod arm {
         sum
     }
 
+    // SAFETY: upar jaisa.
+    #[target_feature(enable = "neon")]
+    unsafe fn l2sq_u8_neon_impl(a: &[u8], b: &[u8]) -> u32 {
+        let n = a.len().min(b.len());
+        let mut total = vdupq_n_u32(0);
+        let mut i = 0;
+        while i + 16 <= n {
+            // SAFETY: i + 16 <= n.
+            let d = unsafe { vabdq_u8(vld1q_u8(a.as_ptr().add(i)), vld1q_u8(b.as_ptr().add(i))) };
+            total = vpadalq_u16(total, vmull_u8(vget_low_u8(d), vget_low_u8(d)));
+            total = vpadalq_u16(total, vmull_high_u8(d, d));
+            i += 16;
+        }
+        vaddvq_u32(total).wrapping_add(super::l2sq_u8_portable(&a[i..n], &b[i..n]))
+    }
+
+    pub(super) fn l2sq_u8_neon(a: &[u8], b: &[u8]) -> u32 {
+        // SAFETY: aarch64 par NEON baseline hai.
+        unsafe { l2sq_u8_neon_impl(a, b) }
+    }
     pub(super) fn l2sq_neon(a: &[f32], b: &[f32]) -> f32 {
         // SAFETY: aarch64 par NEON baseline hai.
         unsafe { l2sq_neon_impl(a, b) }
@@ -313,6 +417,8 @@ static NEON: Kernels = Kernels {
     kind: Kind::Neon,
     l2sq: arm::l2sq_neon,
     dot: arm::dot_neon,
+    l2sq_u8: arm::l2sq_u8_neon,
+    bit_dot: bit_dot_portable, // aarch64 par `count_ones` pehle se NEON `cnt` hai
 };
 
 /// Is CPU par `kind` chal sakta ho to uske kernels, warna `None`.
@@ -321,10 +427,14 @@ pub fn kernels(kind: Kind) -> Option<&'static Kernels> {
         Kind::Portable => Some(&PORTABLE),
         #[cfg(target_arch = "x86_64")]
         Kind::Avx2 => (std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("fma"))
+            && std::arch::is_x86_feature_detected!("fma")
+            && std::arch::is_x86_feature_detected!("popcnt"))
         .then_some(&AVX2),
         #[cfg(target_arch = "x86_64")]
-        Kind::Avx512 => std::arch::is_x86_feature_detected!("avx512f").then_some(&AVX512),
+        Kind::Avx512 => (std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("popcnt"))
+        .then_some(&AVX512),
         #[cfg(target_arch = "aarch64")]
         Kind::Neon => Some(&NEON),
         _ => None,

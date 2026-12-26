@@ -6,7 +6,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use serde::Deserialize;
-use wisedb_model::{CompactionStrategy, ConflictMode, DataModel, Durability, MergeKind};
+use wisedb_model::{
+    CompactionStrategy, ConflictMode, DataModel, Durability, MergeKind, Quantization,
+};
 
 use crate::error::{LangError, Result};
 use crate::lexer::{Lexer, Tok};
@@ -104,6 +106,9 @@ struct RawCommand {
     // Compaction slot ke strategy words (leveled / size_tiered / time_window).
     #[serde(default)]
     strategies: Option<BTreeMap<String, String>>,
+    // Quantization slot ke words (none / sq8 / pq / binary).
+    #[serde(default)]
+    quantizers: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Deserialize)]
@@ -230,6 +235,7 @@ impl OpKind {
                 ("m", Int, false),
                 ("ef", Int, false),
                 ("recall", Int, false),
+                ("quantization", SlotKind::Quantization, false),
             ],
             Self::Insert => &[
                 ("table", Ident, true),
@@ -306,6 +312,8 @@ pub struct Command {
     pub modes: Vec<(Vec<Tok>, ConflictMode)>,
     /// Compaction slot (`CreateTable`) ke strategy words.
     pub strategies: Vec<(Vec<Tok>, CompactionStrategy)>,
+    /// Quantization slot (`CreateIndex`, vector) ke words.
+    pub quantizers: Vec<(Vec<Tok>, Quantization)>,
 }
 
 /// Operators ke token sequences.
@@ -864,6 +872,40 @@ impl Language {
                     "command `{name}`: `strategies` sirf compaction slot ke saath"
                 )));
             }
+            // Quantization slot ko chaaron words chahiye.
+            let mut quantizers = Vec::new();
+            if present
+                .iter()
+                .any(|(_, k, _)| *k == pattern::SlotKind::Quantization)
+            {
+                let words = rc
+                    .quantizers
+                    .as_ref()
+                    .ok_or_else(|| invalid(format!("command `{name}`: `quantizers` chahiye")))?;
+                for (k, w) in words {
+                    let q = match k.as_str() {
+                        "none" => Quantization::None,
+                        "sq8" => Quantization::Sq8,
+                        "pq" => Quantization::Pq,
+                        "binary" => Quantization::Binary,
+                        _ => {
+                            return Err(invalid(format!(
+                                "command `{name}`: anjaana quantizer `{k}` (none/sq8/pq/binary)"
+                            )))
+                        }
+                    };
+                    quantizers.push((toks(w, &format!("{name}.quantizers.{k}"))?, q));
+                }
+                if quantizers.len() != 4 {
+                    return Err(invalid(format!(
+                        "command `{name}`: quantizers mein none, sq8, pq aur binary chahiye"
+                    )));
+                }
+            } else if rc.quantizers.is_some() {
+                return Err(invalid(format!(
+                    "command `{name}`: `quantizers` sirf quantization slot ke saath"
+                )));
+            }
             commands.push(Command {
                 name: name.clone(),
                 kind,
@@ -876,6 +918,7 @@ impl Language {
                 durability_levels,
                 modes,
                 strategies,
+                quantizers,
             });
         }
         if commands.is_empty() {
@@ -954,6 +997,9 @@ impl Language {
                 all.extend(t.iter().cloned());
             }
             for (t, _) in &c.strategies {
+                all.extend(t.iter().cloned());
+            }
+            for (t, _) in &c.quantizers {
                 all.extend(t.iter().cloned());
             }
         }

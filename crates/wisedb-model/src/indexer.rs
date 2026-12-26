@@ -36,6 +36,7 @@ use crate::keys::{ann_log_prefix, meta_key, prefix_end, vector_prefix};
 use crate::schema::VectorColDef;
 use crate::vector::decode_vector;
 
+mod retune;
 mod upkeep;
 pub use upkeep::CheckpointHook;
 
@@ -72,6 +73,8 @@ pub struct AnnStats {
     pub rejected_files: u64,
     /// Kitni baar deleted nodes hatane ke liye graph dobara bana.
     pub cleanups: u64,
+    /// Kitni baar quantization codec dobara (ya pehli baar) train karne ke liye graph dobara bana.
+    pub retrains: u64,
 }
 
 // Index log ki ek value: vector likha gaya ya hataya gaya.
@@ -223,7 +226,11 @@ impl Lend for Shared<'_> {
 
 // Tune ka waqt ho to alag thread par chalao: bade index par seconds lagte hain, tab tak indexing nahi rukni chahiye.
 // Thread sirf `slot` pakadta hai (storage nahi); `ModelDb` band ho jaye to bhi apna kaam khatam karke nikal jaata hai.
+// Quantized graph ka tune yahan nahi: use storage chahiye (`retune.rs`, upkeep thread par).
 fn retune_in_background(slot: &Arc<Slot>) {
+    if slot.graph.get().is_some_and(|g| rd(g).hnsw.is_quantized()) {
+        return;
+    }
     let Some(target) = slot.graph.get().and_then(|g| rd(g).claim_retune()) else {
         return;
     };
@@ -362,7 +369,7 @@ impl Indexer {
                     Some(ix) => {
                         // File ke baad ke badlav indexer log se lagayega; tab tak search unhe delta se padhti hai.
                         slot.file_ts.store(ix.indexed_ts, Ordering::Release);
-                        ix
+                        RwLock::new(ix)
                     }
                     None => {
                         // Koi file ab kaam ki nahi: uske liye log bachane ki zaroorat nahi.
@@ -370,14 +377,16 @@ impl Indexer {
                         let ix = self.build(vc, 0, all_cores(), &AtomicBool::new(false))?;
                         ix.retune_if_needed();
                         slot.dirty.store(ix.len(), Ordering::Relaxed);
+                        let ix = RwLock::new(ix);
+                        self.retune_from_storage(&ix, vc, false)?;
                         ix
                     }
                 };
                 // `maint` lock ke andar aur abhi khaali tha: set fail nahi ho sakta.
                 let _ = slot.vc.set(*vc);
                 slot.waiting.store(0, Ordering::Relaxed);
-                slot.bytes.store(ix.memory_bytes(), Ordering::Relaxed);
-                let _ = slot.graph.set(RwLock::new(ix));
+                slot.bytes.store(rd(&ix).memory_bytes(), Ordering::Relaxed);
+                let _ = slot.graph.set(ix);
             }
         }
         self.enqueue(vc.index_id); // build ke dauran (ya file ke baad) aaye commits
@@ -421,7 +430,7 @@ impl Indexer {
             ix.add(key[prefix.len()..].to_vec(), &v, ts)?;
         }
         drop(snap); // graph jodne mein minutes lag sakte hain: tab tak MVCC GC na roko
-        if ix.link(ts, threads, stop) {
+        if ix.link(ts, threads, stop)? {
             Ok(ix)
         } else {
             Err(stopped())
@@ -536,6 +545,7 @@ impl Indexer {
             loads: self.policy.loads.load(Ordering::Relaxed),
             rejected_files: self.policy.rejected.load(Ordering::Relaxed),
             cleanups: self.policy.cleanups.load(Ordering::Relaxed),
+            retrains: self.policy.retrains.load(Ordering::Relaxed),
             ..AnnStats::default()
         };
         let now = Instant::now();
@@ -804,6 +814,7 @@ mod tests {
                 m: None,
                 ef: None,
                 recall: Some(90),
+                ..HnswSettings::default()
             }),
         };
         let mut ix = AnnIndex::new(&col, HnswParams::default()).unwrap();
@@ -820,7 +831,7 @@ mod tests {
         let ix = graph(5_000);
         let counting = Counting(&ix.hnsw, AtomicUsize::new(0));
         let ef = tune_on(&counting, 0.9, TUNE_K, TUNE_SAMPLES, 1);
-        assert_eq!(ef, ix.hnsw.tune_ef(0.9, TUNE_K, TUNE_SAMPLES));
+        assert_eq!(Some(ef), ix.hnsw.tune_ef(0.9, TUNE_K, TUNE_SAMPLES));
         // Har sample: ground truth ke 3 chunk + ids + kam se kam ek search.
         assert!(counting.1.load(Ordering::Relaxed) >= 5 * TUNE_SAMPLES);
     }
