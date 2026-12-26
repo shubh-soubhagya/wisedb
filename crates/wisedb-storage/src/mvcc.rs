@@ -259,7 +259,7 @@ fn expire_of(stored: &[u8]) -> u64 {
 }
 
 // Value ko `Some((value, expire_at))` (Put) ya `None` (Delete) mein kholo. Expiry yahan **nahi** dekhte.
-fn decode_value(stored: &Bytes) -> Result<Option<(Value, u64)>> {
+pub(crate) fn decode_value(stored: &Bytes) -> Result<Option<(Value, u64)>> {
     match stored.first() {
         Some(&TAG_PUT) => Ok(Some((stored.slice(1..), 0))),
         Some(&TAG_TTL) if stored.len() >= TTL_HEADER && stored[1] == TTL_FORMAT => {
