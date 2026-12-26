@@ -63,6 +63,15 @@ fn parse_peers(
     Ok(out)
 }
 
+// `--join` ka address: README jaisa khaali `host:port` ho to is node ki peer security wala scheme lagao.
+fn join_target(addr: &str, peer_scheme: &str) -> String {
+    if addr.contains("://") {
+        addr.to_string()
+    } else {
+        format!("{peer_scheme}://{addr}")
+    }
+}
+
 // "http://host:port" ya "https://host:port" se sirf "host:port".
 fn bare(addr: &str) -> &str {
     addr.trim_start_matches("https://")
@@ -424,7 +433,7 @@ fn run() -> Result<(), String> {
                     // use learner banata hai (leader ko is node se baat karni padti hai), phir voter.
                     (None, Some(leader)) => {
                         let node = Arc::clone(&node);
-                        let leader = leader.clone();
+                        let leader = join_target(leader, peer_scheme);
                         let me = self_addr.clone().ok_or("self addr nahi")?;
                         tokio::spawn(async move {
                             if node.is_initialized().await.unwrap_or(true) {
@@ -520,5 +529,20 @@ fn main() {
     if let Err(e) = run() {
         eprintln!("error: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Bina scheme ke address par gRPC client jud hi nahi sakta tha: `--join host:port` hamesha "transport error" deta tha.
+    #[test]
+    fn join_accepts_a_bare_address_or_a_url() {
+        assert_eq!(
+            join_target("10.0.0.1:7901", "https"),
+            "https://10.0.0.1:7901"
+        );
+        assert_eq!(join_target("http://a:1", "https"), "http://a:1");
     }
 }
