@@ -222,6 +222,7 @@ impl AnnIndex {
         self.next_node = meta.next_node;
         self.epoch = meta.epoch;
         self.indexed_ts = ts;
+        self.changed_ts = ts;
         // `ef` usi target ke liye tuna gaya ho tabhi kaam ka; warna indexer dobara chunega.
         if meta.recall == recall_code(vc) {
             self.tuned_ef = AtomicUsize::new(meta.tuned_ef as usize);

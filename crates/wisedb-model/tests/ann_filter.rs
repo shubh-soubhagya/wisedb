@@ -215,6 +215,11 @@ fn a_partition_search_matches_brute_force_on_every_kind_of_data() {
                     &s,
                     (0..3_000).map(|i| row(i, team(i), vector(group(i), i as u64, scale))),
                 );
+                // Graph pehle: apne se baad mein bane graph par purana snapshot chhoti ginti ko poora nahi maanta.
+                db.begin()
+                    .vector_search_ann(&s, "emb", &vector(0, 1, scale), 1, 64)
+                    .unwrap();
+                db.wait_ann_indexed();
                 let t = db.begin();
                 let (mut same, mut all) = (0, 0);
                 for q in 0..6 {
@@ -569,4 +574,103 @@ fn partition_settings_are_checked_and_stored_as_version_6() {
     let stats = db.table_stats(&s).unwrap();
     let big = stats.columns[&TEAM].eq_fraction(&text("big"), stats.rows);
     assert!((big - 0.6).abs() < 0.01, "{big}");
+}
+
+// 400 rows `team_of` ke hisaab se, graph mein lagi hui; iske baad indexer ruka hua.
+fn indexed(
+    db: &Arc<ModelDb>,
+    partition: Option<usize>,
+    new: impl Fn(i64) -> Vec<Datum>,
+) -> TableSchema {
+    let s = create(db, schema(Metric::L2, Quantization::None, partition));
+    put(db, &s, (0..400).map(new));
+    db.begin()
+        .vector_search_ann(&s, "emb", &vector(0, 1, 1.0), 1, 64)
+        .unwrap();
+    db.wait_ann_indexed();
+    s
+}
+
+#[test]
+fn rows_that_moved_away_do_not_use_up_the_search() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let s = indexed(&db, None, |i| row(i, team(i), vector(0, i as u64, 1.0)));
+    db.pause_ann_indexer(true);
+    let (q, big) = (vector(0, 9_999, 1.0), text("big"));
+    // Sabse paas wali 12 rows door chali gayin, par graph mein abhi purani jagah par hain.
+    let near = naive(&db.begin(), &s, &q, 12, &in_team(&big));
+    let away = |id: i64| vec![50.0 + id as f32; DIM];
+    put(
+        &db,
+        &s,
+        near.iter().map(|h| row(h.0, text("big"), away(h.0))),
+    );
+    let ask = Ask {
+        q: &q,
+        k: 5,
+        partition: None,
+        share: 0.6,
+    };
+    let (right, _) = checked(&db.begin(), &s, &ask, &in_team(&big)).unwrap();
+    assert_eq!(right, 5);
+}
+
+#[test]
+fn far_new_rows_do_not_hide_a_graph_search_that_fell_short() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    // Query ke paas sirf "mid"; "big" (100 rows) thodi door.
+    let s = indexed(&db, None, |i| {
+        let big = i % 4 == 0;
+        let v = vector(0, i as u64, 1.0);
+        let v = v.iter().map(|x| x + if big { 20.0 } else { 0.0 }).collect();
+        row(i, text(if big { "big" } else { "mid" }), v)
+    });
+    db.pause_ann_indexer(true);
+    // Delta mein `k` se zyada "big", par graph wali "big" rows se kahin door.
+    put(
+        &db,
+        &s,
+        (0..5).map(|i| row(5_000 + i, text("big"), vec![900.0; DIM])),
+    );
+    let q = vector(0, 9_999, 1.0);
+    let ask = Ask {
+        q: &q,
+        k: 3,
+        partition: None,
+        share: 0.9, // purane stats: beam chhota rahega
+    };
+    let got = checked(&db.begin(), &s, &ask, &in_team(&text("big")));
+    assert!(
+        got.is_none(),
+        "door wali rows ko pakka jawab bataya: {got:?}"
+    );
+}
+
+#[test]
+fn an_old_snapshot_is_not_told_that_a_short_answer_is_complete() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let s = indexed(&db, Some(TEAM), |i| {
+        row(i, team(i), vector(0, i as u64, 1.0))
+    });
+    let old = db.begin();
+    let small = text("small3");
+    let mut t = db.begin();
+    let gone = naive(&t, &s, &[0.0; DIM], 100, &in_team(&small));
+    assert!(!gone.is_empty());
+    for (id, _) in &gone {
+        t.delete_row(&s, &[Datum::Int(*id)]).unwrap();
+    }
+    t.commit().unwrap();
+    db.wait_ann_indexed();
+    // Rows graph se ja chuki hain, par `old` ko abhi dikhti hain: `None`, taaki list wala poora raasta chale.
+    let ask = Ask {
+        q: &[0.0; DIM],
+        k: 5,
+        partition: Some(small.clone()),
+        share: 1.0,
+    };
+    assert!(checked(&old, &s, &ask, &in_team(&small)).is_none());
 }

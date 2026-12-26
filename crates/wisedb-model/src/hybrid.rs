@@ -449,17 +449,17 @@ impl ModelTxn {
                 // Graph ka kram exact ho to `k` milte hi ruk sakte hain; codes ho to rerank ke liye aur.
                 let enough = g.candidates(k, beam);
                 let pks: Vec<Vec<u8>> = ids.iter().filter_map(|n| g.rev.get(n).cloned()).collect();
-                Ok(Some((pks, g.indexed_ts, all, enough)))
+                Ok(Some((pks, (g.indexed_ts, g.changed_ts), all, enough)))
             })?;
-            let Some((pks, indexed_ts, all, enough)) = found else {
+            let Some((mut pks, (indexed_ts, changed_ts), all, enough)) = found else {
                 return Ok(None);
             };
             for pk in &pks {
                 work.charge(key_bytes(pk)).map_err(ModelError::from)?;
             }
             let mut seen: HashSet<Vec<u8>> = HashSet::new();
-            // `sorted` source se `limit` matching rows tak.
-            let mut take = |source: Vec<Vec<u8>>, limit: usize| -> std::result::Result<(), E> {
+            // `sorted` source se `limit` matching rows tak; kitni mili.
+            let mut take = |source: Vec<Vec<u8>>, limit: usize| -> std::result::Result<usize, E> {
                 let mut passed = 0;
                 for pk in source {
                     if passed >= limit {
@@ -483,16 +483,25 @@ impl ModelTxn {
                     }
                     seen.insert(pk);
                 }
-                Ok(())
+                Ok(passed)
             };
             // Pehle apne uncommitted writes, phir graph mein na lage commits (paas wale pehle), phir graph.
             let own = self.pending.iter();
             let own = own.filter(|op| op.index_id == vc.index_id && op.vector.is_some());
             take(own.map(|op| op.pk.clone()).collect(), usize::MAX)?;
             let delta = self.delta_scored(vc, indexed_ts, query, None)?;
+            // Inki graph wali jagah purani hai: wahan se ginein to `enough` door ja chuki rows se bhar jaata, aur asli
+            // paas wali rows chhoot jaatin. Delta mein paas wali `k` pehle hi le li.
+            let moved: HashSet<&[u8]> = delta.iter().map(|(_, pk)| pk.as_slice()).collect();
+            pks.retain(|pk| !moved.contains(pk.as_slice()));
             take(delta.into_iter().map(|(_, pk)| pk).collect(), k)?;
-            take(pks, if all { usize::MAX } else { enough })?;
-            if hits.len() < k && !all {
+            let from_graph = take(pks, if all { usize::MAX } else { enough })?;
+            // Beam ke baahar ki rows kisi ne nahi dekhi. Isliye graph se hi `k` chahiye: delta / apni writes se bhari
+            // ginti ye kami chhupa deti.
+            let cut_short = !all && from_graph < k;
+            // Graph is snapshot ke baad badla: yahan dikhne wali rows usme se hat chuki ho sakti hain.
+            let ahead = changed_ts > self.txn.read_ts().0 && hits.len() < k;
+            if cut_short || ahead {
                 return Ok(None);
             }
         }

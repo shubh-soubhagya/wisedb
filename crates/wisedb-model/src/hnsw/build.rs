@@ -115,8 +115,9 @@ impl Hnsw {
                 })
                 .collect(),
         );
-        let graph = &*self; // threads ko sirf padhne wala borrow
-                            // Khaali graph (ya group): pehla naya node entry.
+        // Threads ko sirf padhne wala borrow.
+        let graph = &*self;
+        // Khaali graph (ya group): pehla naya node entry.
         let start = |nodes: &[u32]| {
             let (n, group) = (nodes[0], graph.group_of(nodes[0]));
             Mutex::new(graph.entry_of(group).unwrap_or((n, graph.links.level(n))))
