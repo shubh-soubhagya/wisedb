@@ -31,8 +31,8 @@ Note: list ke claims code padh kar the; P0 ke teeno maine pehle verify/reproduce
 - [ ] Compression nahi (prefix + LZ4/Zstd).
 
 ## P1: Cluster (Raft)
-- [ ] Snapshot = poore DB ka JSON memory mein: chunked checkpoint stream.
-- [ ] Snapshot message 256 MB cap.
+- [x] **Chunked checkpoint snapshot** (Day 68): files tukdon mein, crc + `verify`, atomic swap. Decision 0060. Tests: `wisedb-storage/src/db/checkpoint_tests.rs`, `wisedb-model/tests/checkpoint.rs`, `wisedb-raft/tests/snapshot.rs`, `wisedb-server/tests/cluster.rs` (token, mTLS). Baaki: nodes ke beech delta nahi, poora data jaata hai.
+- [x] Snapshot message 256 MB cap (Day 68): har tukda max 4 MiB. Purane version wale node ko JSON sirf 64 MiB tak.
 - [x] **Raft apply batching** (Day 35): max 256 entries, ek `sync()`, har entry ka apna result, `--apply-sync`. Tests: `batch_apply.rs` (2), `cluster.rs::concurrent_writes_with_batch_apply_leave_three_nodes_identical`. Mutations (APPLIED): batch=1 -> fail, logical error swallow -> fail. Bench: Raft 1-node 16 proposers 190 -> 270 (chhota gain).
 - [ ] Log/RPC JSON: bincode/prost.
 - [x] **Dynamic membership** (Day 34): `AddLearner`/`ChangeMembership`/`RemoveNode`/`ClusterStatus`, `--join`, `Op::AdminAddNode/AdminRemoveNode/AdminStatus` (admin token). Tests: `fourth_node_joins_as_learner_then_voter_and_data_is_identical`, `admin_commands_over_execute_add_remove_and_need_the_admin_token`, `two_simultaneous_membership_changes_are_serialized_and_both_succeed`. Mutations (APPLIED): admin check `if false` -> fail; membership list lock se pehle -> fail. Limits: hata hua node khud band nahi hota; node apne listen address se alag address advertise nahi kar sakta.

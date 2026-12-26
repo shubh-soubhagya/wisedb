@@ -91,8 +91,8 @@ Docs intent ke hisaab se folders mein baante gaye hain. Index: [docs/README.md](
 | [docs/concepts/merge-iterator.md](docs/concepts/merge-iterator.md) | Merge iterator ka concept. | Scan ka dil samajhne ke liye. |
 | [docs/concepts/bloom-filter.md](docs/concepts/bloom-filter.md) | Bloom filter kya hai, false positive, double hashing, stable hash. | "Nahi hai" ka jawab disk padhe bina. |
 | [docs/daily-log/day-04-sstable-writer.md](docs/daily-log/day-04-sstable-writer.md) | Day 4 ka kaam: writer, tests, plan se alag baatein, Day 5 ke notes. | Roz ka record. |
-| [crates/wisedb-model/](crates/wisedb-model/) | Day 15: data models crate (Cargo.toml, src/{lib,datum,encoding,keys,schema,catalog,store,vector,hnsw,ann,ann_file,indexer,hybrid,quant,error}.rs, `hnsw/`, `quant/`, `indexer/{upkeep,retune}.rs`). | Code. |
-| [crates/wisedb-model/tests/](crates/wisedb-model/tests/) | `encoding_props.rs` (order checkpoint), `catalog.rs`, `store.rs`, `vector.rs`, `hnsw.rs`, `ann.rs`, `ann_async.rs`, `ann_persist.rs`, `ann_quant.rs`, `hnsw_quant.rs`, `hybrid.rs`, `ann_filter.rs` (Day 63). | Tests. |
+| [crates/wisedb-model/](crates/wisedb-model/) | Day 15: data models crate (Cargo.toml, src/{lib,datum,encoding,keys,schema,catalog,store,vector,hnsw,ann,ann_file,indexer,hybrid,quant,checkpoint,error}.rs, `hnsw/`, `quant/`, `indexer/{upkeep,retune,install}.rs`). | Code. |
+| [crates/wisedb-model/tests/](crates/wisedb-model/tests/) | `encoding_props.rs` (order checkpoint), `catalog.rs`, `store.rs`, `vector.rs`, `hnsw.rs`, `ann.rs`, `ann_async.rs`, `ann_persist.rs`, `ann_quant.rs`, `hnsw_quant.rs`, `hybrid.rs`, `ann_filter.rs` (Day 63), `checkpoint.rs` (Day 68). | Tests. |
 | [docs/concepts/key-encoding.md](docs/concepts/key-encoding.md) | Key encoding concept. | Docs. |
 | [docs/daily-log/day-15-key-encoding-catalog.md](docs/daily-log/day-15-key-encoding-catalog.md) | Day 15 record. | Roz ka record. |
 | [docs/decisions/0013-key-encoding-and-catalog.md](docs/decisions/0013-key-encoding-and-catalog.md) | Day 15 faisle. | Docs. |
@@ -126,6 +126,8 @@ Docs intent ke hisaab se folders mein baante gaye hain. Index: [docs/README.md](
 | [docs/daily-log/day-23-server-cli.md](docs/daily-log/day-23-server-cli.md) | Day 23 record. | Roz ka record. |
 | [docs/decisions/0021-server-cli.md](docs/decisions/0021-server-cli.md) | Day 23 faisle. | Docs. |
 | [crates/wisedb-raft/](crates/wisedb-raft/) | Day 24-25: openraft (src/{lib,types,store,sm,network,node}.rs, tests/cluster.rs). | Code. |
+| [crates/wisedb-raft/src/snapshot.rs](crates/wisedb-raft/src/snapshot.rs) | Day 68: snapshot files + tukdon mein: bhejna, lena, jaanch, safai, log purge ki rok. Tests: `tests/snapshot.rs`. | RAM database ke size par nirbhar nahi. |
+| [scripts/snapshot/join.py](scripts/snapshot/join.py) | Day 68: naya node judne ka waqt aur dono taraf ki RAM (asli processes). | `docs/benchmark.md` ke numbers. |
 | [crates/wisedb-server/src/cluster.rs](crates/wisedb-server/src/cluster.rs) | Cluster mode backend, `transport.rs` (gRPC Raft transport). | Code. |
 | [docs/concepts/raft.md](docs/concepts/raft.md) | Raft concept. | Docs. |
 | [docs/daily-log/day-24-25-raft.md](docs/daily-log/day-24-25-raft.md) | Day 24-25 record. | Roz ka record. |
@@ -333,6 +335,7 @@ Docs intent ke hisaab se folders mein baante gaye hain. Index: [docs/README.md](
 | [src/manifest.rs](crates/wisedb-storage/src/manifest.rs) | Append-only crc-wala manifest: kaun si SSTable live hai, kaun se WAL bekaar. | Crash ke baad sahi state, directory ki files dekhkar nahi. |
 | [src/fsutil.rs](crates/wisedb-storage/src/fsutil.rs) | `sync_dir`: directory fsync (unix). | File banne/rename ka record bhi power cut se bache. |
 | [src/db_tests.rs](crates/wisedb-storage/src/db_tests.rs) | Db ke tests (flush, recovery, concurrency, model proptest). | Engine ka behaviour public API se verify hota hai. |
+| [src/db/checkpoint.rs](crates/wisedb-storage/src/db/checkpoint.rs) | Day 68: `Db::checkpoint` (cut, pins, hard links) aur chalte database mein checkpoint lagana (`prepare_install`, `commit_install`). Tests: `src/db/checkpoint_tests.rs`. | Naya node files se database pata hai; crash par poora purana ya poora naya. |
 
 ## Jo repo mein nahi hai (par folder mein ban jaata hai)
 

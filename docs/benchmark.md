@@ -290,3 +290,18 @@ raftaar, parser / executor ke bina (poore statement ka end-to-end waqt alag se n
 
 Partition ki RAM +8 bytes/vector (817 -> 825). Bina filter ki search ki raftaar wahi: SIFT 200k, `ef` 80, teen runs 4159 / 4113 / 4189
 -> 4184 / 4163 / 4191 QPS, recall 0.9908 dono. Ryzen 5 5500U, charger par, cache garam.
+
+## Day 68: naya node snapshot se (`scripts/snapshot/join.py`)
+
+Do alag `wisedb-server` processes, gRPC loopback, release build, 6500 Raft entries (leader ka log kat chuka). Waqt = naye process ke
+start se voter banne tak. RAM = is dauran sabse zyada working set. "Pehle" = Day 63 ka binary (poora JSON).
+
+| data | binary | juda | leader RAM | naye node ki RAM |
+|---|---|---|---|---|
+| 20 MB (19,500 rows) | pehle | 9.4 s | 465 MB | 390 MB |
+| 20 MB | ab | 1.0 s | 18 MB | 16 MB |
+| 52 MB (52,000 rows) | pehle | nahi juda (75 s baad roka) | 1247 MB | 14 MB |
+| 520 MB (520,000 rows) | ab | 12.2 s | 32 MB | 28 MB |
+
+Join se pehle leader ki RAM 13-58 MB thi. Har case ka ek hi run, Ryzen 5 5500U, battery par (18%), tukda 1 MiB. Asli network par
+naapa nahi: tukde ek ke baad ek jaate hain, isliye RTT badhne par waqt badhega.
