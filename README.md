@@ -74,6 +74,7 @@ Phir REPL mein, jaise: `kw_make kw_tbl users ( id t_int, name t_text ) kw_key ( 
 - Cluster membership fixed (node jodna/hatana nahi); cluster mode mein transaction ke andar read sirf writes se pehle (commit par jaanch, decision 0057).
 - Cluster mein ~43 sequential writes/s (3 nodes par fsync); single node ~340 autocommit writes/s, ~15k rows/s batch mein.
 - HNSW graph `<data>/ann/*.hnsw` mein checkpoint hota hai (50k badlav ya 5 minute). Pehle checkpoint se pehle, ya file kharab ho to, restart ke baad pehli query par poora build.
+- Vector index quantization (`sq8` / `pq` / `binary`): f32 sirf disk par rehta hai, RAM mein codes. Build aur retrain ke dauran poore f32 thodi der RAM mein aate hain.
 - Bina index wale filter par poori table scan hoti hai (hybrid mein 3x dheema).
 - `EveryN` WAL mode mein process crash par ~N-1 acknowledged writes kho sakte hain.
 

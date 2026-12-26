@@ -1,0 +1,4 @@
+variant,m,ef_construction,ef,n,dim,queries,recall1,recall10,recall100,qps_1t,qps_mt,threads,p50_us,p99_us,dist_per_query,visited_per_query,heap_ops_per_query,build_s,bytes_per_vec,peak_rss_mb
+pq_x16,16,200,160,1000000,128,1000,0.9930,0.9905,NaN,2119,10473,6,457.1,733.8,2871,2730,1038,178.8,209,3724
+pq_x16,16,200,320,1000000,128,1000,0.9950,0.9977,NaN,1313,5924,6,774.9,1129.8,4979,4838,1902,178.8,209,3724
+pq_x16,16,200,640,1000000,128,1000,0.9950,0.9987,NaN,710,3383,6,1403.7,2229.2,8584,8443,3533,178.8,209,3724
