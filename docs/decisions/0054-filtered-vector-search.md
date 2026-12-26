@@ -45,3 +45,13 @@
 - Query se door wale filter (OOD) par graph mushkil hai: wahi `ef` par recall kam, partition graph mein bhi. `ef` badhao.
 - `dot` metric aur ek hi guchhe wale chhote partition par recall ~0.83-0.92: sirf unhi rows ka aam index bhi itna hi deta hai.
 - Stats na hon to (partition ke alawa) list wala raasta hi chalta hai.
+
+## Review ke baad: graph se peeche/aage ke commits
+
+`checked_search` teen haalaton mein galat ya adhoora jawab de sakta tha (graph aur snapshot alag samay par hon):
+
+- Delta mein badli hui rows graph mein purani jagah par milti hain. Unhe candidates ki ginti mein nahi lete, warna asli
+  paas wali rows chhoot jaati hain.
+- Beam poora graph na dekhe to `k` matching rows **graph se** chahiye. Delta ki door wali rows se bhari ginti nahi chalti.
+- Graph ka aakhri badlav (`AnnIndex::changed_ts`) snapshot ke baad ka ho aur `k` se kam mile to `None`: list wala raasta
+  snapshot se poora jawab deta hai. Keemat: graph banne se pehle shuru hui transaction mein chhote partition dheeme.

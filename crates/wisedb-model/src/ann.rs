@@ -83,6 +83,9 @@ pub struct AnnIndex {
     pub(crate) epoch: u64,
     /// Is ts tak ke saare commits graph mein hain; isse aage wale search index log se uthati hai.
     pub(crate) indexed_ts: u64,
+    /// Graph ke aakhri asli badlav ka ts. Isse purane snapshot ko dikhne wali rows graph se hat chuki ho sakti hain.
+    /// (`indexed_ts` bina kisi vector ke badle bhi badhta hai, aur batch ke beech mein peeche rehta hai.)
+    pub(crate) changed_ts: u64,
     target: Option<f64>, // recall target (0..=1); `None` = auto-tune band
     /// Schema mein maangi gayi quantization (graph mein sach mein hai ya nahi: `hnsw.is_quantized()`).
     pub(crate) quantization: Quantization,
@@ -112,6 +115,7 @@ impl AnnIndex {
             next_node: 0,
             epoch: 0,
             indexed_ts: 0,
+            changed_ts: 0,
             target: vc.hnsw.and_then(|h| h.recall).map(|p| f64::from(p) / 100.0),
             quantization: vc.hnsw.map_or(Quantization::None, |h| h.quantization),
             tuned_ef: AtomicUsize::new(0),
@@ -150,6 +154,7 @@ impl AnnIndex {
             1
         };
         self.indexed_ts = ts;
+        self.changed_ts = ts;
         if !self.hnsw.link_from(0, linkers, stop) {
             return Ok(false);
         }
@@ -271,6 +276,7 @@ impl AnnIndex {
         if self.is_stale(pk, ts) {
             return Ok(());
         }
+        self.changed_ts = self.changed_ts.max(ts);
         if let Some(Entry {
             node: Some(old), ..
         }) = self.pks.get(pk)
@@ -988,8 +994,9 @@ impl ModelTxn {
             .ok_or_else(|| ModelError::NotFound(format!("vector column `{column}`")))?;
         vc.hnsw = Some(settings);
         let id = vc.index_id;
-        schema.validate()?; // partition column ke niyam
-                            // Schema badlav kimti aur kam hote hain: hamesha Strict.
+        // Partition column ke niyam.
+        schema.validate()?;
+        // Schema badlav kimti aur kam hote hain: hamesha Strict.
         self.txn.note_table_durability(Some(Durability::Strict));
         Catalog::put_schema(&mut self.txn, &schema)?;
         // Purana graph (agar tha) naye settings se nahi bana: commit par hatega, agli search naya banayegi.

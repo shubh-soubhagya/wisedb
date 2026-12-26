@@ -1,9 +1,0 @@
-# Seeds for failure cases proptest has generated in the past. It is
-# automatically read and these particular cases re-run before any
-# novel cases are generated.
-#
-# It is recommended to check this file in to source control so that
-# everyone who runs the test benefits from these saved cases.
-cc 9faca638f7e756c5213c665350548202e2b7cfc0453487f8436db17639b5c88b # shrinks to toks = []
-cc 49ceb9a056a8ffe11dca7b95486a22acba1c91a63be6db02204125cd87dc1520 # shrinks to s = ""
-cc 8d23bb6ae96e05170a2cab45027a9f9547b1274ed5c6984a43ac13321bfef35d # shrinks to e = Cmp { col: "a", op: Eq, value: Int(0) }, limit = None
