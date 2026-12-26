@@ -469,3 +469,56 @@ fn a_cut_outlives_its_database() {
     drop(cut);
     assert_eq!(rows(&db), before);
 }
+
+// Jo compaction install se PEHLE ke lock ke intezaar mein thi use lock milne par kaam chhodna hai: wo lock naye data ko
+// kisi doosri compaction se nahi bachata, aur do compactions ek hi tables utha leti.
+#[test]
+fn a_compaction_lock_from_before_an_install_is_not_trusted() {
+    let tmp = tempdir().unwrap();
+    let source = open(&tmp.path().join("src"));
+    fill(&source, "new", 60);
+    source.checkpoint(tmp.path().join("cp")).unwrap();
+    let db = open(&tmp.path().join("db"));
+    fill(&db, "old", 60);
+    db.declare_family(&[b"gone/".to_vec()], CompactionStrategy::Leveled)
+        .unwrap();
+    let ctls = |db: &Db| -> Vec<(u32, Arc<FamilyCtl>)> {
+        let state = db.inner.snapshot();
+        let all = state.families.iter();
+        all.map(|(&id, f)| (id, Arc::clone(&f.ctl))).collect()
+    };
+    let old = ctls(&db);
+    assert!(old.iter().all(|(id, ctl)| db.inner.ctl_current(*id, ctl)));
+    install(&db, &tmp.path().join("cp")).unwrap();
+    assert!(!old.iter().any(|(id, ctl)| db.inner.ctl_current(*id, ctl)));
+    let new = ctls(&db);
+    assert_eq!(new.len() + 1, old.len());
+    assert!(new.iter().all(|(id, ctl)| db.inner.ctl_current(*id, ctl)));
+}
+
+// Flush file likh chuka ho par manifest mein na joda ho: install beech mein ghusta to purane data ki table naye manifest mein
+// jud jaati. `flush_gate` pakadna = flush beech mein. Intezaar yahan sirf galti pakadne ke liye hai: sahi code par install
+// kitni bhi der mein gate chhoone se pehle poora nahi ho sakta.
+#[test]
+fn an_install_waits_for_a_running_flush() {
+    let tmp = tempdir().unwrap();
+    let source = open(&tmp.path().join("src"));
+    fill(&source, "new", 60);
+    source.checkpoint(tmp.path().join("cp")).unwrap();
+    let db = Arc::new(open(&tmp.path().join("db")));
+    fill(&db, "old", 60);
+    db.flush().unwrap();
+    let old = rows(&db);
+    let gate = db.inner.flush_gate.lock().unwrap();
+    let (other, cp) = (Arc::clone(&db), tmp.path().join("cp"));
+    let installer = std::thread::spawn(move || install(&other, &cp));
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while std::time::Instant::now() < end {
+        assert!(!installer.is_finished(), "install flush ke beech ghus gaya");
+        std::thread::yield_now();
+    }
+    assert_eq!(rows(&db), old);
+    drop(gate);
+    installer.join().unwrap().unwrap();
+    assert_eq!(rows(&db), rows(&source));
+}
