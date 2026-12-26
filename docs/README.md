@@ -135,6 +135,7 @@ Repo ki har file ka kaam [../FILES.md](../FILES.md) mein hai. Har din ke test co
 - [0046-ttl-tombstone-compaction.md](decisions/0046-ttl-tombstone-compaction.md): TTL aur tombstone-heavy compaction.
 - [0047-stats-cost-planner-explain.md](decisions/0047-stats-cost-planner-explain.md): table stats, cost-based planner aur EXPLAIN.
 - [0052-hnsw-persistence-cleanup.md](decisions/0052-hnsw-persistence-cleanup.md): HNSW checkpoint file, replay, trim, cleanup.
+- [0053-vector-quantization.md](decisions/0053-vector-quantization.md): sq8 / pq / binary codes, storage se rerank, retrain, default.
 - [0048-aggregation-pipeline.md](decisions/0048-aggregation-pipeline.md): group / having / aggregates / top-n.
 
 ## Likhne ke niyam

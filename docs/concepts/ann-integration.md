@@ -1,5 +1,7 @@
 # ANN integration: HNSW + transactions + storage
 
+> **Day 62 se:** quantization wale index mein graph ke paas f32 vectors nahi, sirf codes hote hain. Kram hamesha storage ke asli vectors se banta hai (rerank). Dekho [decision 0053](../decisions/0053-vector-quantization.md).
+>
 > **Day 61 se:** graph disk par bhi checkpoint hota hai, restart par wahi file + index log. Dekho [decision 0052](../decisions/0052-hnsw-persistence-cleanup.md). Neeche "restart par vectors se banta hai" ab sirf fallback hai.
 >
 > **Day 36 se:** graph commit par nahi, background indexer se banta hai, aur search abhi-na-lagi entries bhi padhti hai. Dekho [decision 0030](../decisions/0030-async-ann-indexing.md). Neeche "commit ke baad apply" wali baat purani hai.
