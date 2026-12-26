@@ -801,3 +801,42 @@ Baatein:
 **Naapa nahi:** poora 1M / DBpedia 100k / GloVe 1.18M, thanda cache, hazaron partitions, kai threads par DB QPS, `k` 10 ke alawa,
 asli (banaye hue nahi) filters, parser / executor samet poora statement, paper wala asli ACORN-gamma construction, pq / binary filter
 ke saath bade data par (sirf chhote tests).
+
+## Day 64: IVF-Flat vs HNSW vs flat, aur drift
+
+`vecbench run --variants ivf_flat@x1,ivf_flat@x4,ivf_flat@x16` (`xN`: `nlist = N * sqrt(n)`), `scripts/vecbench/ivf.ps1`. `k` 10, 1000
+queries (Day 58 ke ground truth ke saath), 3 runs ka median, build aur "kai threads" 6. Flat: 100 queries, ek run. HNSW: M 16,
+efC 200. Har khane mein `QPS 1 thread / QPS 6 threads / p99 ms`, do naape hue points ke beech (log) se nikaala. Kachcha data:
+`docs/vector-results/day64/`.
+
+### SIFT1M (128d, L2)
+
+| index | build s | bytes/vector | recall 0.90 | 0.95 | 0.99 |
+|---|---|---|---|---|---|
+| ivf x1 (nlist 1000) | 9.6 | 556 | 1054 / 4469 / 1.6 | 675 / 2781 / 2.4 | 304 / 1187 / 4.9 |
+| ivf x4 (nlist 4000, default) | 33.0 | 558 | 1242 / 5766 / 1.4 | 857 / 3719 / 1.9 | 425 / 1773 / 3.7 |
+| ivf x16 (nlist 16000) | 206.1 | 565 | 862 / 3212 / 1.7 | 708 / 2473 / 2.2 | `nprobe` 128 par bhi 0.965 |
+| hnsw f32 | 177.3 | 689 | 5816 / 24061 / 0.3 | 3760 / 16487 / 0.4 | 1764 / 7675 / 0.8 |
+| hnsw sq8, rerank x4 | 177.3 | 305 + f32 rerank ke liye | (0.928 par 6448 / 29172 / 0.25) | 4937 / 22976 / 0.3 | 2353 / 10896 / 0.7 |
+| flat | 0.8 | 560 | | | exact: 9 / 45 / 134 |
+
+`nlist` 4000: `nprobe` 16 -> 0.832, 32 -> 0.923, 64 -> 0.972, 128 -> 0.991. Khud chuna hua `nprobe` (target 0.90 / 0.95 / 0.99): x1 0.882 /
+0.941 / 0.992, x4 0.894 / 0.949 / 0.986, x16 0.869 / 0.938 / 0.985. Yaani aksar target se neeche (default x4 par 0.1-0.6%, x16 par 0.5-3.1%): tuning stored vectors par hoti hai.
+
+### Drift (SIFT1M, nlist 4000, ek run)
+
+Aadhe data par training, baaki aadha ek-ek karke daala. "Bejod": koi bhi aadha. "Hata hua": naya aadha doosre clusters ka.
+
+| kram | haalat | recall@`nprobe` 32 / 64 | QPS 32 / 64 (1 thread) | p99 ms @64 | imbalance | error ratio | kitna waqt |
+|---|---|---|---|---|---|---|---|
+| bejod | insert ke baad | 0.917 / 0.970 | 1286 / 781 | 2.2 | 10.5 | 1.02 | 48 s (500k inserts, 1 thread) |
+| bejod | lists baanti (split) | 0.912 / 0.967 | 1349 / 840 | 1.6 | 2.0 | 1.02 | 2.8 s |
+| bejod | retrain | 0.923 / 0.972 | 1332 / 786 | 2.2 | 8.5 | 1.00 | 31.3 s |
+| hata hua | insert ke baad | 0.941 / 0.972 | 252 / 160 | 15.9 | 104 | 1.70 | 46.6 s |
+| hata hua | lists baanti (split) | 0.879 / 0.948 | 1412 / 860 | 1.7 | 2.0 | 1.70 | 17.4 s |
+| hata hua | retrain | 0.920 / 0.971 | 1139 / 693 | 2.4 | 7.9 | 1.00 | 31.3 s |
+
+- Drift ka nuksaan **recall mein nahi, raftaar mein** hai: naye vectors kuch hi lists mein thunste hain, wo bahut badi ho jaati hain,
+  utni hi `nprobe` par QPS 4-5 guna girti hai.
+- Split sasta hai aur raftaar lauta deta hai, par recall retrain se 2-4% neeche. Isliye retrain default, split flag ke peeche.
+- Bejod inserts par retrain se kuch khaas nahi milta.

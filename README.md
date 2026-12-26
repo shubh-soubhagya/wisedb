@@ -16,7 +16,7 @@ Rust mein bana ek hybrid multi-model database (learning project): LSM storage + 
 | Snapshots + GC | `TxnManager::snapshot()`, watermark se purane versions compaction mein hatte hain |
 | Performance | Group commit, block cache, EveryN buffering, criterion benchmarks |
 | Config + metrics | `DbOptions` TOML se (`wisedb.example.toml`), `tracing` logs, `Db::metrics()` counters |
-| Data model (`wisedb-model`) | Key encoding, schemas, catalog; `ModelStore`: relational (+ secondary index), wide-column, document, sab transaction mein; vectors + exact top-k search; HNSW graph (`Hnsw`, `FlatIndex`), `ModelDb`/`ModelTxn` se transactional ANN search, hybrid (filter + vector) query |
+| Data model (`wisedb-model`) | Key encoding, schemas, catalog; `ModelStore`: relational (+ secondary index), wide-column, document, sab transaction mein; vectors + exact top-k search; HNSW graph (`Hnsw`, `FlatIndex`) ya IVF lists (`Ivf`, Day 64), `ModelDb`/`ModelTxn` se transactional ANN search, hybrid (filter + vector) query |
 | Command layer (`wisedb-lang`) | `Op` enum, language TOML (command words tum bharte ho), generic parser |
 | Executor (`wisedb-exec`) | `Executor::execute(session, op)`: auto-commit ya `Begin`/`Commit`, planner, exact/ANN/hybrid `Nearest` |
 | Server + CLI (`wisedb-server`, `wisedb-cli`) | gRPC `Execute(text)`, sessions, REPL: `wisedb-server --data d1 --lang <file>`, `wisedb-cli --lang <file>` |
@@ -77,6 +77,7 @@ Phir REPL mein, jaise: `kw_make kw_tbl users ( id t_int, name t_text ) kw_key ( 
 - Vector index quantization (`sq8` / `pq` / `binary`): f32 sirf disk par rehta hai, RAM mein codes. Build aur retrain ke dauran poore f32 thodi der RAM mein aate hain.
 - Bina index wale filter par poori table scan hoti hai. Vector search mein stats hon aur filter ~0.1% se bada ho to nahi: nazdeeki rows par seedha filter (decision 0054).
 - Vector index ka partition column (`{{KW_PARTITION_BY}}`) sirf `column == value` par tez hai; bina us shart ki search har partition ke graph mein chalti hai.
+- IVF vector index (`{{KW_IVF}}`, decision 0059) mein partition column aur quantization nahi. Bahut purani transaction (uske baad 4,096+ vector badlav) ki search poori table par exact chalti hai: sahi, par dheemi.
 - `EveryN` WAL mode mein process crash par ~N-1 acknowledged writes kho sakte hain.
 
 ## Performance (laptop, Windows 11, release bench)
