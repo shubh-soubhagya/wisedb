@@ -72,7 +72,7 @@ Note: list ke claims code padh kar the; P0 ke teeno maine pehle verify/reproduce
 - [x] **HNSW low-level speed** (Day 59): flat layout, visited pool, AVX2/AVX-512/NEON, prefetch. Decision 0050. Baaki: AVX-512/NEON chalaye nahi gaye; visited pool memory budget mein nahi.
 - [x] **HNSW parallel build + recall target** (Day 60): `insert_bulk`, `WITH (recall)`, reorder / early termination flags. Decision 0051. Baaki: `k > 10` ka recall naapa nahi. (Load ki peak RAM aur tuned `ef` persist: Day 61.)
 - [x] **HNSW persistence + cleanup** (Day 61): checkpoint file (crc, version, `last_applied_ts`), restart par load + log replay, deleted > 20% par background rebuild, insert ka hisaab read lock mein. Decision 0052. Test: `wisedb-model/tests/ann_persist.rs`. Baaki: cleanup mein do graph RAM mein (budget mein nahi); vector buffer badhte waqt copy write lock mein; expired (TTL) vectors cleanup shuru nahi karte; band karte waqt checkpoint nahi; power cut par `Async` + file ka kram sirf code se, test nahi.
-- [ ] Vector sirf f32, sab RAM mein (quantization).
+- [x] **Vector quantization + rerank** (Day 62): `sq8` / `pq` / `binary`, f32 RAM se bahar, storage se exact rerank, drift par retrain, graph file version 2. Decision 0053. Tests: `wisedb-model/tests/{ann_quant,hnsw_quant}.rs`. Baaki: build / retrain ke waqt f32 phir bhi RAM mein; thande cache par rerank naapa nahi; `pq` ka `m` DDL mein nahi; NEON kernel chalaya nahi.
 
 ## P2: Operations
 - [ ] Backup/restore, Prometheus `/metrics`, health/admin RPCs, format versioning, periodic scrub.

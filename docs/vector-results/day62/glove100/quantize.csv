@@ -1,0 +1,5 @@
+codec,n,dim,build_threads,build_s,quantize_s,graph_bytes_per_vec
+none,1183514,100,6,269.2,0.0,625
+sq8,1183514,100,6,269.2,0.4,281
+pq,1183514,100,6,269.2,6.3,206
+binary,1183514,100,6,269.2,0.8,205
