@@ -17,6 +17,9 @@
   `pq` / `binary` ki recall ek had ke upar jaati hi nahi, `ef` kitna bhi badhao. 4 se upar `sq8` ko kuch nahi mila.
 - **Quantizer sirf squared L2 ka andaaza deta hai.** Dot aur cosine us se `|v|^2` (4 bytes per vector) ke saath nikalte
   hain: ek hi raasta, aur zero vector ka cosine distance 1 hi rehta hai.
+- **Dot search mein query pehle data ki aam lambai tak scale hoti hai** (distance wapas asli paimane par). Codec data ke
+  paimane par seekha hai: review mein 1000 guna chhoti query par `sq8` ko 400 mein se 41 aur `binary` ko 17 sahi nateeje
+  mile the, ab 400. Dot ki ranking scale se nahi badalti. Lambai file mein nahi, load par rows se nikalti hai.
 - **1,000 vectors se chhota index f32 hi rehta hai**; badhne par upkeep thread codec train karke graph badal deta hai.
 - **Retrain:** training ke baad jude vectors kam se kam 1,000 (aur 20%) hon, aur unka average quantization error training
   wale ka 1.5 guna ho. Training wala error un ~10% vectors par naapa jaata hai jo training mein nahi the. Retrain = Day 61

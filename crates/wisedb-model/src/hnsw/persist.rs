@@ -210,7 +210,7 @@ impl Hnsw {
             let mut rows = vec![0u8; len as usize];
             r.take(&mut rows)?;
             r.end()?;
-            codes.set_rows(rows);
+            codes.set_rows(metric, rows);
             g.codes = Some(codes);
         } else {
             let mut bytes = vec![0u8; dim * 4];

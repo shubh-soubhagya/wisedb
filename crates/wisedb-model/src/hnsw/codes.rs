@@ -25,6 +25,8 @@ const ENCODE_CHUNK: usize = 1024;
 // Drift: training ke baad kam se kam itne naye vectors, aur unka average error training wale se itna guna.
 const DRIFT_MIN_NEW: u64 = 1_000;
 const DRIFT_RATIO: f64 = 1.5;
+// Data ki aam lambai itne nodes se naapte hain.
+const NORM_SAMPLE: usize = 1_000;
 
 /// Training ke baad data kitna badla: naye vectors ka average quantization error vs training ke waqt ka.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -56,11 +58,15 @@ pub(crate) struct Codes {
     stride: usize,
     code: usize,
     pub(super) drift: Drift,
+    // Dot: data ke vectors ki aam lambai (`set_rows` par rows se, file mein nahi). Baaki metrics mein 0.
+    usual_norm: f32,
 }
 
 /// Taiyaar query: andar wala (cosine ho to unit) vector, aur codes ho to uski distance table.
 #[derive(Debug, Default)]
 pub(super) struct Query {
+    // `v` asli query ka itna guna hai (sirf quantized dot search; warna `None`).
+    pub(super) scale: Option<f32>,
     pub(super) v: Vec<f32>,
     pub(super) table: Table,
     pub(super) norm_sq: f32,
@@ -77,6 +83,7 @@ impl Codes {
             stride,
             code,
             drift: Drift::default(),
+            usual_norm: 0.0,
         }
     }
 
@@ -210,8 +217,18 @@ impl Codes {
         })
     }
 
-    pub(super) fn set_rows(&mut self, data: Vec<u8>) {
+    pub(super) fn set_rows(&mut self, metric: Metric, data: Vec<u8>) {
         self.data = data;
+        if metric == Metric::Dot {
+            let nodes = self.data.len() / self.stride;
+            let every = nodes.div_ceil(NORM_SAMPLE).max(1);
+            let norms = || {
+                (0..nodes)
+                    .step_by(every)
+                    .map(|n| self.norm(self.row(n as u32)))
+            };
+            self.usual_norm = (norms().sum::<f32>() / norms().count().max(1) as f32).sqrt();
+        }
     }
 }
 
@@ -301,7 +318,7 @@ impl Hnsw {
             base: total / if held == 0 { nodes } else { held } as f64,
             ..Drift::default()
         };
-        codes.data = data;
+        codes.set_rows(self.metric, data);
         self.vectors = self.vectors.empty_like(self.dim); // f32 yahin chhoote
         self.codes = Some(codes);
         self.recount();
@@ -322,8 +339,21 @@ impl Hnsw {
     }
 
     // Query ko graph ke roop mein laao; codes ho to distance table bhi.
+    //
+    // Dot mein query ko data jitna lamba karte hain: ranking wahi rehti hai (har score utna hi guna), par codec data ke
+    // paimane par seekha hai, aur usse bahut chhoti / badi query us par gol hokar kho jaati. Inserts yahan nahi aate:
+    // unke scores do nodes ke scores se milaye jaate hain, to paimana asli hi chahiye.
     pub(super) fn prepare_query(&self, v: &[f32], q: &mut Query) {
         self.prepare(v, &mut q.v);
+        q.scale = None;
+        if let Some(c) = self.codes.as_ref().filter(|_| self.metric == Metric::Dot) {
+            let scale = c.usual_norm / (self.kernels.dot)(&q.v, &q.v).sqrt();
+            // Zero query, saare zero vectors, ya f32 ki seema: jaisi hai waisi.
+            if scale.is_normal() {
+                q.v.iter_mut().for_each(|x| *x *= scale);
+                q.scale = Some(scale);
+            }
+        }
         self.fill_table(q);
     }
 

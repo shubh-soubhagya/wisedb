@@ -285,6 +285,37 @@ fn restart_loads_codes_and_replays_later_writes() {
     }
 }
 
+// Dot: query data se bahut chhoti ho to use data ki aam lambai tak kheencha jaata hai. Wo lambai file mein nahi, codes se
+// dobara nikalti hai: restart ke baad bhi wahi (achhe) jawab.
+#[test]
+fn tiny_dot_queries_work_before_and_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let ask = |db: &Arc<ModelDb>, s: &TableSchema| {
+        let mut found = 0;
+        for q in 0..30 {
+            let q: Vec<f32> = vector(1_000_000 + q).iter().map(|x| x * 0.001).collect();
+            let exact = db.begin().vector_search(s, "emb", &q, 10).unwrap();
+            let got = hits(db, s, &q, 10);
+            let want: HashSet<i64> = exact.iter().map(id).collect();
+            found += got.iter().filter(|h| want.contains(&id(h))).count();
+        }
+        found
+    };
+    let s = {
+        let db = open(dir.path());
+        let s = create(&db, Metric::Dot, Quantization::Binary, None);
+        insert(&db, &s, 0..1_500, vector);
+        let found = ask(&db, &s);
+        assert!(found >= 255, "{found} / 300");
+        assert!(db.checkpoint_ann(index_id(&s)).unwrap());
+        s
+    };
+    let db = open(dir.path());
+    let found = ask(&db, &s);
+    assert_eq!(db.ann_stats().loads, 1);
+    assert!(found >= 255, "restart ke baad {found} / 300");
+}
+
 // Purane binary ki (version 1, f32) file quantized index ke liye: mana, storage se dobara build, jawab sahi. Yahi
 // kharab header, badla hua version aur beech se bigdi codes wali file par.
 #[test]
