@@ -54,6 +54,7 @@ fn create(
                 metric,
                 index_id: 0,
                 hnsw: Some(HnswSettings {
+                    m: Some(8), // debug build mein tez
                     quantization,
                     recall,
                     ..HnswSettings::default()
@@ -191,7 +192,9 @@ fn until(what: &str, mut ok: impl FnMut() -> bool) {
 fn answers_are_exact_distances_with_good_recall_and_less_memory() {
     let mut bytes = Vec::new();
     for metric in [Metric::L2, Metric::Cosine, Metric::Dot] {
-        for kind in [Quantization::None].into_iter().chain(KINDS) {
+        // Har metric x quantizer `hnsw_quant.rs` mein; yahan L2 par sab, baaki par ek.
+        let kinds = [Quantization::None].into_iter().chain(KINDS);
+        for kind in kinds.filter(|&k| metric == Metric::L2 || k == Quantization::Sq8) {
             let dir = tempfile::tempdir().unwrap();
             let db = open(dir.path());
             let s = create(&db, metric, kind, None);
@@ -240,7 +243,7 @@ fn answers_are_exact_distances_with_good_recall_and_less_memory() {
         }
     }
     // 32d: f32 128 bytes; Sq8 32, Pq 8 (+ 32 KB centroids, yahan 27 per vector), Binary 16. L2 wali chaar.
-    println!("bytes/vector [none, sq8, pq, binary] x 3 metrics: {bytes:?}");
+    println!("bytes/vector [none, sq8, pq, binary] L2, phir sq8 cosine, dot: {bytes:?}");
     assert!(bytes[1] + 90 < bytes[0]);
     assert!(bytes[2] + 85 < bytes[0]);
     assert!(bytes[3] + 105 < bytes[0]);
@@ -248,8 +251,11 @@ fn answers_are_exact_distances_with_good_recall_and_less_memory() {
 
 #[test]
 fn restart_loads_codes_and_replays_later_writes() {
-    for kind in KINDS {
-        for metric in [Metric::L2, Metric::Cosine] {
+    for metric in [Metric::L2, Metric::Cosine] {
+        for kind in KINDS {
+            if metric == Metric::Cosine && kind != Quantization::Sq8 {
+                continue;
+            }
             let dir = tempfile::tempdir().unwrap();
             let (s, before, bytes) = {
                 let db = open(dir.path());
@@ -384,43 +390,57 @@ fn a_small_index_is_quantized_once_it_grows() {
 // Data badal jaaye to codec ke error se pata chale, graph dobara bane, aur recall wapas aaye.
 #[test]
 fn drift_retrains_the_codec() {
-    for kind in KINDS {
-        let dir = tempfile::tempdir().unwrap();
-        let db = open(dir.path());
-        let s = create(&db, Metric::L2, kind, None);
-        insert(&db, &s, 0..1_500, vector);
-        answers(&db, &s);
-        // Usi tarah ka data: retrain nahi.
-        insert(&db, &s, 1_500..2_600, vector);
-        db.wait_ann_indexed();
-        assert!(!db.clean_ann(index_id(&s)).unwrap(), "{kind:?}");
-        assert_eq!(db.ann_stats().retrains, 0, "{kind:?}: bina drift ke");
-        db.set_ann_checkpoint_hook(Some(Arc::new(|at| {
-            // Retrain rok kar pehle ka recall naapo.
-            if at == "rebuilt" {
-                Err(std::io::Error::other("abhi nahi"))
-            } else {
-                Ok(())
-            }
-        })));
-        insert(&db, &s, 10_000..11_500, moved);
-        db.wait_ann_indexed();
-        assert!(
-            db.clean_ann(index_id(&s)).is_err(),
-            "{kind:?}: retrain chahiye tha"
-        );
-        let before = recall(&db, &s, moved, 80);
-        db.set_ann_checkpoint_hook(None);
-        assert!(db.clean_ann(index_id(&s)).unwrap(), "{kind:?}");
-        assert_eq!(db.ann_stats().retrains, 1);
-        let after = recall(&db, &s, moved, 80);
-        println!("{kind:?}: drift ke baad recall {before:.3}, retrain ke baad {after:.3}");
-        assert!(
-            after > 0.9 && after >= before,
-            "{kind:?}: {before} -> {after}"
-        );
-        assert!(!db.clean_ann(index_id(&s)).unwrap(), "ek baar kaafi");
-    }
+    std::thread::scope(|scope| {
+        for kind in KINDS {
+            scope.spawn(move || drift_retrains(kind));
+        }
+    });
+}
+
+fn drift_retrains(kind: Quantization) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let s = create(&db, Metric::L2, kind, None);
+    insert(&db, &s, 0..1_500, vector);
+    answers(&db, &s);
+    // Usi tarah ka data: retrain nahi.
+    insert(&db, &s, 1_500..2_600, vector);
+    db.wait_ann_indexed();
+    assert!(!db.clean_ann(index_id(&s)).unwrap(), "{kind:?}");
+    assert_eq!(db.ann_stats().retrains, 0, "{kind:?}: bina drift ke");
+    db.set_ann_checkpoint_hook(Some(Arc::new(|at| {
+        // Retrain rok kar pehle ka recall naapo.
+        if at == "rebuilt" {
+            Err(std::io::Error::other("abhi nahi"))
+        } else {
+            Ok(())
+        }
+    })));
+    insert(&db, &s, 10_000..11_500, moved);
+    db.wait_ann_indexed();
+    assert!(
+        db.clean_ann(index_id(&s)).is_err(),
+        "{kind:?}: retrain chahiye tha"
+    );
+    let before = recall(&db, &s, moved, 80);
+    // Drift ka hisaab file mein bhi: restart ke baad retrain phir bhi due hai.
+    db.set_ann_checkpoint_hook(None);
+    assert!(db.checkpoint_ann(index_id(&s)).unwrap());
+    drop(db);
+    let db = open(dir.path());
+    db.pause_ann_indexer(true); // upkeep thread humse pehle retrain na kare
+    first(&db, &s, &vector(1));
+    assert_eq!(db.ann_stats().loads, 1);
+    assert!(db.clean_ann(index_id(&s)).unwrap(), "{kind:?}");
+    assert_eq!(db.ann_stats().retrains, 1);
+    db.pause_ann_indexer(false);
+    let after = recall(&db, &s, moved, 80);
+    println!("{kind:?}: drift ke baad recall {before:.3}, retrain ke baad {after:.3}");
+    assert!(
+        after > 0.9 && after >= before,
+        "{kind:?}: {before} -> {after}"
+    );
+    assert!(!db.clean_ann(index_id(&s)).unwrap(), "ek baar kaafi");
 }
 
 // Retrain chalte waqt searches aur writes: har likha hua vector turant mile, aur ant mein kuch na chhoote.
