@@ -31551,3 +31551,6 @@ Mutation checks 19, sab pakde gaye (do pehli baar bache, unke test jode). Usse p
 - `stream_deadline_ends_it...`: tez scan ne client ko 180+ nanhe HTTP/2 frames bhej diye aur `h2` ne connection kaata. Server ab chunk ko 256 bytes tak bharta
   hai. Purane main par yahi test 15/15 paas tha, par naya slow-reader test wahan bhi fail hota hai: kamzori purani thi.
 - `searches_and_writes_during_a_retrain...`: retrain do baar chala to hook ne wahi rows dobara delete ki. Main par bhi 15 mein 2 fail; test theek kiya.
+
+## HNSW snapshot search (decision 0064)
+cargo test --workspace 1 poora run: passed=777 failed=0 ignored=8. fmt, clippy aur doc -D warnings saaf. Mutation checks 13, sab pakde gaye.
