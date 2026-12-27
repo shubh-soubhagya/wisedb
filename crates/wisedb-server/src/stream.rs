@@ -4,10 +4,12 @@
 //! thread jo executor ka scan chalata hai) `send_timeout` par ruk jaata hai jab channel bhara ho, yaani client dheema ho
 //! to scan aage nahi bhaagta: memory mein hamesha ~`(buffer_chunks + 1) x chunk` se zyada rows nahi hoti.
 //! - Client stream band kare (receiver drop) -> `send` fail -> executor ka sink `false` -> scan aur snapshot turant chhoot.
+//! - Chhote chunks [`padded`] hote hain: HTTP/2 client bina padhe pade nanhe frames ginta hai aur had par connection kaat deta hai.
 //! - Client zinda par padh nahi raha -> `stream_idle` baad producer chhod deta hai (stream kata hua dikhta hai: `end_of_stream` nahi).
 
 use std::time::Duration;
 
+use prost::Message;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 use tonic::Status;
@@ -48,6 +50,22 @@ impl Default for StreamConfig {
             max_fetch_rows: 100_000,
         }
     }
+}
+
+// Isse chhote DATA frame ko h2 client "overhead" ginta hai (uska `DEFAULT_DATA_FRAME_OVERHEAD_THRESHOLD`).
+const MIN_CHUNK_BYTES: usize = 256;
+
+/// Chunk 256 bytes se chhota ho to utne tak bharti jodo.
+///
+/// h2 client har bina padhe `DATA` frame par `256 - len` ka kharcha jodta hai, aur window ke aadhe par "too_many_data_frames"
+/// keh kar poora connection band kar deta hai: 64 KiB window par ~180 nanhe chunks kaafi hain. Client bas thoda dheema ho
+/// (ya scan tez) to bina bharti ke sahi stream bhi toot jaata.
+pub fn padded(mut chunk: ResultChunk) -> ResultChunk {
+    let len = chunk.encoded_len();
+    if len < MIN_CHUNK_BYTES {
+        chunk.padding = vec![0; MIN_CHUNK_BYTES - len];
+    }
+    chunk
 }
 
 /// Channel ka bhejne wala hissa.
@@ -91,7 +109,7 @@ impl Emitter {
     // Ek chunk bhejo. `false` = receiver gaya ya padh nahi raha (ab scan rokna hai).
     fn send(&self, chunk: ResultChunk) -> bool {
         self.handle
-            .block_on(self.tx.send_timeout(Ok(chunk), self.idle))
+            .block_on(self.tx.send_timeout(Ok(padded(chunk)), self.idle))
             .is_ok()
     }
 
@@ -243,5 +261,48 @@ pub fn cursor_response(r: Result<CursorOutcome, CursorError>) -> pb::CursorRespo
             code: code as i32,
             ..Default::default()
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // `padding` field se pehle ka client: apne jaane-pehchaane fields.
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct OldChunk {
+        #[prost(uint32, tag = "1")]
+        statement: u32,
+        #[prost(message, optional, tag = "2")]
+        result: Option<pb::ResultSet>,
+        #[prost(string, tag = "4")]
+        error: String,
+        #[prost(bool, tag = "7")]
+        end_of_stream: bool,
+    }
+
+    // Chhota chunk 256 bytes tak bharta hai, bada waisa hi rehta hai, aur purana client dono wahi padhta hai jo pehle tha.
+    #[test]
+    fn small_chunks_are_padded_and_old_clients_ignore_the_padding() {
+        for n in [0, 1, 30, 1000] {
+            let rows: Vec<_> = (0..n).map(|i| vec![Datum::Int(i)]).collect();
+            let chunk = ResultChunk {
+                statement: 3,
+                result: Some(rows_to_pb(vec!["id".into()], &rows)),
+                end_of_stream: true,
+                ..Default::default()
+            };
+            let sent = padded(chunk.clone());
+            let bytes = sent.encode_to_vec();
+            assert!(bytes.len() >= MIN_CHUNK_BYTES, "{n}: {}", bytes.len());
+            assert_eq!(
+                sent.padding.is_empty(),
+                chunk.encoded_len() >= MIN_CHUNK_BYTES
+            );
+            let old = OldChunk::decode(&bytes[..]).unwrap();
+            assert_eq!(old, OldChunk::decode(&chunk.encode_to_vec()[..]).unwrap());
+            assert_eq!((old.statement, old.end_of_stream), (3, true));
+            assert_eq!(old.result, chunk.result);
+        }
     }
 }

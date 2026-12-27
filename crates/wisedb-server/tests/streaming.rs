@@ -411,6 +411,27 @@ async fn stream_deadline_ends_it_with_a_timeout_error_chunk() {
     assert!(!last.end_of_stream);
 }
 
+// Nanhe chunks (ek-ek row) aur client jo thodi der padhta nahi: h2 client chhote frames ginkar connection kaat deta tha
+// ("too_many_data_frames"). Ab har row aani chahiye.
+#[tokio::test]
+async fn a_slow_reader_of_tiny_chunks_keeps_its_connection() {
+    let mut s = start(stream_cfg(1, 1)).await;
+    let sess = open(&mut s.c).await;
+    big_table(&mut s.c, &sess, 3_000).await;
+    let mut reader = WiseDbClient::new(window_channel(s.addr.clone(), 64 * 1024).await);
+    let before = s.exec.rows_scanned();
+    let mut st = stream(&mut reader, &sess, "kw_get id kw_from t;").await;
+    // Client padhe bina ruka hai, server window bharne tak bhejta hai: ~180 bina padhe nanhe frames par connection katta tha.
+    let exec = Arc::clone(&s.exec);
+    wait_until("window bhar gayi", || exec.rows_scanned() - before >= 230).await;
+    let (mut rows, mut ended) = (0, false);
+    while let Some(c) = st.message().await.unwrap() {
+        rows += c.result.map_or(0, |r| r.rows.len());
+        ended |= c.end_of_stream;
+    }
+    assert_eq!((rows, ended), (3_000, true));
+}
+
 #[tokio::test]
 async fn cursor_pages_through_a_snapshot_and_closes_itself_when_done() {
     let mut s = start(stream_cfg(100, 4)).await;

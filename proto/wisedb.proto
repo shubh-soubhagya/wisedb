@@ -217,6 +217,9 @@ message ResultChunk {
   // Poori script ka aakhri chunk (safal). Stream isse pehle (error chunk ke bina) khatam ho to wo kata hua hai: client use
   // galti maane (server ka client ke dheema hone par chhodna, ya connection toot-na).
   bool end_of_stream = 7;
+  // Bharti: chhote chunk ko 256+ bytes karti hai, warna kuch HTTP/2 clients bahut saare nanhe frames ko hamla samajh kar
+  // connection kaat dete hain. Ismein koi jaankari nahi, padhna zaroori nahi.
+  bytes padding = 8;
 }
 
 message OpenCursorRequest {
