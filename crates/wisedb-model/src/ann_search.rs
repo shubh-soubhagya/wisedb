@@ -1,4 +1,4 @@
-//! IVF index par search, transaction ke snapshot ke saath.
+//! IVF aur HNSW index par search, transaction ke snapshot ke saath.
 //!
 //! Index hamesha taaza commits ka hota hai, snapshot kisi bhi waqt ka. Teen tarah ki rows ki index wali jagah is snapshot
 //! ke liye bharose layak nahi:
@@ -7,10 +7,11 @@
 //! - **nayi:** snapshot ke baad badli (index mein bhavishya wali jagah par, ya hat chuki).
 //!
 //! Inhe index search se bahar rakha jaata hai, taaki `k` ki jagah na khaayein, aur alag se snapshot ke vectors par jaancha
-//! jaata hai. Isliye "index se `k` poore mile?" ka jawab bhi sirf index ki rows se aata hai. Kam milein to `nprobe` double,
-//! aakhir mein saari lists.
+//! jaata hai. Isliye "index se `k` poore mile?" ka jawab bhi sirf index ki rows se aata hai. Kam milein to `nprobe` (HNSW:
+//! beam) double, aakhir mein saari lists.
 //!
-//! Snapshot itna purana ho ki "nayi" rows ki list hi na bache ([`AnnIndex::changed_after`]) to storage par exact search:
+//! Snapshot itna purana ho ki "nayi" rows ki list na index ko yaad ho ([`AnnIndex::changed_after`]) na commit log mein
+//! bachi ho, to storage par exact search:
 //! dheema, par sahi.
 //!
 //! `nprobe >= nlist` = brute force ka hi jawab, barabari ka kram (pk) samet.
@@ -20,13 +21,13 @@ use std::sync::Arc;
 
 use wisedb_storage::WorkMem;
 
-use crate::ann::{AnnIndex, ModelTxn};
+use crate::ann::{ann_epoch, AnnIndex, ModelTxn};
 use crate::encoding::{decode_key, encode_key};
-use crate::error::Result;
+use crate::error::{ModelError, Result};
 use crate::hnsw::SearchStats;
-use crate::indexer::{decode_log_value, Slot};
+use crate::indexer::{decode_log_value, log_from, split_log_key, trim_mark, Slot};
 use crate::ivf::nprobe_for_share;
-use crate::keys::vector_prefix;
+use crate::keys::{ann_log_prefix, prefix_end, vector_prefix};
 use crate::schema::{TableSchema, VectorColDef};
 use crate::store::{ModelStore, VectorHit};
 use crate::vector::{decode_vector, distance};
@@ -54,6 +55,9 @@ pub(crate) struct Changes {
     pub(crate) delta: Vec<Scored>,
     /// Apne likhe vectors.
     pub(crate) own: Vec<Pk>,
+    // Snapshot ke baad `seen` tak badli rows, commit log se. Aam taur par khaali aur `seen` = snapshot: index ko khud yaad hai.
+    logged: HashSet<Pk>,
+    seen: u64,
 }
 
 /// Index ka ek jawab.
@@ -70,6 +74,14 @@ pub(crate) fn sort_scored(rows: &mut [Scored]) {
     rows.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 }
 
+/// HNSW graph mein is snapshot par kya chhodna hai ([`AnnIndex::set_aside`]).
+pub(crate) struct Aside {
+    /// Aise nodes jinki jagah is snapshot par galat hai: search inhe raaste ke liye use karti hai, nateeje mein nahi.
+    pub(crate) nodes: HashSet<u64>,
+    /// Snapshot ke baad badli rows: inka purana vector storage mein.
+    pub(crate) newer: Vec<Pk>,
+}
+
 impl ModelTxn {
     /// Is slot mein IVF index hai? (Schema se nahi: purana transaction purani settings dekh sakta hai.)
     pub(crate) fn is_ivf(&self, slot: &Slot) -> Result<bool> {
@@ -77,20 +89,34 @@ impl ModelTxn {
     }
 
     // Is snapshot ka vector; `None` = row nahi, NULL, ya expire.
-    fn snapshot_distance(&self, q: &IvfQuery<'_>, pk: &[u8]) -> Result<Option<f32>> {
-        let mut key = vector_prefix(q.vc.index_id);
+    pub(crate) fn snapshot_distance(
+        &self,
+        vc: &VectorColDef,
+        query: &[f32],
+        pk: &[u8],
+    ) -> Result<Option<f32>> {
+        let mut key = vector_prefix(vc.index_id);
         key.extend_from_slice(pk);
         let Some(bytes) = self.txn.get(&key)? else {
             return Ok(None);
         };
-        let v = decode_vector(&bytes, usize::from(q.vc.dim))?;
-        Ok(Some(distance(q.vc.metric, q.query, &v)))
+        let v = decode_vector(&bytes, usize::from(vc.dim))?;
+        Ok(Some(distance(vc.metric, query, &v)))
     }
 
-    /// Index se alag jaanchne wali rows. **[`Self::ivf_probe`] se pehle** nikaalo: beech mein indexer aage badhe to bhi koi
+    /// Index se alag jaanchne wali rows (HNSW ke liye bhi). **Index search se pehle** nikaalo: beech mein indexer aage badhe to bhi koi
     /// badlav dono ke beech nahi chhootta.
     pub(crate) fn ivf_changes(&self, q: &IvfQuery<'_>) -> Result<Changes> {
-        let from = self.db.with_graph(q.slot, |g| Ok(g.indexed_ts))?;
+        let read_ts = self.txn.read_ts().0;
+        let (from, known) = self.db.with_graph(q.slot, |g| {
+            Ok((g.indexed_ts, g.changed_after(read_ts).is_some()))
+        })?;
+        let logged = if known {
+            None
+        } else {
+            self.logged_since_snapshot(q.vc)?
+        };
+        let (logged, seen) = logged.unwrap_or((HashSet::new(), read_ts));
         let mut latest: HashMap<Pk, _> = self.delta_latest(q.vc, from, q.only)?;
         let mut all = HashSet::new();
         let mut own = Vec::new();
@@ -116,7 +142,37 @@ impl ModelTxn {
             all.insert(pk);
         }
         sort_scored(&mut delta);
-        Ok(Changes { all, delta, own })
+        Ok(Changes {
+            all,
+            delta,
+            own,
+            logged,
+            seen,
+        })
+    }
+
+    // Index ko yaad na ho (jaise wo is transaction ke dauran hi bana) to commit log se: snapshot ke baad badli rows, aur
+    // kis ts tak dekha. `None` = log ka wo hissa trim ho chuka, badlav bahut zyada, ya data restore hua.
+    fn logged_since_snapshot(&self, vc: &VectorColDef) -> Result<Option<(HashSet<Pk>, u64)>> {
+        let read_ts = self.txn.read_ts().0;
+        let now = self.db.manager().begin();
+        if trim_mark(&now, vc.index_id)? > read_ts || ann_epoch(&now)? != ann_epoch(&self.txn)? {
+            return Ok(None);
+        }
+        let prefix = ann_log_prefix(vc.index_id);
+        let end = prefix_end(&prefix)
+            .ok_or_else(|| ModelError::Decode("prefix ka upper bound nahi".into()))?;
+        let mut rows = HashSet::new();
+        for (n, item) in now
+            .scan(&log_from(vc.index_id, read_ts + 1), &end)?
+            .enumerate()
+        {
+            if n >= RECENT {
+                return Ok(None);
+            }
+            rows.insert(split_log_key(&item?.0, prefix.len())?.1.to_vec());
+        }
+        Ok(Some((rows, now.read_ts().0)))
     }
 
     /// `nprobe` lists se sabse paas ke `take`. `None` = snapshot itna purana ki index se sahi jawab nahi ban sakta.
@@ -127,9 +183,8 @@ impl ModelTxn {
         take: usize,
         nprobe: usize,
     ) -> Result<Option<Probed>> {
-        let read_ts = self.txn.read_ts().0;
         self.db.with_graph(q.slot, |g| {
-            let Some(newer) = g.changed_after(read_ts) else {
+            let Some(newer) = g.newer_rows(changes) else {
                 return Ok(None);
             };
             let ivf = g.ivf()?;
@@ -210,17 +265,90 @@ impl ModelTxn {
                 }
                 continue;
             }
-            let mut near_delta = Vec::new();
-            self.keep_alive(q, changes.delta, k, &mut near_delta)?;
-            hits.extend(near_delta);
-            for pk in changes.own.into_iter().chain(probed.newer) {
-                if let Some(d) = self.snapshot_distance(q, &pk)? {
+            return self.merge_changes(q, k, hits, changes, probed.newer);
+        }
+    }
+
+    /// Index se mile `hits` mein alag rakhi rows jodo (snapshot par jaanch kar): sabse paas ke `k`.
+    pub(crate) fn merge_changes(
+        &self,
+        q: &IvfQuery<'_>,
+        k: usize,
+        mut hits: Vec<Scored>,
+        changes: Changes,
+        newer: Vec<Pk>,
+    ) -> Result<Vec<Scored>> {
+        let mut near_delta = Vec::new();
+        self.keep_alive(q, changes.delta, k, &mut near_delta)?;
+        hits.extend(near_delta);
+        for pk in changes.own.into_iter().chain(newer) {
+            if let Some(d) = self.snapshot_distance(q.vc, q.query, &pk)? {
+                hits.push((d, pk));
+            }
+        }
+        sort_scored(&mut hits);
+        hits.truncate(k);
+        Ok(hits)
+    }
+
+    /// Bina filter ki HNSW search: sabse paas ke `k`, snapshot par jaanche hue.
+    pub(crate) fn hnsw_hits(
+        &self,
+        q: &IvfQuery<'_>,
+        k: usize,
+        ef: usize,
+    ) -> Result<Vec<VectorHit>> {
+        let exact = || as_hits(self.exact(q, k, &mut WorkMem::unlimited())?);
+        let changes = self.ivf_changes(q)?;
+        // `want`: kitne nateejon ke liye candidates.
+        let (mut beam, mut want) = (ef.max(k), k);
+        loop {
+            let walked = self.db.with_graph(q.slot, |g| {
+                let Some(aside) = g.set_aside(&changes, q.only) else {
+                    return Ok(None);
+                };
+                let h = g.hnsw()?;
+                // f32 graph: beam ke saare candidates verify hote hain. Quantized: sabse paas ke `candidates`, neeche
+                // storage ke asli vectors se rerank.
+                let take = if h.is_quantized() {
+                    g.candidates(want, beam)
+                } else {
+                    beam
+                };
+                let accept = |node: u64| !aside.nodes.contains(&node);
+                // Aam haal mein kuch chhodna nahi: tab har candidate par hash lookup bhi nahi.
+                let filter: Option<&dyn Fn(u64) -> bool> = match aside.nodes.is_empty() {
+                    true => None,
+                    false => Some(&accept),
+                };
+                let found = h.search(q.query, take, beam, filter)?;
+                let usable = h.len().saturating_sub(aside.nodes.len());
+                let all = found.len() >= usable;
+                let pks: Vec<Pk> = found
+                    .into_iter()
+                    .filter_map(|(node, _)| g.rev.get(&node).cloned())
+                    .collect();
+                Ok(Some((pks, aside.newer, all, take >= usable)))
+            })?;
+            let Some((pks, newer, all, widest)) = walked else {
+                return exact();
+            };
+            let mut hits = Vec::with_capacity(pks.len());
+            for pk in pks {
+                if let Some(d) = self.snapshot_distance(q.vc, q.query, &pk)? {
                     hits.push((d, pk));
                 }
             }
-            sort_scored(&mut hits);
-            hits.truncate(k);
-            return Ok(hits);
+            // Expired (TTL) vectors graph mein rebuild tak rehte hain: kam pade to beam chaudi karke dobara.
+            if hits.len() >= k || all {
+                return as_hits(self.merge_changes(q, k, hits, changes, newer)?);
+            }
+            // Poori chaudai par bhi kuch nodes tak raasta nahi (graph ke alag tukde).
+            if widest {
+                return exact();
+            }
+            beam = beam.saturating_mul(2);
+            want = want.saturating_mul(2);
         }
     }
 
@@ -236,7 +364,7 @@ impl ModelTxn {
             if out.len() >= k {
                 break;
             }
-            if let Some(d) = self.snapshot_distance(q, &pk)? {
+            if let Some(d) = self.snapshot_distance(q.vc, q.query, &pk)? {
                 out.push((d, pk));
             }
         }
@@ -244,7 +372,12 @@ impl ModelTxn {
     }
 
     // Index ke bina: snapshot ke saare (ya `only` wale) vectors.
-    fn exact(&self, q: &IvfQuery<'_>, k: usize, work: &mut WorkMem) -> Result<Vec<Scored>> {
+    pub(crate) fn exact(
+        &self,
+        q: &IvfQuery<'_>,
+        k: usize,
+        work: &mut WorkMem,
+    ) -> Result<Vec<Scored>> {
         let Some(set) = q.only else {
             let column = &q.schema.columns[q.vc.col].name;
             let hits = ModelStore::vector_search(&self.txn, q.schema, column, q.query, k)?;
@@ -255,7 +388,7 @@ impl ModelTxn {
         };
         let mut hits = Vec::new();
         for pk in set {
-            if let Some(d) = self.snapshot_distance(q, pk)? {
+            if let Some(d) = self.snapshot_distance(q.vc, q.query, pk)? {
                 work.charge(pk.len() + std::mem::size_of::<Scored>())?;
                 hits.push((d, pk.to_vec()));
             }
@@ -272,16 +405,19 @@ impl ModelTxn {
         k: usize,
         nprobe: usize,
     ) -> Result<Vec<VectorHit>> {
-        self.ivf_search(q, k, nprobe, &mut WorkMem::unlimited())?
-            .into_iter()
-            .map(|(distance, pk)| {
-                Ok(VectorHit {
-                    pk: decode_key(&pk)?,
-                    distance,
-                })
-            })
-            .collect()
+        as_hits(self.ivf_search(q, k, nprobe, &mut WorkMem::unlimited())?)
     }
+}
+
+fn as_hits(rows: Vec<Scored>) -> Result<Vec<VectorHit>> {
+    rows.into_iter()
+        .map(|(distance, pk)| {
+            Ok(VectorHit {
+                pk: decode_key(&pk)?,
+                distance,
+            })
+        })
+        .collect()
 }
 
 // "Snapshot ke baad kya badla" ki yaad: itne aakhri badlav.
@@ -290,15 +426,43 @@ const RECENT: usize = 4_096;
 impl AnnIndex {
     /// Ye badlav index mein lag gaya. Badlav ts ke kram mein aate hain (log usi kram mein padha jaata hai).
     pub(crate) fn note_change(&mut self, pk: &[u8], ts: u64) {
-        if self.engine.ivf().is_none() {
-            return;
-        }
         if self.recent.len() >= RECENT {
             if let Some((ts, _)) = self.recent.pop_front() {
                 self.recent_from = ts;
             }
         }
         self.recent.push_back((ts, pk.to_vec()));
+    }
+
+    /// Snapshot ke baad index mein badli rows; `None` = pakka nahi pata.
+    fn newer_rows<'a>(&'a self, changes: &'a Changes) -> Option<HashSet<&'a [u8]>> {
+        let mut newer = self.changed_after(changes.seen)?;
+        newer.extend(changes.logged.iter().map(Vec::as_slice));
+        Some(newer)
+    }
+
+    /// HNSW search is snapshot par kin nodes ko chhode aur kin rows ko alag se jaanche. `only` = filter ka
+    /// matching set. `None` = snapshot itna purana ki graph se sahi jawab nahi ban sakta.
+    pub(crate) fn set_aside(
+        &self,
+        changes: &Changes,
+        only: Option<&HashSet<&[u8]>>,
+    ) -> Option<Aside> {
+        let newer: Vec<Pk> = self
+            .newer_rows(changes)?
+            .into_iter()
+            .filter(|pk| !changes.all.contains(*pk))
+            .filter(|pk| only.is_none_or(|set| set.contains(*pk)))
+            .map(<[u8]>::to_vec)
+            .collect();
+        // Naye insert ka graph mein node hi nahi: wo search ko mehnga nahi karta.
+        let nodes = changes
+            .all
+            .iter()
+            .chain(&newer)
+            .filter_map(|pk| self.pks.get(pk)?.node)
+            .collect();
+        Some(Aside { nodes, newer })
     }
 
     /// `ts` ke baad index mein badli rows. `None` = pakka nahi pata: utne purane badlav ab yaad nahi, ya index hi us

@@ -17,16 +17,15 @@ use std::collections::HashSet;
 use wisedb_storage::WorkMem;
 
 use crate::ann::{partition_value, vector_col, ModelTxn};
-use crate::ann_search::IvfQuery;
+use crate::ann_search::{sort_scored, Changes, IvfQuery};
 use crate::datum::Datum;
 use crate::encoding::{decode_key, encode_key};
 use crate::error::{ModelError, Result};
 use crate::hnsw::SearchStats;
 use crate::ivf::nprobe_for_share;
-use crate::keys::vector_prefix;
 use crate::schema::{Quantization, TableSchema, VectorColDef};
 use crate::store::ModelStore;
-use crate::vector::{decode_vector, distance};
+use crate::vector::distance;
 
 /// Row filter. (Abhi: secondary index par barabari, ya seedha pk list.)
 #[derive(Clone, Debug, PartialEq)]
@@ -301,70 +300,80 @@ impl ModelTxn {
                 matched,
             });
         }
-        let prefix = vector_prefix(vc.index_id);
         // PreFilter ke alawa sab ko index chahiye.
         let slot = match strategy {
             HybridStrategy::PreFilter => None,
             _ => Some(self.db.index(vc)?),
         };
-        let ivf = match &slot {
-            Some(slot) if self.is_ivf(slot)? => Some(slot),
+        // Filter ka matching set, index search ke liye.
+        let set: Option<HashSet<&[u8]>> = matching
+            .as_ref()
+            .filter(|_| slot.is_some())
+            .map(|m| m.iter().map(Vec::as_slice).collect());
+        let q = slot.as_ref().map(|slot| IvfQuery {
+            schema,
+            vc,
+            slot,
+            query,
+            only: set.as_ref(),
+        });
+        let ivf = match &q {
+            Some(q) if self.is_ivf(q.slot)? => Some(q),
             _ => None,
         };
         // Graph se kitne nateeje maangne hain; expired (TTL) vectors nikalne par kam padein to double.
         let mut want = k;
-        let mut scored = loop {
-            if let Some(slot) = ivf {
+        let scored = loop {
+            if let Some(q) = ivf {
                 // IVF mein ek hi raasta: lists scan, filter saath-saath.
                 strategy = HybridStrategy::FilteredAnn;
-                let set: Option<HashSet<&[u8]>> = matching
-                    .as_ref()
-                    .map(|m| m.iter().map(Vec::as_slice).collect());
-                let q = IvfQuery {
-                    schema,
-                    vc,
-                    slot,
-                    query,
-                    only: set.as_ref(),
-                };
-                break self.ivf_search(&q, k, opts.ef, work)?;
+                break self.ivf_search(q, k, opts.ef, work)?;
             }
             // `true` = graph mein is se aage bhi candidates ho sakte hain.
             let mut wider = false;
-            let mut cand: Vec<Vec<u8>> = match (strategy, &matching) {
-                (HybridStrategy::PreFilter, Some(m)) => m.clone(),
-                _ => {
-                    let set: Option<HashSet<&[u8]>> = matching
-                        .as_ref()
-                        .map(|m| m.iter().map(Vec::as_slice).collect());
-                    let slot = self.db.index(vc)?;
+            // `true` = graph mein aur maanne wali rows thi, par search un tak pahunchi nahi.
+            let mut missed = false;
+            // Graph se alag jaanchne wali rows (dekho `ann_search.rs`).
+            let mut apart = None;
+            let cand: Vec<Vec<u8>> = match (strategy, &matching, &q) {
+                (HybridStrategy::PreFilter, Some(m), _) => m.clone(),
+                (_, _, None) => Vec::new(), // slot sirf PreFilter mein nahi hota
+                (_, _, Some(q)) => {
+                    let changes = self.ivf_changes(q)?;
                     // Raasta tootne par dobara shuru karne ko kuch matching pks, poore set mein phaile hue.
                     let spread: Vec<&Vec<u8>> = matching.as_ref().map_or(Vec::new(), |m| {
                         (0..SEEDS)
                             .filter_map(|i| m.get(i * m.len() / SEEDS))
                             .collect()
                     });
-                    let (c, indexed_ts, more, used) = self.db.with_graph(&slot, |g| {
+                    let walked = self.db.with_graph(q.slot, |g| {
+                        let Some(aside) = g.set_aside(&changes, q.only) else {
+                            return Ok(None);
+                        };
+                        let usable = |node: u64| !aside.nodes.contains(&node);
+                        let nothing_aside = aside.nodes.is_empty();
                         let mut used = strategy;
                         let mut ef = opts.ef.max(want);
                         let seeds: Vec<u64> = spread
                             .iter()
                             .filter_map(|pk| g.pks.get(*pk)?.node)
+                            .filter(|&node| usable(node))
                             .collect();
                         let h = g.hnsw()?;
                         let live = h.len().max(1);
                         let found = loop {
-                            let accept = |node: u64| match &set {
-                                None => true,
-                                Some(set) => g
-                                    .rev
-                                    .get(&node)
-                                    .is_some_and(|pk| set.contains(pk.as_slice())),
+                            let accept = |node: u64| {
+                                (nothing_aside || usable(node))
+                                    && set.as_ref().is_none_or(|set| {
+                                        let pk = g.rev.get(&node);
+                                        pk.is_some_and(|pk| set.contains(pk.as_slice()))
+                                    })
                             };
                             let take = g.candidates(want, ef); // quantized: zyada candidates, neeche asli vectors se rerank
                             let mut st = SearchStats::default();
                             let found = match (used, &set) {
-                                (_, None) => h.search(query, take, ef, None)?,
+                                (_, None) if nothing_aside => h.search(query, take, ef, None)?,
+                                (_, None) => h.search(query, take, ef, Some(&accept))?,
                                 // Groups wale graph mein 2-hop nahi: har group mein aam raasta.
                                 (HybridStrategy::Acorn, Some(_)) if !h.is_grouped() => {
                                     h.search_acorn(query, take, ef, &accept, &seeds, true, &mut st)?
@@ -391,31 +400,36 @@ impl ModelTxn {
                         };
                         // Poore `want` mile aur graph mein aur bhi hain: aage maanga ja sakta hai.
                         let more = found.len() >= want && want < h.len();
+                        // Kam mile: graph mein itni hi thi, ya raasta nahi mila? (Ginna mehnga hai, isliye tabhi.)
+                        let missed = found.len() < want && {
+                            let there = match &set {
+                                None => h.len().saturating_sub(aside.nodes.len()),
+                                Some(set) => {
+                                    let nodes = set.iter().filter_map(|pk| g.pks.get(*pk)?.node);
+                                    nodes.filter(|&node| usable(node)).count()
+                                }
+                            };
+                            found.len() < there
+                        };
                         let c: Vec<Vec<u8>> = found
                             .into_iter()
                             .filter_map(|(node, _)| g.rev.get(&node).cloned())
                             .collect();
-                        Ok((c, g.indexed_ts, more, used))
+                        Ok(Some((c, aside.newer, (more, missed), used)))
                     })?;
-                    let mut c = c;
-                    wider = more;
-                    strategy = used;
-                    // Graph mein abhi na lage commits (filter ke andar wale).
-                    c.extend(self.delta_candidates(vc, indexed_ts, query, k, set.as_ref())?);
-                    // Is transaction ke apne (uncommitted) upserts jo filter maante hain.
-                    for op in &self.pending {
-                        if op.index_id == vc.index_id
-                            && op.vector.is_some()
-                            && set.as_ref().is_none_or(|s| s.contains(op.pk.as_slice()))
-                        {
-                            c.push(op.pk.clone());
+                    let Some((c, newer, (more, short), used)) = walked else {
+                        // Snapshot itna purana ki graph se sahi jawab nahi.
+                        if matching.is_some() {
+                            strategy = HybridStrategy::PreFilter;
+                            continue;
                         }
-                    }
+                        break self.exact(q, k, work)?;
+                    };
+                    (wider, missed, strategy) = (more, short, used);
+                    apart = Some((q, changes, newer));
                     c
                 }
             };
-            cand.sort();
-            cand.dedup();
             // Candidates aur unke scores (sort isi buffer par hota hai).
             for pk in &cand {
                 work.charge(key_bytes(pk))?;
@@ -423,27 +437,33 @@ impl ModelTxn {
             // Verify + exact distance, snapshot se.
             let mut scored: Vec<(f32, Vec<u8>)> = Vec::with_capacity(cand.len());
             for pk in cand {
-                let mut key = prefix.clone();
-                key.extend_from_slice(&pk);
-                if let Some(bytes) = self.txn.get(&key)? {
-                    let v = decode_vector(&bytes, usize::from(vc.dim))?;
-                    scored.push((distance(vc.metric, query, &v), pk));
+                if let Some(d) = self.snapshot_distance(vc, query, &pk)? {
+                    scored.push((d, pk));
                 }
             }
-            // Graph ke alag-thalag tukde hon (bahut door ke guchhe) to walk kuch matching rows tak pahunchta hi nahi:
-            // ginti kam ho to sab par exact.
-            let short = scored.len() < k.min(matched.unwrap_or(0));
-            if strategy != HybridStrategy::PreFilter && short {
-                strategy = HybridStrategy::PreFilter;
-                continue;
-            }
-            if scored.len() >= k || !wider {
+            let Some((q, changes, newer)) = apart else {
+                sort_scored(&mut scored);
+                scored.truncate(k);
                 break scored;
+            };
+            // `k` graph se hi chahiye: alag rakhi rows se bhari ginti uski kami chhupa deti.
+            if scored.len() < k {
+                // Graph ke alag-thalag tukde hon (bahut door ke guchhe) to walk kuch matching rows tak pahunchta hi
+                // nahi: tab sab par exact.
+                if missed {
+                    if matching.is_some() {
+                        strategy = HybridStrategy::PreFilter;
+                        continue;
+                    }
+                    break self.exact(q, k, work)?;
+                }
+                if wider {
+                    want = want.saturating_mul(2);
+                    continue;
+                }
             }
-            want = want.saturating_mul(2);
+            break self.merge_changes(q, k, scored, changes, newer)?;
         };
-        scored.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        scored.truncate(k);
         let mut hits = Vec::with_capacity(scored.len());
         for (d, pk) in scored {
             let pk = decode_key(&pk)?;
@@ -485,98 +505,102 @@ impl ModelTxn {
         if k > 0 {
             let slot = self.db.index(vc)?;
             let beam = (k as f64 * POST_MARGIN / opts.share.clamp(1e-9, 1.0)) as usize;
-            if self.is_ivf(&slot)? {
+            let q = IvfQuery {
+                schema,
+                vc,
+                slot: &slot,
+                query,
+                only: None,
+            };
+            let changes = self.ivf_changes(&q)?;
+            // Dono index: (paas wali rows, snapshot ke baad badli, sab kuch dekh liya?, kitni maanne par ruko).
+            let probed = if self.is_ivf(&slot)? {
                 if opts.partition.is_some() {
                     return Ok(None);
                 }
-                let q = IvfQuery {
-                    schema,
-                    vc,
-                    slot: &slot,
-                    query,
-                    only: None,
-                };
-                let changes = self.ivf_changes(&q)?;
                 let nprobe = nprobe_for_share(opts.ef, opts.share);
-                let Some(probed) = self.ivf_probe(&q, &changes, beam.max(k), nprobe)? else {
-                    return Ok(None);
-                };
-                for (_, pk) in &probed.found {
-                    work.charge(key_bytes(pk)).map_err(ModelError::from)?;
-                }
-                let pks = |rows: Vec<(f32, Vec<u8>)>| rows.into_iter().map(|(_, pk)| pk).collect();
-                let mut apart = changes.own;
-                apart.extend(probed.newer);
-                let mut check = |rows, limit| {
-                    self.check_rows(schema, vc, query, rows, limit, &test, work, &mut hits)
-                };
-                check(apart, usize::MAX)?;
-                check(pks(changes.delta), k)?;
-                // Index se hi `k` chahiye: baaki do ki ginti uski kami chhupa deti.
-                if check(pks(probed.found), k)? < k && !probed.complete {
-                    return Ok(None);
-                }
-                return Ok(Some(checked_result(hits, k, strategy)));
-            }
-            let part = opts.partition.as_ref().map(partition_value);
-            // Lock ke andar sirf graph: rows ka padhna aur test baahar.
-            let found = self.db.with_graph(&slot, |g| {
-                let h = g.hnsw()?;
-                let (live, group) = match &part {
-                    None => (h.len(), None),
-                    Some(_) if !h.is_grouped() => return Ok(None), // purani settings wala graph
-                    Some(p) => match g.parts.get(p) {
-                        Some(&group) => (h.group_len(group), Some(group)),
-                        None => (0, Some(0)), // is value ka koi vector graph mein nahi
-                    },
-                };
-                let beam = beam.max(opts.ef).max(k);
-                // Beam se chhota group (ya table): sab le lo, tab nateeja poora aur exact hai.
-                let all = live <= beam;
-                let ids: Vec<u64> = match group {
-                    _ if live == 0 => Vec::new(),
-                    Some(group) if all => h.group_ids(group),
-                    None if all => g.rev.keys().copied().collect(),
-                    Some(group) => ids(h.search_group(query, beam, beam, group)?),
-                    None => ids(h.search(query, beam, beam, None)?),
-                };
-                // Graph ka kram exact ho to `k` milte hi ruk sakte hain; codes ho to rerank ke liye aur.
-                let enough = g.candidates(k, beam);
-                let pks: Vec<Vec<u8>> = ids.iter().filter_map(|n| g.rev.get(n).cloned()).collect();
-                Ok(Some((pks, (g.indexed_ts, g.changed_ts), all, enough)))
-            })?;
-            let Some((mut pks, (indexed_ts, changed_ts), all, enough)) = found else {
+                self.ivf_probe(&q, &changes, beam.max(k), nprobe)?.map(|p| {
+                    let pks: Vec<Vec<u8>> = p.found.into_iter().map(|(_, pk)| pk).collect();
+                    (pks, p.newer, p.complete, k)
+                })
+            } else {
+                self.checked_walk(&q, &changes, k, beam.max(opts.ef).max(k), opts)?
+            };
+            let Some((pks, newer, all, enough)) = probed else {
                 return Ok(None);
             };
             for pk in &pks {
                 work.charge(key_bytes(pk)).map_err(ModelError::from)?;
             }
-            let mut take = |source, limit| {
-                self.check_rows(schema, vc, query, source, limit, &test, work, &mut hits)
+            let mut check = |rows, limit| {
+                self.check_rows(schema, vc, query, rows, limit, &test, work, &mut hits)
             };
-            // Pehle apne uncommitted writes, phir graph mein na lage commits (paas wale pehle), phir graph.
-            let own = self.pending.iter();
-            let own = own.filter(|op| op.index_id == vc.index_id && op.vector.is_some());
-            let own: HashSet<Vec<u8>> = own.map(|op| op.pk.clone()).collect();
-            let mut delta = self.delta_scored(vc, indexed_ts, query, None)?;
-            delta.retain(|(_, pk)| !own.contains(pk));
-            // Inki graph wali jagah purani hai: wahan se ginein to `enough` door ja chuki rows se bhar jaata, aur asli
-            // paas wali rows chhoot jaatin. Delta mein paas wali `k` pehle hi le li.
-            let moved: HashSet<&[u8]> = delta.iter().map(|(_, pk)| pk.as_slice()).collect();
-            pks.retain(|pk| !moved.contains(pk.as_slice()) && !own.contains(pk));
-            take(own.into_iter().collect(), usize::MAX)?;
-            take(delta.into_iter().map(|(_, pk)| pk).collect(), k)?;
-            let from_graph = take(pks, if all { usize::MAX } else { enough })?;
-            // Beam ke baahar ki rows kisi ne nahi dekhi. Isliye graph se hi `k` chahiye: delta / apni writes se bhari
-            // ginti ye kami chhupa deti.
-            let cut_short = !all && from_graph < k;
-            // Graph is snapshot ke baad badla: yahan dikhne wali rows usme se hat chuki ho sakti hain.
-            let ahead = changed_ts > self.txn.read_ts().0 && hits.len() < k;
-            if cut_short || ahead {
+            let old_snapshot = !newer.is_empty();
+            let mut apart = changes.own;
+            apart.extend(newer);
+            check(apart, usize::MAX)?;
+            check(changes.delta.into_iter().map(|(_, pk)| pk).collect(), k)?;
+            // Beam ke baahar ki rows kisi ne nahi dekhi. Isliye index se hi `k` chahiye: baaki do ki ginti uski kami
+            // chhupa deti.
+            let from_index = check(pks, enough)?;
+            // Purane snapshot par chhota jawab: matching rows ki list wala raasta hi pakka kare (Day 63).
+            if from_index < k && !all || old_snapshot && hits.len() < k {
                 return Ok(None);
             }
         }
         Ok(Some(checked_result(hits, k, strategy)))
+    }
+
+    // `checked_search` ka HNSW hissa. Lock ke andar sirf graph: rows ka padhna aur test baahar.
+    #[allow(clippy::type_complexity)]
+    fn checked_walk(
+        &self,
+        q: &IvfQuery<'_>,
+        changes: &Changes,
+        k: usize,
+        beam: usize,
+        opts: &CheckedOptions,
+    ) -> Result<Option<(Vec<Vec<u8>>, Vec<Vec<u8>>, bool, usize)>> {
+        let part = opts.partition.as_ref().map(partition_value);
+        self.db.with_graph(q.slot, |g| {
+            let h = g.hnsw()?;
+            let (live, group) = match &part {
+                None => (h.len(), None),
+                Some(_) if !h.is_grouped() => return Ok(None), // purani settings wala graph
+                Some(p) => match g.parts.get(p) {
+                    Some(&group) => (h.group_len(group), Some(group)),
+                    None => (0, Some(0)), // is value ka koi vector graph mein nahi
+                },
+            };
+            let Some(aside) = g.set_aside(changes, None) else {
+                return Ok(None);
+            };
+            let usable = |node: u64| !aside.nodes.contains(&node);
+            let filter: Option<&dyn Fn(u64) -> bool> = match aside.nodes.is_empty() {
+                true => None,
+                false => Some(&usable),
+            };
+            // Beam se chhota group (ya table): sab le lo, tab nateeja poora aur exact hai.
+            let all = live <= beam;
+            let mut found: Vec<u64> = match group {
+                _ if live == 0 => Vec::new(),
+                Some(group) if all => h.group_ids(group),
+                None if all => g.rev.keys().copied().collect(),
+                Some(group) => ids(h.search_group(q.query, beam, beam, group, filter)?),
+                None => ids(h.search(q.query, beam, beam, filter)?),
+            };
+            if all {
+                found.retain(|&node| usable(node));
+            }
+            // Graph ka kram exact ho to `k` milte hi ruk sakte hain; codes ho to rerank ke liye aur.
+            let enough = if all {
+                usize::MAX
+            } else {
+                g.candidates(k, beam)
+            };
+            let pks = found.iter().filter_map(|n| g.rev.get(n).cloned());
+            Ok(Some((pks.collect(), aside.newer, all, enough)))
+        })
     }
 
     // `source` (paas wale pehle) se `limit` tak wo rows jo snapshot mein hain aur `test` paar karti hain; kitni mili.
