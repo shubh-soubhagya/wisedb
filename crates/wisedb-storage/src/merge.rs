@@ -64,6 +64,8 @@ pub struct MergeIterator<'a> {
     heap: BinaryHeap<Reverse<HeapItem>>,
     // Pehli entries heap mein bhari ja chuki hain?
     started: bool,
+    // Sirf yahi source bachi hai (baaki khatam): iski entries seedhe, bina heap ke.
+    last: Option<usize>,
     // Khatam ya error ke baad band.
     done: bool,
 }
@@ -75,6 +77,7 @@ impl<'a> MergeIterator<'a> {
             heap: BinaryHeap::with_capacity(sources.len()),
             sources,
             started: false,
+            last: None,
             done: false,
         }
     }
@@ -97,10 +100,18 @@ impl<'a> MergeIterator<'a> {
                 self.refill(rank)?;
             }
         }
+        if let Some(rank) = self.last {
+            return self.sources[rank].next().transpose();
+        }
         // Sabse chhoti key (aur usme sabse nayi source).
         let Some(Reverse(top)) = self.heap.pop() else {
             return Ok(None);
         };
+        // Heap khaali = baaki saari sources khatam: ab na kisi se tulna hai, na koi purani entry dabani.
+        if self.heap.is_empty() {
+            self.last = Some(top.rank);
+            return Ok(Some((top.key, top.entry)));
+        }
         self.refill(top.rank)?;
         // Same key wali baaki (purani) sources ki entries hata do aur unki agli entries bharo.
         while let Some(Reverse(next)) = self.heap.peek() {
