@@ -349,3 +349,23 @@ fn new_rows_do_not_hide_a_filtered_search_that_fell_short() {
         }
     });
 }
+
+// Log trim nahi hua, par badlav itne ki sab nahi padhe jaate, aur asar wale sabse aakhir mein: aadhi list ko poora na maane.
+#[test]
+fn a_change_log_too_long_to_read_is_not_half_trusted() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let s = create(&db, Quantization::None, None);
+    commit(&db, |t| put(t, &s, (0..ROWS).map(|i| (i, i as f32))));
+    db.pause_ann_indexer(true);
+    let old = db.begin();
+    commit(&db, |t| put(t, &s, away(10_000..14_200)));
+    commit(&db, |t| {
+        for i in 0..100 {
+            t.delete_row(&s, &[Datum::Int(i)]).unwrap();
+        }
+    });
+    db.drop_ann_indexes();
+    assert_exact(&db.begin(), &s, "naya snapshot");
+    assert_exact(&old, &s, "purana snapshot");
+}

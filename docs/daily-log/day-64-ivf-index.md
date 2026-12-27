@@ -14,3 +14,11 @@
 - Seekh: drift ka nuksaan recall mein nahi, raftaar mein dikhta hai (kuch lists bahut badi).
 - Nahi bana: IVF-PQ (stretch).
 - Faisla: `docs/decisions/0059-ivf-index.md`. Naap: `docs/vector-research.md` "Day 64".
+
+## Baad mein: HNSW ke snapshot bugs (decision 0064)
+
+- Day 64 mein padh kar dikhi teen HNSW kamiyan `tests/ann_snapshot.rs` se dohrayi: teeno asli, aur soch se badi. Jawab sirf chhota nahi,
+  **galat rows** wala tha, aur `hybrid_search` mein bhi.
+- Fix: IVF wala hi raasta (`ann_search.rs`); naya: index ko yaad na ho to commit log se poochna.
+- Seekh: `until(60 s)` jaise deadlines laptop ke sone par khud fail hoti hain (process ko 65 s suspend karke dohraya: purane aur naye code
+  par wahi tests fail). Fail dekh kar pehle System log mein sleep dekho.
