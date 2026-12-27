@@ -266,6 +266,8 @@ Docs intent ke hisaab se folders mein baante gaye hain. Index: [docs/README.md](
 | [crates/wisedb-server/src/stream.rs](crates/wisedb-server/src/stream.rs) | Stream config, chunk bhejna, cursor helpers. | Backpressure. |
 | [crates/wisedb-server/tests/streaming.rs](crates/wisedb-server/tests/streaming.rs) | `ExecuteStream`/cursor tests. | Disconnect, TTL, backpressure. |
 | [crates/wisedb-bench/src/bin/bench_scan.rs](crates/wisedb-bench/src/bin/bench_scan.rs) | Scan/limit benchmark. | Pehle/baad. |
+| [crates/wisedb-bench/src/bin/bench_full_scan.rs](crates/wisedb-bench/src/bin/bench_full_scan.rs) | Poore table scan ka benchmark (3 / 20 columns, garam / thanda). | ns/row, har query ke liye. |
+| [crates/wisedb-exec/tests/projection.rs](crates/wisedb-exec/tests/projection.rs) | Projection pushdown ke tests. | Kam columns decode karne se nateeja na badle. |
 | [crates/wisedb-server/src/peer.rs](crates/wisedb-server/src/peer.rs) | `WiseDbPeer` service (Raft + admin RPC). | Peer port ka handler. |
 | [crates/wisedb-server/src/join.rs](crates/wisedb-server/src/join.rs) | `--join` flow (learner phir voter). | Naya node jodna. |
 | [crates/wisedb-raft/src/addr.rs](crates/wisedb-raft/src/addr.rs) | `peer#client` address helpers. | Dono address ek string mein. |

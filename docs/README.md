@@ -137,6 +137,7 @@ Repo ki har file ka kaam [../FILES.md](../FILES.md) mein hai. Har din ke test co
 - [0052-hnsw-persistence-cleanup.md](decisions/0052-hnsw-persistence-cleanup.md): HNSW checkpoint file, replay, trim, cleanup.
 - [0053-vector-quantization.md](decisions/0053-vector-quantization.md): sq8 / pq / binary codes, storage se rerank, retrain, default.
 - [0048-aggregation-pipeline.md](decisions/0048-aggregation-pipeline.md): group / having / aggregates / top-n.
+- [0058-full-scan-speed.md](decisions/0058-full-scan-speed.md): full scan mein projection, kam allocation, readahead.
 
 ## Likhne ke niyam
 - Har naye kaam ke saath uska doc update karo (setup, daily-log, ya decision).
