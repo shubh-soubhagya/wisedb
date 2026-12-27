@@ -6,7 +6,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use wisedb_model::{
-    ColType, ColumnDef, DataModel, Datum, Metric, ModelDb, ModelError, TableSchema, VectorColDef,
+    ColType, ColumnDef, DataModel, Datum, HnswSettings, IvfSettings, Metric, ModelDb, ModelError,
+    TableSchema, VectorColDef,
 };
 use wisedb_storage::{MvccDb, StagedCheckpoint};
 use wisedb_txn::{TxnError, TxnManager};
@@ -21,6 +22,21 @@ fn open(dir: &Path) -> Arc<ModelDb> {
 }
 
 fn items(db: &Arc<ModelDb>) -> TableSchema {
+    items_with(db, None)
+}
+
+// IVF index (Day 64) bhi usi `ann/` folder aur slot mein rehta hai.
+fn ivf() -> Option<HnswSettings> {
+    Some(HnswSettings {
+        ivf: Some(IvfSettings {
+            nlist: Some(4),
+            nprobe: None,
+        }),
+        ..HnswSettings::default()
+    })
+}
+
+fn items_with(db: &Arc<ModelDb>, settings: Option<HnswSettings>) -> TableSchema {
     let column = |name: &str, ty, nullable| ColumnDef {
         name: name.into(),
         ty,
@@ -45,7 +61,7 @@ fn items(db: &Arc<ModelDb>) -> TableSchema {
                 dim: DIM,
                 metric: Metric::L2,
                 index_id: 0,
-                hnsw: None,
+                hnsw: settings,
             }],
             indexes: vec![],
             inverted: vec![],
@@ -170,9 +186,15 @@ fn commit_timestamps_never_go_back() {
 // Dono nodes par wahi index id, wahi epoch (0), alag vectors: purana graph (RAM ya file) naye data par kabhi na chale.
 #[test]
 fn an_old_vector_graph_never_answers_for_the_new_data() {
+    for settings in [None, ivf()] {
+        old_vector_graph_never_answers_for_the_new_data(settings);
+    }
+}
+
+fn old_vector_graph_never_answers_for_the_new_data(settings: Option<HnswSettings>) {
     let tmp = tempfile::tempdir().unwrap();
     let (a, b) = (open(&tmp.path().join("a")), open(&tmp.path().join("b")));
-    let (sa, sb) = (items(&a), items(&b));
+    let (sa, sb) = (items_with(&a, settings), items_with(&b, settings));
     assert_eq!(sa.vector_cols[0].index_id, sb.vector_cols[0].index_id);
     let id = sa.vector_cols[0].index_id;
     for i in 0..60 {
@@ -204,9 +226,15 @@ fn an_old_vector_graph_never_answers_for_the_new_data() {
 // Sender ke paas graph file nahi: receiver ki purani file phir bhi kaam nahi aani chahiye.
 #[test]
 fn a_stale_graph_file_is_removed_even_when_none_arrives() {
+    for settings in [None, ivf()] {
+        stale_graph_file_is_removed_even_when_none_arrives(settings);
+    }
+}
+
+fn stale_graph_file_is_removed_even_when_none_arrives(settings: Option<HnswSettings>) {
     let tmp = tempfile::tempdir().unwrap();
     let (a, b) = (open(&tmp.path().join("a")), open(&tmp.path().join("b")));
-    let (sa, sb) = (items(&a), items(&b));
+    let (sa, sb) = (items_with(&a, settings), items_with(&b, settings));
     for i in 0..60 {
         put(&b, &sb, i, (59 - i) as f32);
     }

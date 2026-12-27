@@ -18,6 +18,7 @@ use super::{all_cores, stopped, Indexer};
 use crate::ann::{rd, AnnIndex, TUNE_K, TUNE_SAMPLES};
 use crate::error::{ModelError, Result};
 use crate::hnsw::{smallest_ef, OrdF32};
+use crate::ivf::{tune_on, Ivf};
 use crate::keys::{prefix_end, vector_prefix};
 use crate::quant::Work;
 use crate::schema::VectorColDef;
@@ -36,7 +37,7 @@ struct Sample {
 type Nearest = BinaryHeap<(OrdF32, u64)>; // sabse door upar
 
 impl Indexer {
-    /// Graph quantized ho aur tune ka waqt ho to naya `ef` chuno. `polite`: background mein, har tukde ke baad utna hi
+    /// Graph quantized (ya index IVF) ho aur tune ka waqt ho to naya `ef` / `nprobe` chuno. `polite`: background mein, har tukde ke baad utna hi
     /// aaram aur ek hi thread.
     pub(super) fn retune_from_storage(
         &self,
@@ -46,7 +47,7 @@ impl Indexer {
     ) -> Result<()> {
         let (target, before) = {
             let g = rd(graph);
-            if !g.hnsw.is_quantized() {
+            if !g.engine.tunes_in_upkeep() {
                 return Ok(());
             }
             let before = g.tuned_rows.load(Ordering::Relaxed);
@@ -55,7 +56,12 @@ impl Indexer {
             };
             (target, before)
         };
-        let tuned = self.tune_from_storage(graph, vc, target, polite);
+        let ivf = rd(graph).engine.ivf().is_some();
+        let tuned = if ivf {
+            self.tune_lists(graph, target, polite)
+        } else {
+            self.tune_from_storage(graph, vc, target, polite)
+        };
         let g = rd(graph);
         match tuned {
             Ok(ef) => g.set_tuned_ef(ef),
@@ -63,6 +69,22 @@ impl Indexer {
             Err(_) => g.tuned_rows.store(before, Ordering::Relaxed),
         }
         tuned.map(|_| ())
+    }
+
+    // IVF mein asli vectors RAM mein hi hain: storage ki zaroorat nahi. Ek list ka scan ek udhaar.
+    fn tune_lists(&self, graph: &RwLock<AnnIndex>, target: f64, polite: bool) -> Result<usize> {
+        let work = Work {
+            threads: if polite { 1 } else { all_cores() },
+            stop: &self.stopping,
+        };
+        let lend = |f: &mut dyn FnMut(&Ivf)| {
+            let started = Instant::now();
+            if let Some(ivf) = rd(graph).engine.ivf() {
+                f(ivf);
+            }
+            rest(polite, started);
+        };
+        tune_on(&lend, target, TUNE_K, TUNE_SAMPLES, &work).ok_or_else(stopped)
     }
 
     fn tune_from_storage(
@@ -77,10 +99,11 @@ impl Indexer {
         txn.set_read_tracking(false);
         let (picked, end) = {
             let g = rd(graph);
-            let end = g.hnsw.nodes();
+            let h = g.hnsw()?;
+            let end = h.nodes();
             let step = (g.len() / TUNE_SAMPLES).max(1);
             let picked: Vec<(u32, u64, Vec<u8>)> = (0..end)
-                .map(|n| (n as u32, g.hnsw.node(n)))
+                .map(|n| (n as u32, h.node(n)))
                 .filter(|(_, (_, live))| *live)
                 .step_by(step)
                 .take(TUNE_SAMPLES)
@@ -107,7 +130,7 @@ impl Indexer {
                 let cand: Vec<(u64, Vec<u8>)> = {
                     let g = rd(graph);
                     let take = g.candidates(k, ef);
-                    let ids = g.hnsw.search_without(&s.v, (s.node, end.0), take, ef);
+                    let ids = g.hnsw()?.search_without(&s.v, (s.node, end.0), take, ef);
                     ids.into_iter()
                         .filter_map(|id| Some((id, g.rev.get(&id)?.clone())))
                         .collect()
