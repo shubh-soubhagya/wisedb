@@ -1651,3 +1651,138 @@ fn async_writers_never_wait_when_the_late_limit_is_off() {
     assert_eq!(db.metrics().async_backpressure, 0);
     release.send(()).unwrap();
 }
+
+// ---- MemTable insert `write` lock ke bahar (decision 0061) ----
+
+// Ek MVCC-jaisi write jo WAL mein pahunch kar MemTable insert se pehle atki hai. Lautata hai: chhodne wala sender, aur
+// write ka thread.
+fn write_stuck_before_insert(
+    db: &Arc<Db>,
+    key: &str,
+) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+    let (reached_tx, reached) = std::sync::mpsc::channel();
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    let gate = std::sync::Mutex::new(Some(gate));
+    db.set_before_insert_hook(Arc::new(move || {
+        // Sirf pehli write atke.
+        let first = gate.lock().unwrap().take();
+        if let Some(rx) = first {
+            let _ = reached_tx.send(());
+            let _ = rx.recv();
+        }
+    }));
+    let mut batch = WriteBatch::new();
+    batch.put(b(key), b("v"));
+    let writer = {
+        let db = Arc::clone(db);
+        std::thread::spawn(move || {
+            db.write_versions_deferred(batch, Durability::Async)
+                .unwrap();
+        })
+    };
+    reached
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .unwrap();
+    (release, writer)
+}
+
+// Flush beech mein aaye to adhoore insert ka intezaar kare: warna record us MemTable mein girta jo flush ho kar ja chuka,
+// uska WAL mit jaata, aur ack hui write hamesha ke liye gum.
+#[test]
+fn flush_waits_for_an_insert_that_is_still_on_its_way() {
+    let dir = tempdir().unwrap();
+    let options = DbOptions {
+        sync_mode: SyncMode::EveryWrite,
+        ..opts(usize::MAX)
+    };
+    {
+        let db = Arc::new(open(&dir, options));
+        db.put(b("a"), b("v")).unwrap();
+        let (release, writer) = write_stuck_before_insert(&db, "k");
+        let (tx, flushed) = std::sync::mpsc::channel();
+        let flusher = {
+            let db = Arc::clone(&db);
+            std::thread::spawn(move || {
+                db.flush().unwrap();
+                let _ = tx.send(());
+            })
+        };
+        // Galat code ko flush poora karne ka mauka do; sahi code yahan ruka rahega (is waqt par koi assert nahi).
+        let early = flushed.recv_timeout(std::time::Duration::from_millis(300));
+        release.send(()).unwrap();
+        writer.join().unwrap();
+        flusher.join().unwrap();
+        assert!(early.is_err(), "flush adhoore insert se aage nikal gaya");
+        assert_eq!(db.get(b"k").unwrap(), Some(b("v")));
+    }
+    let db = open(&dir, options);
+    assert_eq!(db.get(b"k").unwrap(), Some(b("v")));
+    assert_eq!(db.get(b"a").unwrap(), Some(b("v")));
+}
+
+// `declare_family` ki "prefix khaali hai?" jaanch adhoore insert ko bhi gine: warna key default family mein padi rehti aur
+// uski padhai nayi family mein jaati.
+#[test]
+fn a_family_is_refused_while_its_first_key_is_still_on_its_way() {
+    let dir = tempdir().unwrap();
+    let db = Arc::new(open(&dir, opts(usize::MAX)));
+    let (release, writer) = write_stuck_before_insert(&db, "fam/1");
+    let (tx, declared) = std::sync::mpsc::channel();
+    let ddl = {
+        let db = Arc::clone(&db);
+        std::thread::spawn(move || {
+            let id = db
+                .declare_family(&[b"fam/".to_vec()], crate::CompactionStrategy::Leveled)
+                .unwrap();
+            let _ = tx.send(id);
+        })
+    };
+    let early = declared.recv_timeout(std::time::Duration::from_millis(300));
+    release.send(()).unwrap();
+    writer.join().unwrap();
+    ddl.join().unwrap();
+    assert!(
+        early.is_err(),
+        "family adhoore insert ko dekhe bina ban gayi"
+    );
+    assert_eq!(declared.recv().unwrap(), None);
+    assert_eq!(db.get(b"fam/1").unwrap(), Some(b("v")));
+}
+
+// Aam keys par insert lock ke andar hi: ek hi key par kai writers hon to jo value ab dikhti hai wahi restart (WAL replay) ke
+// baad bhi dikhe.
+#[test]
+fn plain_writes_to_one_key_keep_wal_order() {
+    let dir = tempdir().unwrap();
+    let options = DbOptions {
+        sync_mode: SyncMode::EveryWrite,
+        ..opts(usize::MAX)
+    };
+    let last = {
+        let db = Arc::new(open(&dir, options));
+        let outside = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let seen = Arc::clone(&outside);
+        db.set_before_insert_hook(Arc::new(move || {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }));
+        let writers: Vec<_> = (0..8)
+            .map(|t| {
+                let db = Arc::clone(&db);
+                std::thread::spawn(move || {
+                    for i in 0..200 {
+                        let mut batch = WriteBatch::new();
+                        batch.put(b("k"), b(&format!("{t}-{i}")));
+                        db.write_batch_with(batch, Durability::Async).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for w in writers {
+            w.join().unwrap();
+        }
+        assert_eq!(outside.load(std::sync::atomic::Ordering::SeqCst), 0);
+        db.get(b"k").unwrap()
+    };
+    assert!(last.is_some());
+    assert_eq!(open(&dir, options).get(b"k").unwrap(), last);
+}

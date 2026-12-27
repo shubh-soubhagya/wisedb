@@ -139,34 +139,52 @@ fn write_delete(out: &mut Vec<u8>, key: &[u8]) -> Result<()> {
     Ok(())
 }
 
+// Payload ke bytes (type byte aur header ke bina): `encode_record` isse ek hi baar mein poori jagah leta hai.
+fn payload_size(record: &WalRecord) -> usize {
+    // Har length field 4 bytes.
+    let put = |key: &Bytes, value: &Bytes| 8 + key.len() + value.len();
+    match record {
+        WalRecord::Put { key, value } => put(key, value),
+        WalRecord::Delete { key } => 4 + key.len(),
+        WalRecord::Batch(batch) => {
+            let ops = batch.iter().map(|op| match op {
+                BatchOp::Put { key, value } => 1 + put(key, value),
+                BatchOp::Delete { key } => 5 + key.len(),
+            });
+            4 + ops.sum::<usize>()
+        }
+    }
+}
+
 /// Ek record ko poore frame (`crc | len | type | payload`) ke bytes mein badalta hai.
 ///
 /// Ye file se alag, sirf bytes banata hai, isliye isse bina disk ke test kiya ja sakta hai.
 pub fn encode_record(record: &WalRecord) -> Result<Vec<u8>> {
-    // Pehle payload aur type byte banao.
-    let mut payload = Vec::new();
+    // Poora size pehle se pata hai: ek hi allocation. Header ki jagah abhi zero bytes (neeche bharenge).
+    let mut frame = Vec::with_capacity(HEADER_LEN + payload_size(record));
+    frame.extend_from_slice(&[0u8; HEADER_LEN]);
     let record_type = match record {
         WalRecord::Put { key, value } => {
-            write_put(&mut payload, key, value)?;
+            write_put(&mut frame, key, value)?;
             TYPE_PUT
         }
         WalRecord::Delete { key } => {
-            write_delete(&mut payload, key)?;
+            write_delete(&mut frame, key)?;
             TYPE_DELETE
         }
         WalRecord::Batch(batch) => {
             // Pehle operations ki ginti, taaki decode karne wala jaan sake kitne padhne hain.
-            payload.extend_from_slice(&len_u32(batch.len())?.to_le_bytes());
+            frame.extend_from_slice(&len_u32(batch.len())?.to_le_bytes());
             for op in batch.iter() {
                 // Har op apne type byte ke saath likha jaata hai.
                 match op {
                     BatchOp::Put { key, value } => {
-                        payload.push(TYPE_PUT);
-                        write_put(&mut payload, key, value)?;
+                        frame.push(TYPE_PUT);
+                        write_put(&mut frame, key, value)?;
                     }
                     BatchOp::Delete { key } => {
-                        payload.push(TYPE_DELETE);
-                        write_delete(&mut payload, key)?;
+                        frame.push(TYPE_DELETE);
+                        write_delete(&mut frame, key)?;
                     }
                 }
             }
@@ -174,12 +192,10 @@ pub fn encode_record(record: &WalRecord) -> Result<Vec<u8>> {
         }
     };
 
-    // Ab frame jodo: crc ki jagah abhi 4 zero bytes (baad mein bharenge).
-    let mut frame = Vec::with_capacity(HEADER_LEN + payload.len());
-    frame.extend_from_slice(&[0u8; 4]);
-    frame.extend_from_slice(&len_u32(payload.len())?.to_le_bytes());
-    frame.push(record_type);
-    frame.extend_from_slice(&payload);
+    // Ab header: payload ki length aur type.
+    let payload_len = len_u32(frame.len() - HEADER_LEN)?;
+    frame[4..8].copy_from_slice(&payload_len.to_le_bytes());
+    frame[8] = record_type;
     // crc `len | type | payload` par (frame[4..]), yaani crc ke apne 4 bytes ko chhodkar.
     let crc = crc32fast::hash(&frame[4..]);
     frame[0..4].copy_from_slice(&crc.to_le_bytes());
@@ -471,6 +487,8 @@ mod tests {
         ];
         for record in records {
             let bytes = encode_record(&record).unwrap();
+            // Size ka andaaza bilkul sahi: na dobara allocation, na faltu jagah.
+            assert_eq!(bytes.len(), HEADER_LEN + payload_size(&record));
             // Poora frame hi kharch hona chahiye, ek byte bhi na bache na kam pade.
             assert_eq!(
                 decode_record(&bytes).unwrap(),

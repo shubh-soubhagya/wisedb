@@ -49,6 +49,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Instant;
 
 use bytes::Bytes;
+use wisedb_storage::timers::{Lap, Spot};
 use wisedb_storage::{CompactionStrategy, MvccDb, MvccEngine, StorageError, Ts, WriteBatch};
 use xxhash_rust::xxh3::Xxh3;
 
@@ -63,7 +64,7 @@ pub use locks::LockStats;
 use locks::Locks;
 pub use metrics::{CommitMetrics, ConflictStats, TOP_KEYS};
 use metrics::{Hot, Meters};
-use pipeline::{GuardMode, Guards, Prefix, Shards, Wanted, DEFAULT_WINDOW};
+use pipeline::{Acks, GuardMode, Guards, Prefix, Shards, Wanted, DEFAULT_WINDOW};
 
 // `await_applied` ke condvars.
 const TURNS: u64 = 64;
@@ -184,10 +185,10 @@ pub struct TxnManager {
     durable: Prefix,
     // `true` = jis commit ne level nahi bataya wo Async (server ka `--durability periodic`).
     default_async: AtomicBool,
-    // WAL ticket -> commit ts: append ho chuke par durable mark hona baaki. Yahi Mutex `progress` condvar ka bhi hai.
+    // WAL ticket -> commit ts: append ho chuke Strict commits jinka durable mark hona baaki.
     pending: Mutex<BTreeMap<u64, u64>>,
-    // Append hua, durable prefix aage badha, ya manager poison hua: intezaar karne walon ko jagao.
-    progress: Condvar,
+    // Durable prefix ka intezaar karne walon ko jagana (decision 0061).
+    acks: Acks,
     // `Some` = kisi commit ka write fail hua; ab koi commit nahi.
     poisoned: OnceLock<String>,
     // Is ts tak ki conflict history kisi ke kaam ki nahi (monotonic): shards apni baari par isse saaf karte hain.
@@ -209,6 +210,14 @@ pub struct TxnManager {
     // Sirf tests: kitne commit abhi "chhote ts ke durable hone ka intezaar" kar rahe hain.
     waiting: AtomicU64,
     before_write_hook: Mutex<Option<Hook>>,
+}
+
+// `target` tak ka sabse bada (ticket, ts) jo append ho chuka par fsync baaki hai: uska fsync chhote sab saath le jaata hai.
+fn drivable(pending: &BTreeMap<u64, u64>, target: u64) -> Option<(u64, u64)> {
+    let mut newest_first = pending.iter().rev();
+    newest_first
+        .find(|(_, &ts)| ts <= target)
+        .map(|(&ticket, &ts)| (ticket, ts))
 }
 
 // Poisoned Mutex se bhi andar ka data lo: har critical section data ko poori haalat mein chhodta hai.
@@ -244,7 +253,7 @@ impl TxnManager {
             durable: Prefix::new(last, window),
             default_async: AtomicBool::new(false),
             pending: Mutex::new(BTreeMap::new()),
-            progress: Condvar::new(),
+            acks: Acks::new(),
             order: Mutex::new(()),
             turns: std::array::from_fn(|_| Condvar::new()),
             poisoned: OnceLock::new(),
@@ -318,13 +327,17 @@ impl TxnManager {
     // `read_ts` = max(durable prefix, `after`); `after` sirf wahin tak jahan tak applied (poison par kam ho sakta hai).
     fn begin_at(self: &Arc<Self>, after: u64, now: Option<u64>) -> Txn {
         Counters::inc(&self.counters.begun);
+        let mut lap = Lap::start();
         let mut active = lock(&self.active);
+        lap.hit(Spot::ActiveWait);
         let read_ts = self.durable.upto().max(after.min(self.applied.upto()));
         *active.entry(read_ts).or_insert(0) += 1;
         self.publish_horizon(&active);
         drop(active);
+        lap.hit(Spot::ActiveHold);
         // TTL ka waqt pakdo: compaction is se aage ka expired data abhi nahi hataayegi (Drop mein chhootta hai).
         let now = self.engine.pin_time(now);
+        lap.hit(Spot::PinTime);
         Txn {
             manager: Arc::clone(self),
             now,
@@ -365,7 +378,9 @@ impl TxnManager {
 
     // Transaction khatam: active se hatao aur watermark/horizon aage badhao.
     fn finish(&self, read_ts: u64) {
+        let mut lap = Lap::start();
         let mut active = lock(&self.active);
+        lap.hit(Spot::ActiveWait);
         if let Some(count) = active.get_mut(&read_ts) {
             *count -= 1;
             if *count == 0 {
@@ -373,6 +388,8 @@ impl TxnManager {
             }
         }
         self.publish_horizon(&active);
+        drop(active);
+        lap.hit(Spot::ActiveHold);
     }
 
     // Agla commit ts, ya `None` agar in-flight commits ki seema bhari hai (ring mein jagah nahi). Caller shard locks ke
@@ -403,8 +420,7 @@ impl TxnManager {
             let _order = lock(&self.order);
             self.turns.iter().for_each(Condvar::notify_all);
         }
-        let _pending = lock(&self.pending);
-        self.progress.notify_all();
+        self.acks.wake_all();
     }
 
     fn poisoned_error(&self) -> TxnError {
@@ -413,6 +429,7 @@ impl TxnManager {
 
     // Commit `ts` ka batch WAL mein `ticket` par pahunch gaya: applied mark karo aur durable hone ki line mein daalo.
     fn register(&self, ticket: u64, ts: u64, durability: Durability) {
+        let mut lap = Lap::start();
         let before = self.applied.upto();
         self.applied.mark(ts);
         let after = self.applied.upto();
@@ -423,26 +440,35 @@ impl TxnManager {
                 self.turns[(t % TURNS) as usize].notify_all();
             }
         }
-        let mut pending = lock(&self.pending);
+        lap.hit(Spot::Applied);
         match durability {
             // Fsync ke baad hi ack layak: ticket ki line mein.
             Durability::Strict => {
+                let mut pending = lock(&self.pending);
+                lap.hit(Spot::PendingWait);
                 pending.insert(ticket, ts);
+                drop(pending);
+                // Bade ts wale Async commit isi ke liye so rahe hon to jaagkar iska fsync chala sakte hain.
+                self.acks.wake_all();
+                lap.hit(Spot::PendingHold);
+                // Fsync is beech kisi aur ne kar diya ho (ya mode fsync wala hai hi nahi) to abhi mark kar do.
+                self.advance();
             }
             // WAL buffer mein pahunchna hi kaafi: abhi mark. (Prefix niyam ab bhi laagu: chhota Strict ts baaki ho to
-            // `upto` wahin ruka rahega.)
-            Durability::Async => self.durable.mark(ts),
+            // `upto` wahin ruka rahega.) Yahan koi lock nahi: Async commits ek dusre ko na rokein.
+            Durability::Async => {
+                self.mark_durable([ts]);
+                lap.hit(Spot::Advance);
+            }
         }
-        self.progress.notify_all();
-        drop(pending);
-        // Fsync is beech kisi aur ne kar diya ho (ya mode fsync wala hai hi nahi) to abhi mark kar do.
-        self.advance();
     }
 
     // Jin tickets tak disk pakki ho chuki unke ts durable mark karo, chahe unke handle par abhi koi `wait` na kar raha
     // ho: warna ek client jo 1000 handles lekar aakhri wale par ruke, khud hi atak jaata.
     fn advance(&self) {
+        let mut lap = Lap::start();
         let synced = self.engine.inner().durable_ticket();
+        lap.hit(Spot::Advance);
         let mut ready = Vec::new();
         {
             let mut pending = lock(&self.pending);
@@ -453,37 +479,47 @@ impl TxnManager {
                 ready.push(entry.remove());
             }
         }
+        lap.hit(Spot::PendingWait);
         if ready.is_empty() {
             return;
         }
-        for ts in ready {
+        self.mark_durable(ready);
+        lap.hit(Spot::Advance);
+    }
+
+    // Ye ts durable: prefix aage badhao aur sirf unhe jagao jinka ts is se poora hua.
+    fn mark_durable(&self, done: impl IntoIterator<Item = u64>) {
+        let before = self.durable.upto();
+        for ts in done {
             self.durable.mark(ts);
         }
-        // Lock lekar notify: waiter ke "prefix dekho, phir wait" ke beech wakeup na khoye.
-        let _pending = lock(&self.pending);
-        self.progress.notify_all();
+        // `before` mark se pehle padha, isliye mere mark se aage badha har ts is range mein hai.
+        self.acks.wake(before, self.durable.upto());
     }
 
     // `target` tak ke saare commits durable hone tak ruko. Zaroorat ho to khud fsync chalao (jis bhi handle ka ho).
     fn await_durable(&self, target: u64) -> TxnResult<()> {
         loop {
+            // Aam Async commit yahin se laut jaata hai: koi lock nahi.
+            if self.durable.upto() >= target {
+                return Ok(());
+            }
             self.advance();
             if self.durable.upto() >= target {
                 return Ok(());
             }
+            let mut lap = Lap::start();
             let pending = lock(&self.pending);
+            lap.hit(Spot::PendingWait);
             if self.durable.upto() >= target {
                 continue;
             }
             // `target` tak ka koi commit append ho chuka par fsync baaki? Sabse bada ticket (chhote sab saath le jaata hai).
-            let need = pending
-                .iter()
-                .rev()
-                .find(|(_, &ts)| ts <= target)
-                .map(|(&ticket, &ts)| (ticket, ts));
+            let need = drivable(&pending, target);
+            drop(pending);
+            lap.hit(Spot::PendingHold);
             match need {
                 Some((ticket, ts)) => {
-                    drop(pending);
                     let started = Instant::now();
                     let synced = self.engine.inner().wait_durable(ticket);
                     self.meters.sync_wait(started.elapsed());
@@ -503,12 +539,13 @@ impl TxnManager {
                 None => {
                     // Chhota ts abhi append (ya mark) ho raha hai: jagane ka intezaar.
                     self.waiting.fetch_add(1, Ordering::SeqCst);
-                    let guard = self
-                        .progress
-                        .wait(pending)
-                        .unwrap_or_else(PoisonError::into_inner);
+                    self.acks.sleep_unless(target, || {
+                        self.durable.upto() >= target
+                            || self.poisoned.get().is_some()
+                            || drivable(&lock(&self.pending), target).is_some()
+                    });
                     self.waiting.fetch_sub(1, Ordering::SeqCst);
-                    drop(guard);
+                    lap.hit(Spot::ProgressSleep);
                 }
             }
         }
@@ -646,7 +683,12 @@ impl CommitHandle {
         }
         self.manager.await_durable(self.ts.0)?;
         // Durable prefix aage badha: GC watermark bhi (warna agle begin/finish tak purana hi rehta).
-        self.manager.publish_horizon(&lock(&self.manager.active));
+        let mut lap = Lap::start();
+        let active = lock(&self.manager.active);
+        lap.hit(Spot::ActiveWait);
+        self.manager.publish_horizon(&active);
+        drop(active);
+        lap.hit(Spot::ActiveHold);
         Counters::inc(&self.manager.counters.commits);
         Ok(())
     }
@@ -1322,6 +1364,7 @@ impl Txn {
     /// Apne hi agle transaction mein dikhane ke liye [`TxnManager::begin_after`].
     pub fn commit_async(mut self) -> TxnResult<CommitHandle> {
         let started = Instant::now();
+        let mut lap = Lap::start();
         let manager = Arc::clone(&self.manager);
         let read_ts = self.read_ts.0;
         // Level ab tay: iske baad writes nahi badalte.
@@ -1366,10 +1409,12 @@ impl Txn {
         let plan = manager.shards.plan(self.writes.keys());
         // Commit ke waqt jin locked keys ke liye rukna pada.
         let mut waited: HashSet<Bytes> = HashSet::new();
+        lap.hit(Spot::Prep);
         let commit_ts = loop {
             // Guard lock PEHLE (lock order), aur record tak pakde raho: check aur darj ke beech koi DDL na ghuse.
             let mut guarded = manager.guards.lock(&self.guards);
             let mut locked = manager.shards.lock(&plan, &manager.meters);
+            lap.hit(Spot::ShardWait);
             // Koi aur row lock pakde hai: shard locks chhod kar uski line mein lago, phir dobara. Check aur record ek
             // hi shard lock mein hain, isliye beech mein naya lock nahi aa sakta.
             if let Some(key) = locked.locked_by_other(&plan, self.id) {
@@ -1420,11 +1465,14 @@ impl Txn {
                 return Err(e);
             }
         };
+        lap.hit(Spot::ShardHold);
         manager.finish(read_ts);
+        lap.skip();
         manager
             .shards
             .prune_one(manager.horizon.load(Ordering::SeqCst));
         manager.meters.phase1(started.elapsed());
+        lap.hit(Spot::Prune);
 
         // ---- Charan 2 (bina shard locks): batch banana aur WAL append (fsync yahan nahi).
         // Bina conflict check wali writes ka append order = ts order hona zaroori: ek hi key ke do aise commits saath
@@ -1468,6 +1516,7 @@ impl Txn {
                 "nakli write failure (test)",
             )))
         } else {
+            lap.hit(Spot::BuildBatch);
             manager.engine.write_commit_deferred(
                 batch,
                 &self.expiries,
@@ -1596,7 +1645,9 @@ impl Drop for Txn {
         // Row locks har raaste par yahin chhootte hain (commit mein: WAL append + register ke baad).
         self.release_locks();
         // TTL pin bhi har raaste par yahin (commit `self` ko leta hai).
+        let mut lap = Lap::start();
         self.manager.engine.unpin_time(self.now);
+        lap.hit(Spot::PinTime);
         if !self.finished {
             Counters::inc(&self.manager.counters.rollbacks);
             self.manager.finish(self.read_ts.0);

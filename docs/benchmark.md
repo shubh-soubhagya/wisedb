@@ -306,3 +306,33 @@ Sirf index, 1 thread QPS (p99 ms):
 DB ke andar SIFT 50k par (ek run) ulta: recall ~0.96 par IVF 3755 QPS, HNSW f32 ~2600, kyunki HNSW saare `ef` candidates storage se
 jaanchta hai. Drift (SIFT1M, aadha data naye clusters ka): recall wahi, QPS 4-5 guna kam, retrain 31 s mein theek. Ryzen 5 5500U; SIFT1M
 charger par, baaki battery par.
+
+## Phase P, Kaam B: Async commit threads ke saath (`bench_durability`, decision 0061)
+
+Machine: Ryzen 5 5500U (6C/12T), 16 GB, NVMe MTFDKBA512TFK, Windows 11, charger par. 100 byte values, 1.5 s per config, 3 runs baari-baari
+se (pehle / ab / ab / pehle ...), khaali machine. Median [min-max].
+
+| threads | pehle writes/s | ab writes/s | p50 us | p99 us |
+|---|---|---|---|---|
+| 1 | 115,119 [108,329-117,619] | 134,033 [125,690-134,366] | 7.6 -> 6.6 | 22.2 -> 18.0 |
+| 4 | 71,524 [69,839-75,496] | 228,340 [220,740-238,828] | 51.2 -> 13.4 | 168 -> 98 |
+| 16 | 37,197 [36,383-38,382] | 199,261 [195,749-220,595] | 418 -> 28.6 | 936 -> 376 |
+| 64 | 36,526 [34,462-36,610] | 205,122 [190,871-210,000] | 1733 -> 145 | 3697 -> 1373 |
+
+Pehle threads badhane par raftaar girti thi; ab 4 threads ke baad ~200k par tikti hai. 4 se aage ab bhi nahi badhti: `write` lock (seq + WAL
+order) ek hi hai, aur flush likhne walon se dheema hai.
+
+**Keemat:** sabse lambi ek commit 16 / 64 threads par 4-8 ms se 65-180 ms (writers flush ka intezaar karte hain; pehle itna tez likhte hi nahi the).
+
+**Khula sawaal: Async lag ka spike. Wajah abhi naapi nahi.** Screening ke ek run mein (machine par kisi aur ka test bhi chal raha tha) naye
+code ka `async_lag_max_ms` 1 / 4 / 16 threads par 330 / **588** / 347 aur raftaar 46k / 53k / 53k rahi; us dauran sirf 6-13 fsync/s hue
+(aam taur par ~63). Usi binary ke baaki do runs 31-67 ms par. Upar wale khaali-machine runs ka sabse bada lag:
+
+| threads | 1 | 4 | 16 | 64 |
+|---|---|---|---|---|
+| pehle (ms) | 46 | 40 | 138 | 28 |
+| ab (ms) | 34 | 31 | 34 | 202 |
+
+Purana `write` lock wala code bhi 535 ms tak gaya (sirf naya wakeup, usi screening mein), isliye shak dheemi disk par hai; par disk ka
+waqt aur syncer ki apni deri alag-alag naapna baaki hai (`write-timers` build ab dono chhaapta hai). Tab tak "loss window lambi nahi hui"
+saabit nahi maana jaaye. Loss window ka code (0056) nahi badla.

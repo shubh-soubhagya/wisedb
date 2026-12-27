@@ -7,6 +7,8 @@ license.workspace = true
 [features]
 # Day 45: purana mutex wala LRU block cache (sirf before/after benchmark ke liye; default clock cache hai).
 cache-lru = []
+# Phase P: write path ke timers (`timers.rs`), sirf benchmark ke liye.
+write-timers = []
 
 [lints.rust]
 # `--cfg loom` wale tests ke liye.

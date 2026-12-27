@@ -45,7 +45,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -72,6 +72,7 @@ use crate::sstable::{
     write_memtable_classified, write_memtable_with, SsTableBuilder, SsTableOptions,
 };
 use crate::sstable_reader::SsTable;
+use crate::timers::{Lap, Spot};
 use crate::wal::{encode_record, replay_prefix, Durability, SyncMode, Wal, WalRecord};
 use bytes::Bytes;
 
@@ -434,6 +435,9 @@ struct Inner {
     state: RwLock<Arc<LsmState>>,
     // Writers ka lock: WAL append + MemTable apply + rotation ek saath, taaki WAL order = apply order.
     write: Mutex<WriteState>,
+    // Kitne writers apna record WAL mein daal kar `write` lock chhod chuke par MemTable mein abhi daal rahe hain (0061).
+    // Sirf `write` lock ke andar badhta hai; `settle` iske 0 hone ka intezaar karta hai.
+    inserting: AtomicUsize,
     // "Jagah bani / flush ho gaya" ka signal. `write` Mutex ke saath juda hai.
     space_cv: Condvar,
     // Flusher ko "kaam aaya" batane ka signal.
@@ -471,6 +475,25 @@ struct Inner {
     // Sirf tests: leader ke fsync se theek pehle chalta hai (atki hui disk banane ke liye).
     #[cfg(test)]
     before_sync_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    // Sirf tests: `write` lock chhodne ke baad, MemTable insert se theek pehle.
+    #[cfg(test)]
+    before_insert_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+// Jab tak zinda, ginti mein ek zyada (panic par bhi wapas).
+struct CountGuard<'a>(&'a AtomicUsize);
+
+impl<'a> CountGuard<'a> {
+    fn enter(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self(counter)
+    }
+}
+
+impl Drop for CountGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 fn wal_path(dir: &Path, id: u64) -> PathBuf {
@@ -518,6 +541,15 @@ fn apply_op(memtable: &MemTable, key: &Bytes, value: Option<&Bytes>) {
         Some(value) => memtable.put(key.clone(), value.clone()),
         None => memtable.delete(key.clone()),
     }
+}
+
+// Record ke saare ops apni-apni family ke MemTable mein; size pehle hi gina ja chuka hai (`MemTable::reserve`).
+fn insert_record(state: &LsmState, record: &WalRecord) {
+    for_each_op(record, |key, value| {
+        let entry = value.map_or(Entry::Delete, |v| Entry::Put(v.clone()));
+        let family = state.family(state.routes.route(key));
+        family.memtable.insert_counted(key.clone(), entry);
+    });
 }
 
 // Unix seconds (time window ke liye). Ghadi 1970 se pehle ho to 0.
@@ -640,6 +672,30 @@ impl Inner {
             .clone();
         if let Some(h) = hook {
             h();
+        }
+    }
+
+    // Sirf tests: WAL mein pahunch chuka, MemTable mein abhi nahi.
+    #[cfg(test)]
+    fn run_before_insert_hook(&self) {
+        let hook = self
+            .before_insert_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(h) = hook {
+            h();
+        }
+    }
+
+    // Lock ke bahar chal rahe saare MemTable inserts poore hone do. Caller `write` lock pakde hai, to naye shuru nahi
+    // ho sakte; aur insert karne wala koi lock nahi maangta, to ye hamesha khatam hota hai (aam taur par microseconds).
+    //
+    // MemTable freeze karne ya "is prefix mein data hai?" dekhne se pehle zaroori: warna record frozen (shayad flush ho
+    // chuke) MemTable mein girta aur uska WAL mit jaata, yaani data gum.
+    fn settle(&self, _ws: &MutexGuard<'_, WriteState>) {
+        while self.inserting.load(Ordering::SeqCst) != 0 {
+            std::thread::yield_now();
         }
     }
 
@@ -882,7 +938,7 @@ impl Inner {
 
     // Ek record likho aur (EveryWrite mein) durable hone tak ruko.
     fn write(&self, record: &WalRecord, durability: Durability) -> Result<()> {
-        let seq = self.append(record, durability)?;
+        let seq = self.append(record, durability, false)?;
         // Sirf Strict write fsync ka intezaar karti hai; Async ko background syncer pakka karega.
         if durability == Durability::Strict && self.options.sync_mode == SyncMode::EveryWrite {
             self.wait_durable(seq)?;
@@ -892,25 +948,43 @@ impl Inner {
 
     // Append hissa: backpressure -> WAL -> MemTable -> (bhar gaya to) rotate. EveryWrite mein fsync ka intezaar NAHI:
     // lautaya hua `seq` `wait_durable` ko do (commit pipeline isi se kai commits ek fsync mein daalta hai).
-    fn append(&self, record: &WalRecord, durability: Durability) -> Result<u64> {
+    //
+    // `versions`: is record ki har key sirf isi record mein aa sakti hai (MVCC: key + commit ts). Tab MemTable insert
+    // `write` lock ke bahar chalta hai, kai writers ek saath. Aam keys par nahi: ek hi key ke do writes ka MemTable order
+    // WAL order se ulta ho jaata aur restart ke baad doosri value dikhti.
+    fn append(&self, record: &WalRecord, durability: Durability, versions: bool) -> Result<u64> {
+        let mut lap = Lap::start();
         self.slow_down_if_needed(record);
+        lap.hit(Spot::SlowCheck);
+        let group_commit = self.options.sync_mode == SyncMode::EveryWrite;
+        // Encode + crc `write` lock se PEHLE: is record ke bytes kisi aur par nahi tike, to doosre writers kyun rukein.
+        let bytes = if group_commit {
+            encode_record(record)?
+        } else {
+            Vec::new()
+        };
+        lap.hit(Spot::Encode);
         let mut ws = self.lock_write()?;
+        lap.hit(Spot::WsWait);
         // Flush ya compaction bahut peeche ho to yahin ruko, warna memory / L0 badhte jaayenge.
         let mut stalled: Option<Instant> = None;
         let mut counted_stop = false;
-        loop {
+        // `write` lock ab record ke aakhir tak pakda hai (`wait_space` ke alawa), isliye loop se nikli state ka active
+        // MemTable aur routes rotation tak wahi rehte hain.
+        let (state, touched) = loop {
             self.check_error()?;
             let state = self.snapshot();
             // Sirf wo families maayne rakhti hain jinme ye write ja rahi hai.
             let (mut l0_full, mut imm_full) = (false, false);
-            for id in state.touched(record) {
+            let touched = state.touched(record);
+            for &id in &touched {
                 let family = state.family(id);
                 let (count, _, stop) = self.backlog(family);
                 l0_full |= count >= stop;
                 imm_full |= family.immutables.len() >= self.options.max_immutables.max(1);
             }
             if !l0_full && !imm_full {
-                break;
+                break (state, touched);
             }
             if l0_full && !counted_stop {
                 counted_stop = true;
@@ -919,22 +993,24 @@ impl Inner {
                 self.notify_compactors();
             }
             stalled.get_or_insert_with(Instant::now);
+            lap.hit(Spot::StallCheck);
             ws = self.wait_space(ws)?;
-        }
+            lap.hit(Spot::StallWait);
+        };
         if let Some(started) = stalled {
             self.add_stall(started);
         }
         // WAL fail hua to `?` yahin lauta dega aur MemTable chhua bhi nahi jaayega.
         // EveryWrite mein sync yahan nahi: lock chhodne ke baad group commit mein (kai writers ek sync baantte hain).
-        let group_commit = self.options.sync_mode == SyncMode::EveryWrite;
         let seq = ws.next_seq + 1;
         // Async write ko khud sync karwana hai (buffer bhar gaya, ya fsync bahut late hai): lock chhodne ke baad.
         let mut must_wait = false;
+        lap.hit(Spot::StallCheck);
         if group_commit {
-            // Sirf encode + buffer mein; file mein likhna aur sync leader ka kaam hai. Pehle ka koi sticky error ho
+            // Sirf buffer mein copy; file mein likhna aur sync leader ka kaam hai. Pehle ka koi sticky error ho
             // to yahin (MemTable chhue bina) Err.
-            let bytes = encode_record(record)?;
             let mut g = self.lock_group();
+            lap.hit(Spot::GroupWait);
             if let Some(msg) = &g.err {
                 return Err(sync_failed(msg));
             }
@@ -959,6 +1035,7 @@ impl Inner {
                 must_wait = buffer_full || too_late;
             }
             drop(g);
+            lap.hit(Spot::GroupHold);
             ws.group_bytes += bytes.len() as u64;
         } else {
             ws.wal.append(record)?;
@@ -969,23 +1046,40 @@ impl Inner {
             Durability::Strict => &self.ctx.metrics.strict_writes,
             Durability::Async => &self.ctx.metrics.async_writes,
         });
-        // Hum `write` lock pakde hain, isliye jo MemTable abhi active hai wahi rotation tak active rahega.
-        let state = self.snapshot();
         let wal_id = ws.wal_id;
-        let now = Instant::now();
-        let mut touched = Vec::new();
+        for &id in &touched {
+            ws.active.entry(id).or_insert_with(|| Active {
+                first_wal: wal_id,
+                since: Instant::now(),
+            });
+        }
+        // Size pehle gino: freeze ka faisla is record samet ho, chahe insert lock ke bahar ho.
         for_each_op(record, |key, value| {
-            let id = state.routes.route(key);
-            apply_op(&state.family(id).memtable, key, value);
-            if !touched.contains(&id) {
-                touched.push(id);
-                ws.active.entry(id).or_insert(Active {
-                    first_wal: wal_id,
-                    since: now,
-                });
-            }
+            let family = state.family(state.routes.route(key));
+            family
+                .memtable
+                .reserve(key.len() + value.map_or(0, Bytes::len));
         });
         let (freeze, full) = self.freeze_plan(&ws, &state, &touched);
+        lap.hit(Spot::FreezePlan);
+        if versions && freeze.is_empty() {
+            // Ginti lock ke ANDAR badhao: iske baad jo bhi lock le kar `settle` kare use ye insert dikhega. Caller ko
+            // `seq` insert ke baad hi milta hai, isliye txn layer ka `applied` prefix adhoora record kabhi nahi dikhata.
+            let inserting = CountGuard::enter(&self.inserting);
+            drop(ws);
+            lap.hit(Spot::WsUnlock);
+            #[cfg(test)]
+            self.run_before_insert_hook();
+            insert_record(&state, record);
+            drop(inserting);
+            lap.hit(Spot::MemInsert);
+            if must_wait {
+                self.wait_durable(seq)?;
+            }
+            return Ok(seq);
+        }
+        insert_record(&state, record);
+        lap.hit(Spot::MemInsert);
         if !freeze.is_empty() {
             if !full {
                 Metrics::inc(&self.ctx.metrics.checkpoint_rotations);
@@ -995,9 +1089,12 @@ impl Inner {
             if let Err(e) = self.rotate(&mut ws, &freeze) {
                 self.set_error(&e);
             }
+            // `rotate` apna waqt khud ginta hai.
+            lap.skip();
         }
         // Lock chhodo (doosre writers likh sakein); durable hone ka intezaar caller ka kaam hai.
         drop(ws);
+        lap.hit(Spot::WsUnlock);
         // Backpressure: disk se tez Async writers RAM (ya loss window) ko bina seema na badhayein.
         if must_wait {
             self.wait_durable(seq)?;
@@ -1011,7 +1108,9 @@ impl Inner {
 
     // `seq` tak ke records disk par pakke hone tak ruko. Koi leader nahi chal raha to khud leader bano.
     fn wait_durable(&self, seq: u64) -> Result<()> {
+        let mut lap = Lap::start();
         let mut g = self.lock_group();
+        lap.hit(Spot::GroupWait);
         loop {
             if let Some(msg) = &g.err {
                 return Err(sync_failed(msg));
@@ -1022,8 +1121,10 @@ impl Inner {
             if g.syncing {
                 // Follower: leader ke sync ka intezaar (timeout: notification chhoot bhi jaaye to khud dekh lo).
                 g = self.wait_group(g);
+                lap.hit(Spot::FollowWait);
             } else {
                 g = self.lead(g);
+                lap.skip();
             }
         }
     }
@@ -1048,12 +1149,32 @@ impl Inner {
         drop(g);
         #[cfg(test)]
         self.run_before_sync_hook();
+        #[cfg(feature = "write-timers")]
+        let (age, begun) = (async_since.map(|t| t.elapsed()), Instant::now());
+        #[cfg(feature = "write-timers")]
+        let wrote = std::cell::Cell::new(begun);
+        let mut lap = Lap::start();
         let result = (|| -> io::Result<()> {
             // `&File` par Write: handle append mode mein khula hai, to ye hamesha file ke aakhir par likhta hai.
             (&*handle).write_all(&batch)?;
+            lap.hit(Spot::LeadWrite);
+            #[cfg(feature = "write-timers")]
+            wrote.set(Instant::now());
             handle.sync_all()
         })();
+        lap.hit(Spot::LeadSync);
+        #[cfg(feature = "write-timers")]
+        let synced_at = Instant::now();
         let mut g = self.lock_group();
+        #[cfg(feature = "write-timers")]
+        crate::timers::record_cycle(crate::timers::SyncCycle {
+            background: std::thread::current().name() == Some("wisedb-walsync"),
+            age_us: age.map_or(0, |a| a.as_micros() as u64),
+            write_us: (wrote.get() - begun).as_micros() as u64,
+            fsync_us: (synced_at - wrote.get()).as_micros() as u64,
+            relock_us: synced_at.elapsed().as_micros() as u64,
+            bytes: batch.len() as u64,
+        });
         g.syncing = false;
         g.inflight_since = None;
         g.sync_calls += 1;
@@ -1073,6 +1194,7 @@ impl Inner {
             }
         }
         self.group_cv.notify_all();
+        lap.hit(Spot::LeadPublish);
         g
     }
 
@@ -1113,10 +1235,12 @@ impl Inner {
         if self.options.sync_mode != SyncMode::EveryWrite {
             return ws.wal.sync();
         }
+        let mut lap = Lap::start();
         let mut g = self.lock_group();
         while g.syncing {
             g = self.wait_group(g);
         }
+        lap.hit(Spot::FollowWait);
         if g.pending.is_empty() && g.synced >= g.appended && g.err.is_none() {
             return Ok(());
         }
@@ -1129,13 +1253,16 @@ impl Inner {
 
     // `ids` families ke active MemTables freeze karo, naya WAL shuru karo, aur flusher ko jagao. Baaki families ka
     // MemTable waisa hi (uska data purane WAL mein pakda rehta hai). Caller `write` lock pakde hona chahiye.
-    fn rotate(&self, ws: &mut WriteState, ids: &[u32]) -> Result<()> {
+    fn rotate(&self, ws: &mut MutexGuard<'_, WriteState>, ids: &[u32]) -> Result<()> {
         if !ids.iter().any(|id| ws.active.contains_key(id)) {
             return Ok(());
         }
         // Purana WAL disk par pakka karo: uske baad koi "ched" nahi rehna chahiye jab naya WAL shuru ho.
         // (Group commit mein pending records bhi: unhe purane WAL mein hi jaana hai.)
         self.drain(ws)?;
+        // Jo MemTable freeze hoga usme ab koi naya insert na gire.
+        self.settle(ws);
+        let mut lap = Lap::start();
         let new_id = self.alloc_id();
         let new_wal = Wal::open(&wal_path(&self.dir, new_id), self.options.sync_mode)?;
         sync_dir(&self.dir)?;
@@ -1178,6 +1305,7 @@ impl Inner {
             next
         });
         self.notify_flusher();
+        lap.hit(Spot::Rotate);
         Ok(())
     }
 
@@ -2474,6 +2602,7 @@ impl Db {
                 async_lag_max_ms: 0,
             }),
             group_cv: Condvar::new(),
+            inserting: AtomicUsize::new(0),
             write: Mutex::new(WriteState {
                 wal,
                 wal_id: new_wal_id,
@@ -2502,6 +2631,8 @@ impl Db {
             after_swap_hook: Mutex::new(None),
             #[cfg(test)]
             before_sync_hook: Mutex::new(None),
+            #[cfg(test)]
+            before_insert_hook: Mutex::new(None),
         });
         // `Db` pehle: beech mein koi spawn fail ho to Drop baaki threads band kar de.
         let mut db = Self {
@@ -2588,13 +2719,33 @@ impl Db {
         batch: WriteBatch,
         durability: Durability,
     ) -> Result<u64> {
+        self.append_batch(batch, durability, false)
+    }
+
+    // `write_batch_deferred_with`, jab batch ki keys (key + commit ts) kisi aur batch mein nahi ho sakti: MemTable insert
+    // doosre writers ke saath-saath chalta hai.
+    pub(crate) fn write_versions_deferred(
+        &self,
+        batch: WriteBatch,
+        durability: Durability,
+    ) -> Result<u64> {
+        self.append_batch(batch, durability, true)
+    }
+
+    fn append_batch(
+        &self,
+        batch: WriteBatch,
+        durability: Durability,
+        versions: bool,
+    ) -> Result<u64> {
         // Khaali batch: kuch likhna nahi, to intezaar bhi nahi.
         if batch.is_empty() {
             return Ok(0);
         }
         Metrics::inc(&self.inner.ctx.metrics.batches);
         Metrics::add(&self.inner.ctx.metrics.batch_ops, batch.len() as u64);
-        self.inner.append(&WalRecord::Batch(batch), durability)
+        self.inner
+            .append(&WalRecord::Batch(batch), durability, versions)
     }
 
     /// `write_batch` jaisa, apne durability level ke saath: `Strict` fsync tak rukta hai, `Async` turant lautta hai.
@@ -2707,6 +2858,16 @@ impl Db {
             .unwrap_or_else(PoisonError::into_inner) = Some(hook);
     }
 
+    // Sirf tests: `hook` WAL append aur MemTable insert ke beech chalega (dono ke beech ki race banane ke liye).
+    #[cfg(test)]
+    pub(crate) fn set_before_insert_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        *self
+            .inner
+            .before_insert_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(hook);
+    }
+
     // Sirf tests: flusher state swap ke baad `hook` chalayega (use rok kar race ko deterministic banate hain).
     #[cfg(test)]
     pub(crate) fn set_after_swap_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
@@ -2809,8 +2970,10 @@ impl Db {
             return Ok(None);
         }
         let inner = &self.inner;
-        // `write` lock: jaanch aur route ke beech koi write na ghuse.
-        let _ws = inner.lock_write()?;
+        // `write` lock: jaanch aur route ke beech koi write na ghuse; `settle`: WAL mein ja chuki par MemTable mein abhi na
+        // pahunchi write bhi `prefixes_free` ko dikhe.
+        let ws = inner.lock_write()?;
+        inner.settle(&ws);
         inner.check_error()?;
         let state = inner.snapshot();
         let existing = state.routes.route(&prefixes[0]);
@@ -2838,7 +3001,9 @@ impl Db {
     /// default family ka hai, ya naye prefix khaali nahi.
     pub fn extend_family(&self, member: &[u8], prefixes: &[Vec<u8>]) -> Result<bool> {
         let inner = &self.inner;
-        let _ws = inner.lock_write()?;
+        let ws = inner.lock_write()?;
+        // Adhoore inserts bhi dikhein (dekho `declare_family`).
+        inner.settle(&ws);
         inner.check_error()?;
         let state = inner.snapshot();
         let id = state.routes.route(member);

@@ -70,6 +70,17 @@ impl MemTable {
         self.approx_size.fetch_add(added, Ordering::Relaxed);
     }
 
+    /// Aane wale `bytes` (key + value) abhi size mein gin lo; data baad mein [`MemTable::insert_counted`] se aata hai.
+    /// Isse freeze ka faisla insert se pehle ho sakta hai.
+    pub(crate) fn reserve(&self, bytes: usize) {
+        self.approx_size.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// `put` / `delete` jaisa, par size nahi badhata (pehle [`MemTable::reserve`] ho chuka).
+    pub(crate) fn insert_counted(&self, key: Bytes, entry: Entry) {
+        self.map.insert(key, entry);
+    }
+
     /// `key` ko delete karta hai, tombstone likh kar (key map se hatayi nahi jaati).
     pub fn delete(&self, key: Bytes) {
         // Tombstone mein value nahi hoti, isliye sirf key ki length judti hai.

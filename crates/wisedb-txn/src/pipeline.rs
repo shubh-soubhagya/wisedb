@@ -6,7 +6,8 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{
-    Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError,
+    Condvar, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
+    TryLockError,
 };
 
 use bytes::Bytes;
@@ -70,6 +71,67 @@ impl Prefix {
             let _ = self
                 .upto
                 .compare_exchange(current, next, Ordering::SeqCst, Ordering::SeqCst);
+        }
+    }
+}
+
+// `Acks` ki lines. Do intezaar karne wale ek line mein tabhi jab unke ts mein itna farq ho.
+const LINES: usize = 64;
+
+// Ek line: jin commits ka `ts % LINES` yahi hai wo yahan sote hain.
+#[derive(Debug, Default)]
+struct Line {
+    // Kitne so rahe hain (ya sone ja rahe hain). Jagane wala pehle ise dekhta hai: 0 ho to lock bhi nahi leta.
+    sleepers: AtomicUsize,
+    gate: Mutex<()>,
+    bell: Condvar,
+}
+
+/// "Prefix mere ts tak pahunch gaya" ki ghanti, har ts ki apni line (decision 0061).
+///
+/// Ek hi condvar par `notify_all` se har commit saare intezaar karne walon ko jagata tha (64 threads par 63 bekaar jaagna);
+/// yahan prefix ke aage badhne par sirf unhi ts ki lines jaagti hain jo abhi poore hue.
+///
+/// Signal kyun nahi khota: sone wala pehle `sleepers` badhata hai, **phir** shart dobara dekhta hai; jagane wala pehle
+/// haalat badalta hai, **phir** `sleepers` padhta hai (sab `SeqCst`). Isliye ya to sone wale ko nayi haalat dikhti hai, ya
+/// jagane wale ko sone wala. Aur `gate` lock shart dekhne se `wait` tak pakda rehta hai, to ghanti beech mein nahi bajti.
+#[derive(Debug)]
+pub(crate) struct Acks(Box<[Line]>);
+
+impl Acks {
+    pub(crate) fn new() -> Self {
+        Self((0..LINES).map(|_| Line::default()).collect())
+    }
+
+    /// Ek ghanti tak so jao, jab tak `done()` pehle se sach na ho. Jaagne ka matlab shart poori hona nahi: dobara dekho.
+    pub(crate) fn sleep_unless(&self, ts: u64, done: impl FnOnce() -> bool) {
+        let line = &self.0[ts as usize % LINES];
+        line.sleepers.fetch_add(1, Ordering::SeqCst);
+        let gate = lock(&line.gate);
+        if !done() {
+            drop(line.bell.wait(gate).unwrap_or_else(PoisonError::into_inner));
+        }
+        line.sleepers.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    /// Prefix `before` se `after` tak badha: un ts ke intezaar karne walon ko jagao. Caller prefix badhane ke BAAD bulaye.
+    pub(crate) fn wake(&self, before: u64, after: u64) {
+        // LINES se lambi chhalaang mein har line ek hi baar.
+        for ts in (before + 1..=after).take(LINES) {
+            self.ring(&self.0[ts as usize % LINES]);
+        }
+    }
+
+    /// Sabko jagao (poison, ya naya fsync-baaki commit).
+    pub(crate) fn wake_all(&self) {
+        self.0.iter().for_each(|line| self.ring(line));
+    }
+
+    fn ring(&self, line: &Line) {
+        if line.sleepers.load(Ordering::SeqCst) != 0 {
+            // Lock: sone wala "shart dekhi" aur "wait" ke beech ho to uska `wait` shuru hone do.
+            drop(lock(&line.gate));
+            line.bell.notify_all();
         }
     }
 }
@@ -381,6 +443,41 @@ mod tests {
             p.mark(base + 1);
             assert_eq!(p.upto(), base + 4);
         }
+    }
+
+    // `wake(before, after)` theek `before + 1 ..= after` ko jagata hai: dono sire shaamil, uske bahar wala sota rahe.
+    #[test]
+    fn wake_rings_exactly_the_filled_range() {
+        use std::sync::{mpsc, Arc};
+        use std::time::Duration;
+        let acks = Arc::new(Acks::new());
+        let upto = Arc::new(AtomicU64::new(4));
+        let (woke, up) = mpsc::channel();
+        for ts in [5u64, 6, 7, 8] {
+            let (acks, upto, woke) = (Arc::clone(&acks), Arc::clone(&upto), woke.clone());
+            std::thread::spawn(move || {
+                acks.sleep_unless(ts, || upto.load(Ordering::SeqCst) >= ts);
+                woke.send(ts).unwrap();
+            });
+        }
+        // Chaaron line mein aa jaayein.
+        let end = std::time::Instant::now() + Duration::from_secs(30);
+        let asleep = |ts: usize| acks.0[ts].sleepers.load(Ordering::SeqCst) == 1;
+        while !(5..=8).all(asleep) {
+            assert!(std::time::Instant::now() < end);
+            std::thread::yield_now();
+        }
+        upto.store(7, Ordering::SeqCst);
+        acks.wake(4, 7);
+        let mut got: Vec<u64> = (0..3)
+            .map(|_| up.recv_timeout(Duration::from_secs(30)).unwrap())
+            .collect();
+        got.sort_unstable();
+        assert_eq!(got, [5, 6, 7]);
+        assert_eq!(acks.0[8].sleepers.load(Ordering::SeqCst), 1);
+        upto.store(8, Ordering::SeqCst);
+        acks.wake_all();
+        assert_eq!(up.recv_timeout(Duration::from_secs(30)).unwrap(), 8);
     }
 
     // Plan ke shards badhte order mein (lock order) aur har key ek hi baar.

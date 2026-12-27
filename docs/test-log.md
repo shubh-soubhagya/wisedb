@@ -31544,3 +31544,11 @@ warnings saaf. Teeno fixes ki mutation pakdi gayi.
 ## Day 64 (IVF-Flat index)
 cargo test --workspace 1 poora run (aakhri code par): passed=769 failed=0 ignored=8. fmt, clippy aur doc -D warnings saaf. Mutation checks 16, sab pakde gaye
 (ek pehli baar bacha, uska test joda).
+
+## Phase P, Kaam B (Async commit scaling, decision 0061)
+cargo test --workspace, main (29a7eeb) ke upar. Run 1 aur 2: passed=777 failed=0 ignored=8. Run 3 bahar se band hua (326 paas, 0 fail),
+dobara chalaya: passed=776 **failed=1** ignored=8: `ann_ivf::searches_and_writes_during_a_retrain_stay_correct` (`delete_row` ne false diya).
+Wajah test mein: hook har retrain par wahi rows 40..80 hatata tha, par retrain 2-3 baar hota hai (4 mein se 4 runs mein gina). Ab har
+round ki alag rows (Kaam C ka hi badlav); source code wahi. Uske baad 1 poora run: passed=777 failed=0 ignored=8.
+fmt, clippy aur doc -D warnings saaf. Mutation checks 7: 6 pakde gaye (2 pehli baar bache, unke test jode). 1 bacha: `settle` hatana txn ke
+stress test se nahi pakda jaata (race bahut kam milti hai); wahi badlav `flush_waits_for_an_insert_that_is_still_on_its_way` pakadta hai.

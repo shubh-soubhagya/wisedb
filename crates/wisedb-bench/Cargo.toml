@@ -8,6 +8,8 @@ description = "Day 28: benchmark (bench) aur demo app (demo), dono poore text ->
 [features]
 # Day 45: `bench_cache` ko purane LRU block cache par chalane ke liye.
 cache-lru = ["wisedb-storage/cache-lru"]
+# Phase P: `bench_durability` har commit ka waqt jagah-jagah baant kar dikhata hai.
+write-timers = ["wisedb-storage/write-timers"]
 
 [dependencies]
 bytes.workspace = true

@@ -27,6 +27,8 @@ mod mvcc;
 mod rate_limiter;
 mod sstable;
 mod sstable_reader;
+#[doc(hidden)]
+pub mod timers;
 mod wal;
 
 #[cfg(test)]

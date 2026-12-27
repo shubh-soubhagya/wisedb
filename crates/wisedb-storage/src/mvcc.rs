@@ -477,6 +477,7 @@ impl MvccDb {
         commit_ts: Ts,
         durability: Durability,
     ) -> Result<u64> {
+        let mut lap = crate::timers::Lap::start();
         let mut out = versioned(&batch, expiries, commit_ts);
         for (key, operands) in merges {
             let chain = self.chain(key, Ts(commit_ts.0.saturating_sub(1)))?;
@@ -495,10 +496,11 @@ impl MvccDb {
             };
             out.put(Bytes::from(encode_key(key, commit_ts)), stored);
         }
+        lap.hit(crate::timers::Spot::BuildBatch);
         if out.is_empty() {
             return Ok(0);
         }
-        self.db.write_batch_deferred_with(out, durability)
+        self.db.write_versions_deferred(out, durability)
     }
 
     /// GC watermark set karta hai: `ts <= watermark` par har key ka sirf sabse naya version (aur wo bhi
@@ -564,7 +566,7 @@ impl MvccDb {
             return Ok(0);
         }
         self.db
-            .write_batch_deferred_with(versioned(&batch, &HashMap::new(), commit_ts), durability)
+            .write_versions_deferred(versioned(&batch, &HashMap::new(), commit_ts), durability)
     }
 
     /// `key` ki `read_ts` par dikhti value aur uski `expire_at` (0 = kabhi nahi), jab "abhi" `now` ho.
