@@ -594,14 +594,21 @@ fn searches_and_writes_during_a_retrain_stay_correct() {
     let first = db.ivf_metrics(index_id(&s)).unwrap();
     insert(&db, &s, 1_500..3_100);
     let (weak, schema) = (Arc::downgrade(&db), s.clone());
-    // Naya index ban chuka, swap baaki: theek yahan ke badlav bhi naye index mein pahunche.
+    // Naya index ban chuka, swap baaki: theek yahan ke badlav bhi naye index mein pahunche. Neeche ki writes chalti rehti hain,
+    // to dheemi machine par retrain ek se zyada baar ho sakta hai: har baar apni alag rows, taaki har delete sach mein ho.
+    let round = AtomicUsize::new(0);
     db.set_ann_checkpoint_hook(Some(Arc::new(move |at| {
         if at == "rebuilt" {
-            let db = weak.upgrade().unwrap();
-            put(&db, &schema, (0..40).map(|i| (i, vector(i as u64 + 777))));
-            insert(&db, &schema, 9_000..9_040);
+            // Test khatam, db band ho raha hai: ab koi badlav nahi.
+            let Some(db) = weak.upgrade() else {
+                return Ok(());
+            };
+            let from = 80 * round.fetch_add(1, Ordering::Relaxed) as i64;
+            let new = (from..from + 40).map(|i| (i, vector(i as u64 + 777)));
+            put(&db, &schema, new);
+            insert(&db, &schema, 9_000 + from..9_040 + from);
             let mut t = db.begin();
-            delete(&mut t, &schema, 40..80);
+            delete(&mut t, &schema, from + 40..from + 80);
             t.commit().unwrap();
         }
         Ok(())

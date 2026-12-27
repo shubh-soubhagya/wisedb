@@ -6,6 +6,7 @@
 //!   Sharding mein har range partial banayegi aur coordinator merge karega; ek node par bhi `Final(Partial(x))`.
 //! - **Top-N:** `order by` + `limit` par buffer mein sirf `offset + limit` rows.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
@@ -15,7 +16,7 @@ use wisedb_storage::WorkMem;
 
 use crate::error::{ExecError, Result};
 use crate::eval::{columns, eval, json_to_datum, RowView};
-use crate::executor::{check_path, out_columns, row_get, row_path, Executor};
+use crate::executor::{check_path, out_columns, row_get, row_path, Executor, Need};
 use crate::plan::Plan;
 
 /// Aggregate query ka nateeja, `EXPLAIN` ki jaankari ke saath.
@@ -166,6 +167,36 @@ fn value_of(schema: &TableSchema, row: &[Datum], path: &JsonPath) -> Result<Datu
         Datum::Json(j) => json_to_datum(&j),
         other => other,
     })
+}
+
+// Path ek baar bitha diya: seedha column index se (naam har row par nahi dhoondte), baaki `value_of` se.
+enum Slot<'q> {
+    Column(usize),
+    Path(&'q JsonPath),
+}
+
+impl<'q> Slot<'q> {
+    fn of(schema: &TableSchema, path: &'q JsonPath) -> Self {
+        let column = match path.as_column() {
+            // document ke fields columns nahi hain
+            Some(name) if schema.model != DataModel::Document => {
+                schema.columns.iter().position(|c| c.name == name)
+            }
+            _ => None,
+        };
+        column.map_or(Slot::Path(path), Slot::Column)
+    }
+
+    // `value_of` jaisa hi jawab, par seedhe column ki value copy nahi hoti.
+    fn read<'r>(&self, schema: &TableSchema, row: &'r [Datum]) -> Result<Cow<'r, Datum>> {
+        Ok(match self {
+            Slot::Column(i) => match &row[*i] {
+                Datum::Json(j) => Cow::Owned(json_to_datum(j)),
+                other => Cow::Borrowed(other),
+            },
+            Slot::Path(path) => Cow::Owned(value_of(schema, row, path)?),
+        })
+    }
 }
 
 // Ek sort key: (value, desc) list, aur aane ka number (barabari par pehle aaya pehle = stable).
@@ -541,7 +572,14 @@ impl Executor {
         // planner ne sort kar diya ho to collector ko sirf offset / limit dekhna hai
         let ordered = native.is_none();
         let mut out = Collector::new(ordered, q.limit, q.offset);
-        let mut rows = self.pipeline(txn, schema, &plan, filter, None, plan_limit, work)?;
+        // sort ke columns bhi: `ordered` mein collector unhe row se hi padhta hai
+        let paths = items.iter().map(|(_, p)| p);
+        let used: Vec<&str> = paths
+            .chain(order.iter().map(|(p, _)| p))
+            .map(JsonPath::root)
+            .collect();
+        let need = Need::columns(&used);
+        let mut rows = self.pipeline(txn, schema, &plan, filter, None, plan_limit, need, work)?;
         while !out.is_full() {
             let Some(item) = rows.next() else { break };
             let (_, row) = item?;
@@ -642,7 +680,28 @@ impl Executor {
             emit(&shape, having, (Vec::new(), states), &mut out, work)?;
             "CountKeys"
         } else {
-            let rows = self.pipeline(txn, schema, &plan, filter, None, None, work)?;
+            // group keys aur aggregate ke arguments ke alawa koi column nahi padha jaata
+            let calls = shape.calls.iter().filter_map(|(_, path)| path.as_ref());
+            let used: Vec<&str> = q
+                .group
+                .iter()
+                .map(|g| &g.path)
+                .chain(calls)
+                .map(JsonPath::root)
+                .collect();
+            let need = Need::columns(&used);
+            let spare = need.spare.clone();
+            let mut rows = self.pipeline(txn, schema, &plan, filter, None, None, need, work)?;
+            // har row par naam dhoondne ke bajaye path yahan ek hi baar bithao
+            let group_slots: Vec<Slot> =
+                q.group.iter().map(|g| Slot::of(schema, &g.path)).collect();
+            let call_slots: Vec<Option<Slot>> = shape
+                .calls
+                .iter()
+                .map(|(_, p)| p.as_ref().map(|p| Slot::of(schema, p)))
+                .collect();
+            // ek hi buffer: naya group mile tabhi iski copy banti hai
+            let mut key: Vec<Datum> = Vec::new();
             // hash: saare groups; stream: sirf abhi wala
             let mut groups: BTreeMap<Vec<Datum>, Partial> = BTreeMap::new();
             let mut current: Option<(Vec<Datum>, Partial)> = None;
@@ -650,28 +709,30 @@ impl Executor {
             if q.group.is_empty() {
                 groups.insert(Vec::new(), new_partial(&shape, Vec::new()));
             }
-            let mut rows = rows;
             // pehle "bhar gaya?" poochho, phir agli row padho: ek bhi faltu row nahi
             while !out.is_full() {
                 let Some(item) = rows.next() else { break };
                 let (_, row) = item?;
-                let shown = q
-                    .group
-                    .iter()
-                    .map(|g| value_of(schema, &row, &g.path))
-                    .collect::<Result<Vec<_>>>()?;
-                let key: Vec<Datum> = shown.iter().map(group_value).collect();
+                key.clear();
+                for slot in &group_slots {
+                    key.push(group_value(&*slot.read(schema, &row)?));
+                }
+                let shown = || -> Result<Vec<Datum>> {
+                    let read = |s: &Slot| s.read(schema, &row).map(Cow::into_owned);
+                    group_slots.iter().map(read).collect()
+                };
                 let partial = if streaming {
                     if current.as_ref().is_none_or(|(k, _)| *k != key) {
                         // pichhla group poora: aage bhejo
                         if let Some((_, done)) = current.take() {
                             emit(&shape, having, done, &mut out, work)?;
                         }
-                        current = Some((key, new_partial(&shape, shown)));
+                        current = Some((key.clone(), new_partial(&shape, shown()?)));
                     }
                     current.as_mut().map(|(_, p)| p)
                 } else {
                     if !groups.contains_key(&key) {
+                        let shown = shown()?;
                         work.charge(
                             Datum::row_mem_bytes(&key)
                                 + Datum::row_mem_bytes(&shown)
@@ -683,14 +744,18 @@ impl Executor {
                 };
                 let Some((_, states)) = partial else { continue };
                 let mut grew = 0;
-                for (state, (_, path)) in states.iter_mut().zip(&shape.calls) {
-                    let value = match path {
-                        Some(p) => Some(value_of(schema, &row, p)?),
+                for (state, slot) in states.iter_mut().zip(&call_slots) {
+                    let value = match slot {
+                        Some(s) => Some(s.read(schema, &row)?),
                         None => None,
                     };
-                    grew += state.update(value.as_ref());
+                    grew += state.update(value.as_deref());
                 }
-                work.charge(grew)?;
+                if grew > 0 {
+                    work.charge(grew)?;
+                }
+                // row ka kaam khatam: buffer scan ko wapas
+                spare.set(row);
             }
             let rest = current.map(|(_, p)| p).into_iter();
             for partial in rest.chain(groups.into_values()) {

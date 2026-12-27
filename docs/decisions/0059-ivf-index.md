@@ -53,5 +53,4 @@ Niyam:
 - Recall target test queries par aksar thoda neeche reh jaata hai (default `nlist`: SIFT1M 0.1-0.6%, DBpedia 50k 1.4% tak, DB mein SIFT 50k par 2.5%; tuning stored vectors par hoti hai).
 - `k > 10` aur filter ke liye `nprobe` badhane ke niyam (`sqrt(k/10)`, `1/sqrt(share)`) andaaze hain, naape nahi.
 - Partition column nahi. File ka naam `.hnsw` hi hai.
-- HNSW raaste mein do purani kamiyan dikhi, badli nahi: delta ki rows beam ki jagah khaati hain, aur purane snapshot par
-  `vector_search_ann` ka jawab adhoora ho sakta hai (IVF mein dono theek hain).
+- HNSW raaste mein yahi snapshot wali purani kamiyan thi: decision 0064 mein theek.

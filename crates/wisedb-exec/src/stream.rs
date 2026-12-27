@@ -14,7 +14,7 @@ use wisedb_model::{Datum, ModelTxn, TableSchema};
 use wisedb_storage::WorkMem;
 
 use crate::error::{ExecError, Result};
-use crate::executor::{out_columns, project, Executor};
+use crate::executor::{out_columns, project, projected, Executor, Need};
 use crate::plan::Plan;
 use crate::session::{QueryResult, Session};
 
@@ -213,7 +213,9 @@ impl Executor {
         // isliye ek khaali batch par bhi chalate hain jo naam check karta hai (rows na ho to naam hi dekhta hai).
         let (out_cols, _) = project(&schema, &names, Vec::new(), cols)?;
         validate_projection(&schema, &names, cols)?;
-        let source = self.pipeline(txn, &schema, &plan, filter, None, limit, work)?;
+        let used = projected(cols);
+        let need = used.as_deref().map_or(Need::default(), Need::columns);
+        let source = self.pipeline(txn, &schema, &plan, filter, None, limit, need, work)?;
         // Limit iterator par `take`: poora hote hi source aage nahi padha jaata.
         let source: Box<dyn Iterator<Item = _>> = match limit {
             Some(l) => Box::new(source.take(l)),
@@ -312,6 +314,11 @@ impl Executor {
         let mut work = self.work_mem(c.work_mem);
         // Iterator `c` ko udhaar leta hai: scope ke andar collect, baahar aakar `c` badlo.
         {
+            let used = projected(&c.projection);
+            let need = Need {
+                key: true,
+                ..used.as_deref().map_or(Need::default(), Need::columns)
+            };
             let it = self.pipeline(
                 &c.txn,
                 &c.schema,
@@ -319,6 +326,7 @@ impl Executor {
                 c.filter.as_ref(),
                 c.resume.as_deref(),
                 Some(want),
+                need,
                 &mut work,
             )?;
             // sort wala plan page ki rows pehle hi gin chuka hai

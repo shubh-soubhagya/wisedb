@@ -26,7 +26,9 @@ use crate::gate::ServiceConfig;
 use crate::pb::{CursorResponse, ErrorCode, ExecuteResponse, ResultChunk};
 use crate::sessions::{Reapable, SessionTable};
 use crate::statement::{resolve, StmtInput};
-use crate::stream::{cursor_fetch, cursor_open, cursor_response, ChunkTx, Emitter, StreamConfig};
+use crate::stream::{
+    cursor_fetch, cursor_open, cursor_response, padded, ChunkTx, Emitter, StreamConfig,
+};
 
 #[derive(Default)]
 struct ClusterSession {
@@ -442,7 +444,7 @@ impl ClusterBackend {
         let st = self.stream;
         let send = |c: ResultChunk| {
             let tx = tx.clone();
-            async move { tx.send_timeout(Ok(c), st.idle).await.is_ok() }
+            async move { tx.send_timeout(Ok(padded(c)), st.idle).await.is_ok() }
         };
         let fail = |statement: usize, msg: String, code: ErrorCode, leader: Option<String>| {
             send(ResultChunk {

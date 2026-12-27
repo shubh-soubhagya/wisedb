@@ -1198,6 +1198,16 @@ impl Txn {
     /// `[start, end)` ke live key-value jode, sorted: snapshot ka data **aur** is transaction ki apni likhi hui
     /// (put dikhte hain, delete chhupte hain). Lazy hai. `start >= end` par khaali.
     pub fn scan(&self, start: &[u8], end: &[u8]) -> TxnResult<SnapshotScan<'_>> {
+        self.scan_with(start, end, true)
+    }
+
+    /// [`Txn::scan`], sirf values: item ki key khaali ho sakti hai (us par bharosa mat karo). Read set, apni writes, locks
+    /// aur deadline bilkul `scan` jaise.
+    pub fn scan_values(&self, start: &[u8], end: &[u8]) -> TxnResult<SnapshotScan<'_>> {
+        self.scan_with(start, end, false)
+    }
+
+    fn scan_with(&self, start: &[u8], end: &[u8], keys: bool) -> TxnResult<SnapshotScan<'_>> {
         if start >= end {
             return Ok(Box::new(std::iter::empty()));
         }
@@ -1209,10 +1219,19 @@ impl Txn {
                 reads.ranges.push(range);
             }
         }
-        let base = self
-            .manager
-            .engine
-            .scan_at_time(start, end, self.read_ts, self.now)?;
+        let bounds = (Bound::Included(start), Bound::Excluded(end));
+        // Is range mein apni writes, pins ya reserved keys hon to key se tulna hoti hai: tab key banani hi padegi.
+        let plain = !keys
+            && start > RESERVED_PREFIX
+            && !start.starts_with(RESERVED_PREFIX)
+            && self.writes.range::<[u8], _>(bounds).next().is_none()
+            && self.pins.range::<[u8], _>(bounds).next().is_none();
+        let engine = &self.manager.engine;
+        let base = if plain {
+            engine.scan_values_at_time(start, end, self.read_ts, self.now)?
+        } else {
+            engine.scan_at_time(start, end, self.read_ts, self.now)?
+        };
         self.check_current()?;
         // Snapshot ki reserved keys chhupao, errors `TxnError` mein.
         let base = base.filter_map(|item| match item {
@@ -1589,6 +1608,10 @@ impl<B: Iterator<Item = TxnResult<(Bytes, Bytes)>>> Iterator for MergeLocal<'_, 
     type Item = TxnResult<(Bytes, Bytes)>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        // Aage koi local write nahi (aam read): base ki row bina peek aur key clone ke.
+        if self.local.peek().is_none() {
+            return self.base.next();
+        }
         loop {
             // Base mein error ho to turant bahar do (aage badhna bharose layak nahi).
             if matches!(self.base.peek(), Some(Err(_))) {
@@ -2033,6 +2056,74 @@ mod tests {
                 Some(b("v"))
             );
         }
+    }
+
+    // `scan_values` = `scan` ki values: apni writes, delete, pending merge, locked (pinned) key aur reserved keys ke saath bhi.
+    #[test]
+    fn scan_values_sees_exactly_what_scan_sees() {
+        struct Append;
+        impl wisedb_storage::MergeOperator for Append {
+            fn apply(&self, base: &[u8], operand: &[u8]) -> wisedb_storage::Result<Vec<u8>> {
+                Ok([base, operand].concat())
+            }
+        }
+        let dir = tempdir().unwrap();
+        let mgr = open(&dir);
+        mgr.engine().set_merge_operator(Arc::new(Append));
+        for k in ["a", "b", "c", "d", "e"] {
+            set(&mgr, k, &format!("{k}1"));
+        }
+        let values = |t: &Txn, lo: &[u8], hi: &[u8]| {
+            let of = |s: SnapshotScan<'_>| s.map(|r| r.unwrap().1).collect::<Vec<_>>();
+            let (all, only) = (
+                of(t.scan(lo, hi).unwrap()),
+                of(t.scan_values(lo, hi).unwrap()),
+            );
+            assert_eq!(all, only, "{lo:?}..{hi:?}");
+            only
+        };
+        let mut t = mgr.begin();
+        // Aam raasta: apni koi write nahi, to key banti hi nahi.
+        assert!(t
+            .scan_values(b"a", b"z")
+            .unwrap()
+            .all(|r| r.unwrap().0.is_empty()));
+        assert_eq!(values(&t, b"a", b"z").len(), 5);
+        // Range reserved key ko chhue: wo chhupi rahe.
+        assert_eq!(values(&t, b"", &[0xFF]).len(), 5);
+        // Apni writes: overwrite, delete, nayi key, pending merge.
+        t.put(b"b", b"b2").unwrap();
+        t.delete(b"c").unwrap();
+        t.put(b"cc", b"new").unwrap();
+        t.merge(b"d", b"+x").unwrap();
+        assert_eq!(
+            values(&t, b"a", b"z"),
+            [b("a1"), b("b2"), b("new"), b("d1+x"), b("e1")]
+        );
+        t.rollback();
+        // Lock ke waqt ki value snapshot se nayi hai: wahi dikhe.
+        let mut t = mgr.begin();
+        set(&mgr, "a", "a9");
+        t.lock_key(b"a").unwrap();
+        assert_eq!(values(&t, b"a", b"b"), [b("a9")]);
+    }
+
+    // Key na banane se read tracking nahi badalti: padhi hui range read set mein, aur us par conflict pehle jaisa.
+    #[test]
+    fn scan_values_is_tracked_like_scan() {
+        let dir = tempdir().unwrap();
+        let mgr = open(&dir);
+        set(&mgr, "k1", "1");
+        let t = mgr.begin();
+        // iterator chhue bina bhi: range scan kholte hi darj hoti hai
+        let _ = t.scan_values(b"k", b"l").unwrap();
+        assert_eq!(t.read_set(), vec![(b"k".to_vec(), Some(b"l".to_vec()))]);
+        let mut late = mgr.begin();
+        late.set_deadline(Some(std::time::Instant::now()));
+        assert!(matches!(
+            late.scan_values(b"k", b"l").unwrap().next(),
+            Some(Err(TxnError::DeadlineExceeded))
+        ));
     }
 
     // Plan ka checkpoint: batch ke beech crash (WAL ka aakhri record adhoora) to poora transaction ya kuch nahi.

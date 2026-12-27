@@ -140,6 +140,10 @@ fn running_transactions_see_the_old_data_or_an_error_never_a_mix() {
         .all(|(_, v)| v.ends_with(b"old")));
     // Naya read naya data nahi, error deta hai; commit bhi.
     assert!(replaced(reader.kv_get(&0u32.to_be_bytes())));
+    let raw = reader.raw();
+    for scan in [raw.scan(&[0], &[0x20]), raw.scan_values(&[0], &[0x20])] {
+        assert!(matches!(scan, Err(TxnError::Replaced)));
+    }
     assert!(replaced(writer.commit().map(|_| ())));
     assert_eq!(rows(&b), rows(&a));
     let t = b.begin();

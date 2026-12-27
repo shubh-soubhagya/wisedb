@@ -13,8 +13,8 @@
 //! - snapshot ke baad insert hue vectors nahi dikhte, apni uncommitted inserts dikhti hain;
 //! - badla hua vector ho to sahi (snapshot wala) distance milta hai.
 //!
-//! Seema (jaan-boojhkar): snapshot ke **baad delete/update** hui row graph se nikal chuki ho to is purane snapshot ko
-//! wo nahi milegi (recall thoda kam; exact `vector_search` hamesha poora hai).
+//! Snapshot ke **baad delete/update** hui rows graph se nikal chuki hon to bhi purane snapshot ko milti hain, aur jin rows ki
+//! graph wali jagah is snapshot ki nahi wo beam nahi bharti (dekho `ann_search.rs`).
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize};
@@ -36,15 +36,14 @@ use crate::error::{ModelError, Result};
 use crate::family::TableFamilySpec;
 use crate::hnsw::{Hnsw, HnswParams};
 use crate::indexer::{
-    decode_log_value, encode_log_value, log_from, split_log_key, AnnStats, Indexer, LogVector, Slot,
+    encode_log_value, log_from, split_log_key, AnnStats, Indexer, LogVector, Slot,
 };
 use crate::inverted::Probe;
 use crate::ivf::{tune_on, Ivf, IvfMetrics};
 use crate::json_path::JsonPath;
 use crate::keys::stats_key;
 use crate::keys::{
-    ann_log_prefix, catalog_prefix, compaction_prefix, kind, kv_key, meta_key, prefix_end,
-    vector_prefix, DATA_END,
+    ann_log_prefix, catalog_prefix, compaction_prefix, kind, kv_key, meta_key, prefix_end, DATA_END,
 };
 use crate::merge::{MergeKind, RowMerge};
 use crate::quant::{Codec, Work};
@@ -54,7 +53,6 @@ use crate::schema::{
 };
 use crate::stats::CatalogCache;
 use crate::store::{Keyed, ModelStore, VectorHit, WideRow};
-use crate::vector::{decode_vector, distance};
 use crate::Durability;
 use wisedb_storage::CompactionStrategy;
 
@@ -89,7 +87,7 @@ pub struct AnnIndex {
     /// Graph ke aakhri asli badlav ka ts. Isse purane snapshot ko dikhne wali rows graph se hat chuki ho sakti hain.
     /// (`indexed_ts` bina kisi vector ke badle bhi badhta hai, aur batch ke beech mein peeche rehta hai.)
     pub(crate) changed_ts: u64,
-    /// Aakhri badlav `(ts, pk)`, sirf IVF mein (dekho [`Self::changed_after`]); `recent_from` tak ke bhoole ja chuke.
+    /// Aakhri badlav `(ts, pk)` (dekho [`Self::changed_after`]); `recent_from` tak ke bhoole ja chuke.
     pub(crate) recent: VecDeque<(u64, Vec<u8>)>,
     pub(crate) recent_from: u64,
     target: Option<f64>, // recall target (0..=1); `None` = auto-tune band
@@ -1158,6 +1156,17 @@ impl ModelTxn {
     ) -> Result<Keyed<'a, Vec<Datum>>> {
         ModelStore::scan_rows_iter(&self.txn, schema, after)
     }
+    /// Rows ka lazy stream, sirf zaroori columns / keys ke saath (dekho `ModelStore::scan_rows_projected`).
+    pub fn scan_rows_projected<'a>(
+        &'a self,
+        schema: &'a TableSchema,
+        after: Option<&[u8]>,
+        wanted: Option<Vec<bool>>,
+        keys: bool,
+        spare: crate::store::Spare,
+    ) -> Result<impl Iterator<Item = Result<(Vec<u8>, Vec<Datum>)>> + 'a> {
+        ModelStore::scan_rows_projected(&self.txn, schema, after, wanted, keys, spare)
+    }
     /// Inverted index se matching pks, lazy (dekho `ModelStore::scan_inverted_iter`).
     pub fn scan_inverted_iter<'a>(
         &'a self,
@@ -1225,21 +1234,6 @@ impl ModelTxn {
 
     // ---- vector search
 
-    // Index log ki `(indexed_ts, read_ts]` entries mein se query ke sabse paas wale pks (brute force). Har pk ki sirf
-    // aakhri entry maayne rakhti hai. Kuch ko apni uncommitted writes badal sakti hain, isliye itne extra lete hain.
-    pub(crate) fn delta_candidates(
-        &self,
-        vc: &VectorColDef,
-        indexed_ts: u64,
-        query: &[f32],
-        k: usize,
-        accept: Option<&HashSet<&[u8]>>,
-    ) -> Result<Vec<Vec<u8>>> {
-        let mut scored = self.delta_scored(vc, indexed_ts, query, accept)?;
-        scored.truncate(k.saturating_add(self.pending.len()));
-        Ok(scored.into_iter().map(|(_, pk)| pk).collect())
-    }
-
     // `(indexed_ts, read_ts]` mein badle har pk ki aakhri log value (delete samet).
     pub(crate) fn delta_latest(
         &self,
@@ -1266,25 +1260,6 @@ impl ModelTxn {
             }
         }
         Ok(latest)
-    }
-
-    // `(indexed_ts, read_ts]` ke saare badle hue vectors, query se paas wale pehle.
-    pub(crate) fn delta_scored(
-        &self,
-        vc: &VectorColDef,
-        indexed_ts: u64,
-        query: &[f32],
-        accept: Option<&HashSet<&[u8]>>,
-    ) -> Result<Vec<(f32, Vec<u8>)>> {
-        let latest = self.delta_latest(vc, indexed_ts, accept)?;
-        let mut scored = Vec::with_capacity(latest.len());
-        for (pk, value) in latest {
-            if let Some(c) = decode_log_value(&value, usize::from(vc.dim))? {
-                scored.push((distance(vc.metric, query, &c.vector), pk));
-            }
-        }
-        scored.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        Ok(scored)
     }
 
     /// Is column ke index ka auto-tuned `ef` (IVF: `nprobe`), `k` nateejon ke liye (recall target ho tabhi; dekho
@@ -1360,75 +1335,18 @@ impl ModelTxn {
             return Ok(Vec::new());
         }
         let slot = self.db.index(vc)?;
-        if self.is_ivf(&slot)? {
-            let q = IvfQuery {
-                schema,
-                vc,
-                slot: &slot,
-                query,
-                only: None,
-            };
-            return self.ivf_hits(&q, k, ef);
-        }
-        let prefix = vector_prefix(vc.index_id);
-        let mut beam = ef.max(k);
-        // Kitne nateejon ke liye candidates (TTL se kam padein to badhta hai).
-        let mut want = k;
-        let hits = loop {
-            // Candidates: graph ke nateeje + graph mein na lage commits + is transaction ke apne (uncommitted) upserts.
-            let (mut cand, indexed_ts, wider) = self.db.with_graph(&slot, |g| {
-                // f32 graph: beam ke saare candidates verify hote hain. Quantized: sabse paas ke `candidates`, neeche
-                // storage ke asli vectors se rerank.
-                let h = g.hnsw()?;
-                let quantized = h.is_quantized();
-                let take = if quantized {
-                    g.candidates(want, beam)
-                } else {
-                    beam
-                };
-                let found: Vec<Vec<u8>> = h
-                    .search(query, take, beam, None)?
-                    .into_iter()
-                    .filter_map(|(node, _)| g.rev.get(&node).cloned())
-                    .collect();
-                Ok((found, g.indexed_ts, take < h.len()))
-            })?;
-            cand.extend(self.delta_candidates(vc, indexed_ts, query, k, None)?);
-            for op in &self.pending {
-                if op.index_id == vc.index_id && op.vector.is_some() {
-                    cand.push(op.pk.clone());
-                }
-            }
-            cand.sort();
-            cand.dedup();
-            // Verify: snapshot (+ apni likhi hui) se vector padho, distance wahin se.
-            let mut hits: Vec<(f32, Vec<u8>)> = Vec::with_capacity(cand.len());
-            for pk in cand {
-                let mut key = prefix.clone();
-                key.extend_from_slice(&pk);
-                if let Some(bytes) = self.txn.get(&key)? {
-                    let v = decode_vector(&bytes, usize::from(vc.dim))?;
-                    hits.push((distance(vc.metric, query, &v), pk));
-                }
-            }
-            // Expired (TTL) vectors graph mein rebuild tak rehte hain: kam pade to beam chaudi karke dobara.
-            if hits.len() >= k || !wider {
-                break hits;
-            }
-            beam = beam.saturating_mul(2);
-            want = want.saturating_mul(2);
+        let q = IvfQuery {
+            schema,
+            vc,
+            slot: &slot,
+            query,
+            only: None,
         };
-        let mut hits = hits;
-        hits.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        hits.truncate(k);
-        hits.into_iter()
-            .map(|(d, pk)| {
-                Ok(VectorHit {
-                    pk: decode_key(&pk)?,
-                    distance: d,
-                })
-            })
-            .collect()
+        if self.is_ivf(&slot)? {
+            self.ivf_hits(&q, k, ef)
+        } else {
+            self.hnsw_hits(&q, k, ef)
+        }
     }
 
     // ---- wide-column aur document (vector se alag; seedha pass-through)

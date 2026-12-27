@@ -13,7 +13,7 @@ use crate::catalog::Catalog;
 use crate::datum::Datum;
 use crate::encoding::{
     decode_datum, decode_datum_desc, decode_key, encode_datum, encode_key, encode_key_datum,
-    SortOrder,
+    skip_datum, SortOrder,
 };
 use crate::error::{ModelError, Result};
 use crate::inverted::{normalize, InvertedIndex};
@@ -155,6 +155,10 @@ fn scan_prefix(txn: &Txn, prefix: &[u8], limit: Option<usize>) -> Result<Vec<(By
     Ok(out)
 }
 
+/// Padhi ja chuki row ka buffer wapas scan ko: jo row turant khatam ho gayi (filter mein giri, aggregate mein jud gayi) uska
+/// `Vec` agli row ke liye chal jaata hai. Khaali rahe to scan naya buffer banata hai.
+pub type Spare = std::rc::Rc<std::cell::Cell<Vec<Datum>>>;
+
 /// Lazy scan ka ek item: `(resume_key, value)`. `resume_key` wo raw storage key hai jiske BAAD se scan dobara shuru ho
 /// sakta hai (cursor ka "kahan tak padha" nishaan).
 pub type Keyed<'a, T> = Box<dyn Iterator<Item = Result<(Vec<u8>, T)>> + 'a>;
@@ -165,6 +169,8 @@ fn scan_prefix_lazy<'a>(
     txn: &'a Txn,
     prefix: &[u8],
     after: Option<&[u8]>,
+    // `false`: item ki key khaali ho sakti hai (dekho `Txn::scan_values`).
+    keys: bool,
 ) -> Result<impl Iterator<Item = Result<(Bytes, Bytes)>> + 'a> {
     let end = prefix_end(prefix)
         .ok_or_else(|| ModelError::Decode("prefix ka upper bound nahi".into()))?;
@@ -181,9 +187,12 @@ fn scan_prefix_lazy<'a>(
         }
         None => prefix.to_vec(),
     };
-    Ok(txn
-        .scan(&start, &end)?
-        .map(|item| item.map_err(ModelError::from)))
+    let scan = if keys {
+        txn.scan(&start, &end)?
+    } else {
+        txn.scan_values(&start, &end)?
+    };
+    Ok(scan.map(|item| item.map_err(ModelError::from)))
 }
 
 fn encode_row(row: &[Datum]) -> Vec<u8> {
@@ -200,6 +209,28 @@ pub(crate) fn decode_row(bytes: &[u8], n: usize) -> Result<Vec<Datum>> {
     for _ in 0..n {
         row.push(decode_datum(&mut input)?);
     }
+    if !input.is_empty() {
+        return Err(ModelError::Decode("row ke baad extra bytes".into()));
+    }
+    Ok(row)
+}
+
+// `decode_row`, par sirf `wanted[i] == true` wale columns banate hain; baaki `Null` rehte hain (jagah wahi, taaki column
+// ka index na badle).
+fn decode_row_projected(bytes: &[u8], wanted: &[bool], mut row: Vec<Datum>) -> Result<Vec<Datum>> {
+    let mut input = bytes;
+    // Purana buffer ho to uski jagah dobara istemal, warna theek utni nayi.
+    row.clear();
+    row.reserve_exact(wanted.len());
+    for &want in wanted {
+        row.push(if want {
+            decode_datum(&mut input)?
+        } else {
+            skip_datum(&mut input)?;
+            Datum::Null
+        });
+    }
+    // Aakhri columns na bhi chahiye hon tab bhi poori row ka dhancha jaancho (`decode_row` jaisa).
     if !input.is_empty() {
         return Err(ModelError::Decode("row ke baad extra bytes".into()));
     }
@@ -541,12 +572,39 @@ impl ModelStore {
         after: Option<&[u8]>,
     ) -> Result<Keyed<'a, Vec<Datum>>> {
         require(schema, DataModel::Relational)?;
+        let rows = Self::scan_rows_projected(txn, schema, after, None, true, Spare::default())?;
+        Ok(Box::new(rows))
+    }
+
+    /// `scan_rows_iter`, par sirf zaroori kaam: `wanted` ho to jin columns par `false` hai wo decode nahi hote (`Null` aate
+    /// hain, jagah wahi). `keys = false` par resume key khaali hoti hai (jise cursor nahi chahiye).
+    pub fn scan_rows_projected<'a>(
+        txn: &'a Txn,
+        schema: &'a TableSchema,
+        after: Option<&[u8]>,
+        wanted: Option<Vec<bool>>,
+        keys: bool,
+        spare: Spare,
+    ) -> Result<impl Iterator<Item = Result<(Vec<u8>, Vec<Datum>)>> + 'a> {
+        require(schema, DataModel::Relational)?;
         let n = schema.columns.len();
-        let it = scan_prefix_lazy(txn, &row_prefix(schema.id), after)?;
-        Ok(Box::new(it.map(move |item| {
+        // Mask schema se mel na khaye to galat column `Null` dikhta: pehle hi roko.
+        if wanted.as_ref().is_some_and(|w| w.len() != n) {
+            return Err(ModelError::Decode("projection mask ki lambai galat".into()));
+        }
+        let it = scan_prefix_lazy(txn, &row_prefix(schema.id), after, keys)?;
+        Ok(it.map(move |item| {
             let (k, v) = item?;
-            Ok((k.to_vec(), decode_row(&v, n)?))
-        })))
+            let row = match &wanted {
+                Some(wanted) => decode_row_projected(&v, wanted, spare.take())?,
+                None => decode_row(&v, n)?,
+            };
+            let k = match keys {
+                true => k.into(),
+                false => Vec::new(),
+            };
+            Ok((k, row))
+        }))
     }
 
     /// Day 57: rows / documents ki sahi ginti **values decode kiye bina** (relational aur document; `count(*)` ke liye).
@@ -558,7 +616,7 @@ impl ModelStore {
             DataModel::WideColumn => return require(schema, DataModel::Relational).map(|()| 0),
         };
         let mut n = 0;
-        for item in scan_prefix_lazy(txn, &prefix, None)? {
+        for item in scan_prefix_lazy(txn, &prefix, None, false)? {
             item?;
             n += 1;
         }
@@ -1009,7 +1067,7 @@ impl ModelStore {
         let prefix = wide_partition_prefix(schema.id, partition)?;
         let order = clustering_order(schema);
         let plen = prefix.len();
-        let inner = scan_prefix_lazy(txn, &prefix, after)?;
+        let inner = scan_prefix_lazy(txn, &prefix, after, true)?;
         // Ek cell ki key/value ko (clustering, (naam, value)) mein todne wala.
         let decode = move |key: &Bytes, value: &Bytes| -> Result<(Vec<Datum>, (String, Datum))> {
             let mut rest = &key[plen..];
@@ -1154,7 +1212,7 @@ impl ModelStore {
         require(schema, DataModel::Document)?;
         let prefix = doc_prefix(schema.id);
         let plen = prefix.len();
-        let it = scan_prefix_lazy(txn, &prefix, after)?;
+        let it = scan_prefix_lazy(txn, &prefix, after, true)?;
         Ok(Box::new(it.map(move |item| {
             let (k, v) = item?;
             let ids = decode_key(&k[plen..])?;
