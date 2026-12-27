@@ -31544,3 +31544,6 @@ warnings saaf. Teeno fixes ki mutation pakdi gayi.
 ## Day 64 (IVF-Flat index)
 cargo test --workspace 1 poora run (aakhri code par): passed=769 failed=0 ignored=8. fmt, clippy aur doc -D warnings saaf. Mutation checks 16, sab pakde gaye
 (ek pehli baar bacha, uska test joda).
+
+## HNSW snapshot search (decision 0064)
+cargo test --workspace 1 poora run: passed=777 failed=0 ignored=8. fmt, clippy aur doc -D warnings saaf. Mutation checks 13, sab pakde gaye.
