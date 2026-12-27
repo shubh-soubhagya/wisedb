@@ -399,3 +399,136 @@ proptest! {
         }
     }
 }
+
+// Har column type ek-ek (id, bool, int, float, text, bytes, json, vector); id ke alawa sab NULL ho sakte hain.
+fn every_type() -> TableSchema {
+    let types = [
+        ColType::Int,
+        ColType::Bool,
+        ColType::Int,
+        ColType::Float,
+        ColType::Text,
+        ColType::Bytes,
+        ColType::Json,
+        ColType::Vector { dim: 3 },
+    ];
+    TableSchema {
+        columns: types
+            .into_iter()
+            .enumerate()
+            .map(|(i, ty)| col(&format!("c{i}"), ty, i > 0))
+            .collect(),
+        primary_key: vec![0],
+        ..base("wide_types", DataModel::Relational)
+    }
+}
+
+// `every_type` ki ek row; `nulls` ka i-va bit = column i NULL.
+fn typed_row() -> impl Strategy<Value = Vec<Datum>> {
+    (
+        (0i64..12, any::<bool>(), any::<i64>(), -1e9f64..1e9),
+        "[a\u{0}\u{905}]{0,8}",
+        proptest::collection::vec(prop_oneof![Just(0u8), any::<u8>()], 0..8),
+        "[a-c]{0,3}",
+        proptest::collection::vec(-5f32..5.0, 3),
+        any::<u8>(),
+    )
+        .prop_map(|((id, yes, int, float), text, bytes, j, v, nulls)| {
+            let mut row = vec![
+                Datum::Int(id),
+                Datum::Bool(yes),
+                Datum::Int(int),
+                Datum::Float(float),
+                Datum::Text(text),
+                Datum::Bytes(bytes),
+                Datum::Json(json!({ "k": j, "n": [1, null] })),
+                Datum::Vector(v),
+            ];
+            for (i, d) in row.iter_mut().enumerate().skip(1) {
+                if nulls >> i & 1 == 1 {
+                    *d = Datum::Null;
+                }
+            }
+            row
+        })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(48))]
+
+    // Projected scan = poora scan jisme na maange columns NULL: committed, overwritten, deleted aur transaction ki apni
+    // (uncommitted) rows par, har mask, key ke saath aur bina, aur kisi bhi row ke baad se resume.
+    #[test]
+    fn projected_scan_equals_full_scan(
+        committed in proptest::collection::vec(typed_row(), 0..14),
+        gone in proptest::collection::vec(0i64..12, 0..4),
+        local in proptest::collection::vec(typed_row(), 0..5),
+        mask in any::<u8>(),
+        resume in any::<proptest::sample::Index>(),
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let m = open(dir.path());
+        let mut tx = m.begin();
+        let s = Catalog::create_table(&mut tx, every_type()).unwrap();
+        for row in committed {
+            ModelStore::upsert_row(&mut tx, &s, row).unwrap();
+        }
+        tx.commit().unwrap();
+        let mut tx = m.begin();
+        for id in gone {
+            ModelStore::delete_row(&mut tx, &s, &[Datum::Int(id)]).unwrap();
+        }
+        tx.commit().unwrap();
+        let mut tx = m.begin();
+        for row in local {
+            ModelStore::upsert_row(&mut tx, &s, row).unwrap();
+        }
+        let wanted: Vec<bool> = (0..8).map(|i| mask >> i & 1 == 1).collect();
+        let full: Vec<(Vec<u8>, Vec<Datum>)> = ModelStore::scan_rows_iter(&tx, &s, None)
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        prop_assert_eq!(
+            full.iter().map(|(_, r)| r.clone()).collect::<Vec<_>>(),
+            ModelStore::scan_rows(&tx, &s, None).unwrap()
+        );
+        let project = |row: &[Datum]| -> Vec<Datum> {
+            let keep = |(d, w): (&Datum, &bool)| if *w { d.clone() } else { Datum::Null };
+            row.iter().zip(&wanted).map(keep).collect()
+        };
+        let scan = |after: Option<&[u8]>, keys: bool| -> Vec<(Vec<u8>, Vec<Datum>)> {
+            ModelStore::scan_rows_projected(&tx, &s, after, Some(wanted.clone()), keys, Default::default())
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+        let want: Vec<_> = full.iter().map(|(k, r)| (k.clone(), project(r))).collect();
+        prop_assert_eq!(scan(None, true), want.clone());
+        prop_assert_eq!(
+            scan(None, false).into_iter().map(|(_, r)| r).collect::<Vec<_>>(),
+            want.iter().map(|(_, r)| r.clone()).collect::<Vec<_>>()
+        );
+        if !want.is_empty() {
+            let at = resume.index(want.len());
+            prop_assert_eq!(scan(Some(&want[at].0), true), want[at + 1..].to_vec());
+        }
+    }
+}
+
+// Mask ki lambai schema se alag ho to chup-chaap galat columns nahi.
+#[test]
+fn projection_mask_must_match_the_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let m = open(dir.path());
+    let mut tx = m.begin();
+    let s = Catalog::create_table(&mut tx, users()).unwrap();
+    assert!(ModelStore::scan_rows_projected(
+        &tx,
+        &s,
+        None,
+        Some(vec![true; 2]),
+        false,
+        Default::default()
+    )
+    .is_err());
+}

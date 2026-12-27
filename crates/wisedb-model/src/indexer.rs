@@ -42,6 +42,7 @@ use crate::schema::{Metric, TableSchema, VectorColDef};
 use crate::store::decode_row;
 use crate::vector::decode_vector;
 
+mod install;
 mod retune;
 mod upkeep;
 pub use upkeep::CheckpointHook;
@@ -853,7 +854,7 @@ fn trim_mark_key(id: u32) -> Vec<u8> {
 }
 
 // Trim ka nishaan (kabhi trim nahi hua to 0).
-fn trim_mark(txn: &Txn, id: u32) -> Result<u64> {
+pub(crate) fn trim_mark(txn: &Txn, id: u32) -> Result<u64> {
     match txn.get(&trim_mark_key(id))? {
         None => Ok(0),
         Some(b) => {

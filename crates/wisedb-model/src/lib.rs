@@ -7,6 +7,7 @@ pub mod ann;
 mod ann_file;
 mod ann_search;
 pub mod catalog;
+mod checkpoint;
 pub mod datum;
 pub mod encoding;
 mod engine;
@@ -32,6 +33,7 @@ pub mod vector;
 
 pub use ann::{ConflictRow, ModelCommitHandle, ModelDb, ModelTxn};
 pub use catalog::Catalog;
+pub use checkpoint::meta_storage_key;
 pub use datum::Datum;
 pub use encoding::{
     decode_datum, decode_key, encode_datum, encode_key, encode_key_datum, SortOrder,
@@ -55,7 +57,7 @@ pub use schema::{
     Quantization, TableSchema, VectorColDef,
 };
 pub use stats::{stat_value, ColumnStats, TableStats, TermStats};
-pub use store::{Keyed, ModelStore, VectorHit, WideRow};
+pub use store::{Keyed, ModelStore, Spare, VectorHit, WideRow};
 /// Commit / table ka durability level (Day 40).
 pub use wisedb_storage::Durability;
 /// Table ki compaction strategy aur column family ke numbers (Day 49-50).

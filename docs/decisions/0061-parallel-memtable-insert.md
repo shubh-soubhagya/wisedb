@@ -59,7 +59,8 @@ naye code ki koi deri, dono mumkin. 0056 ka code nahi badla, par loss window na 
 
 ## Zimmedari
 
-`write` lock lekar MemTable badalne / jaanchne wala naya code (jaise Day 68 ka checkpoint install) pehle `settle` bulaye.
+`write` lock lekar MemTable badalne / jaanchne wala naya code pehle `settle` bulaye. Day 68 ka checkpoint install (`swap_in`)
+`drain` ke baad bulata hai; `begin_checkpoint` ko `rotate` se milta hai.
 
 ## Format
 

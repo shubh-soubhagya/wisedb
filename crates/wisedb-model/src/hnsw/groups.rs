@@ -129,13 +129,14 @@ impl Hnsw {
         k: usize,
         ef: usize,
         group: u32,
+        filter: Option<&dyn Fn(u64) -> bool>,
     ) -> Result<Vec<(u64, f32)>> {
         self.check_vec(query)?;
         let Some(entry) = self.entry_of(group).filter(|_| k > 0) else {
             return Ok(Vec::new());
         };
         let mut st = SearchStats::default();
-        let found = self.search_from(entry, query, (k, ef), None, u64::MAX, &mut st);
+        let found = self.search_from(entry, query, (k, ef), filter, u64::MAX, &mut st);
         Ok(found.unwrap_or_default())
     }
 
@@ -324,7 +325,7 @@ mod tests {
                     let (mut found, mut wanted) = (0, 0);
                     for q in 0..20 {
                         let q = vector(1_000_000 + q);
-                        let hits = h.search_group(&q, 10, 100, g).unwrap();
+                        let hits = h.search_group(&q, 10, 100, g, None).unwrap();
                         let want = exact(&items, &q, g, 10);
                         // Chhota group: jitne hain sab.
                         assert_eq!(hits.len(), want.len());
@@ -343,7 +344,7 @@ mod tests {
                 assert_eq!(hits[0].0, 77);
             }
             assert!(h
-                .search_group(&vector(1), 10, 10, 999_999)
+                .search_group(&vector(1), 10, 10, 999_999, None)
                 .unwrap()
                 .is_empty());
         }

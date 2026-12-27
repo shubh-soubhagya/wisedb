@@ -209,7 +209,9 @@ pub fn decode_key(internal: &[u8]) -> Result<(Vec<u8>, Ts)> {
     let Some(escaped) = body.strip_suffix(&[0, 0]) else {
         return Err(bad());
     };
-    let mut user = Vec::with_capacity(escaped.len());
+    // Har 0x00 ke saath ek escape byte hai: theek utni jagah, taaki `Bytes` banate waqt dobara allocation na ho.
+    let zeros = escaped.iter().filter(|&&b| b == 0).count();
+    let mut user = Vec::with_capacity(escaped.len().saturating_sub(zeros));
     let mut i = 0;
     while i < escaped.len() {
         user.push(escaped[i]);
@@ -259,7 +261,7 @@ fn expire_of(stored: &[u8]) -> u64 {
 }
 
 // Value ko `Some((value, expire_at))` (Put) ya `None` (Delete) mein kholo. Expiry yahan **nahi** dekhte.
-fn decode_value(stored: &Bytes) -> Result<Option<(Value, u64)>> {
+pub(crate) fn decode_value(stored: &Bytes) -> Result<Option<(Value, u64)>> {
     match stored.first() {
         Some(&TAG_PUT) => Ok(Some((stored.slice(1..), 0))),
         Some(&TAG_TTL) if stored.len() >= TTL_HEADER && stored[1] == TTL_FORMAT => {
@@ -446,9 +448,11 @@ impl MvccDb {
                 merges.push(decode_merge(&stored)?);
                 continue;
             }
+            // Apni copy: `stored` poore SSTable block ka slice ho sakta hai, aur point read ki value lambe samay (jaise lock ke
+            // saath) rakhi jaaye to chhoti si value poora block RAM mein roke rakhti.
             return Ok(Chain {
                 merges,
-                base: decode_value(&stored)?,
+                base: decode_value(&Bytes::copy_from_slice(&stored))?,
             });
         }
         Ok(Chain { merges, base: None })
@@ -592,8 +596,31 @@ impl MvccDb {
         read_ts: Ts,
         now: u64,
     ) -> Result<ScanIter<'_>> {
+        self.visible(start, end, read_ts, now, true)
+    }
+
+    /// [`MvccDb::scan_at_time`], par keys ki jagah khaali `Bytes`: jise sirf values chahiye wo key banane ka kharcha na de.
+    pub fn scan_values_at_time(
+        &self,
+        start: &[u8],
+        end: &[u8],
+        read_ts: Ts,
+        now: u64,
+    ) -> Result<ScanIter<'_>> {
+        self.visible(start, end, read_ts, now, false)
+    }
+
+    fn visible(
+        &self,
+        start: &[u8],
+        end: &[u8],
+        read_ts: Ts,
+        now: u64,
+        keys: bool,
+    ) -> Result<ScanIter<'_>> {
         let inner = self.db.scan(&range_bound(start), &range_bound(end))?;
         Ok(Box::new(VisibleScan {
+            keys,
             inner,
             read_ts,
             now,
@@ -874,6 +901,8 @@ impl CompactionSession for GcSession {
 // Internal keys ke stream (user key ke baad naye version pehle) se wo version chunta hai jo `read_ts` par dikhta tha.
 struct VisibleScan<'a> {
     inner: ScanIter<'a>,
+    // User key banani hai? (nahi to item mein khaali key.)
+    keys: bool,
     read_ts: Ts,
     // TTL ke liye "abhi".
     now: u64,
@@ -881,10 +910,11 @@ struct VisibleScan<'a> {
     skipped: u64,
     metrics: Arc<Metrics>,
     // Jis user key ka visible version mil chuka (value ho ya tombstone), uske baaki versions skip.
-    resolved: Option<Vec<u8>>,
+    // Key yahan escaped roop mein hai (internal key ka ts se pehle ka hissa).
+    resolved: Option<Bytes>,
     merger: Merger,
     // Visible version merge tha: is user key ka base abhi dhoondh rahe hain (operands naye pehle).
-    merging: Option<(Vec<u8>, Vec<Vec<Bytes>>)>,
+    merging: Option<(Bytes, Vec<Vec<Bytes>>)>,
 }
 
 impl Drop for VisibleScan<'_> {
@@ -900,62 +930,72 @@ impl Drop for VisibleScan<'_> {
     }
 }
 
-impl Iterator for VisibleScan<'_> {
-    type Item = Result<(Bytes, Value)>;
-
-    fn next(&mut self) -> Option<Self::Item> {
+impl VisibleScan<'_> {
+    // Agli dikhti hui value, ya `None` = scan khatam.
+    fn advance(&mut self) -> Result<Option<(Bytes, Value)>> {
         for item in self.inner.by_ref() {
-            let (internal, stored) = match item {
-                Ok(pair) => pair,
-                Err(e) => return Some(Err(e)),
-            };
-            let (user, ts) = match decode_key(&internal) {
-                Ok(pair) => pair,
-                Err(e) => return Some(Err(e)),
-            };
+            let (mut raw, stored) = item?;
+            // `raw` = escaped user key + `00 00`, uske baad ts. Same user key <=> same `raw`, to tulna bina unescape ke.
+            let at = raw
+                .len()
+                .checked_sub(TS_LEN)
+                .filter(|&at| raw[..at].ends_with(&[0, 0]))
+                .ok_or_else(|| {
+                    StorageError::Corruption("mvcc internal key ka format galat hai".into())
+                })?;
             // Is key ka jawab pehle hi tay ho chuka.
-            if self.resolved.as_deref() == Some(&user[..]) {
+            if self.resolved.as_deref() == Some(&raw[..at]) {
                 continue;
             }
+            let (user, ts) = if self.keys {
+                let (user, ts) = decode_key(&raw)?;
+                (Bytes::from(user), ts)
+            } else {
+                let mut ts = [0u8; TS_LEN];
+                ts.copy_from_slice(&raw[at..]);
+                (Bytes::new(), Ts(u64::MAX - u64::from_be_bytes(ts)))
+            };
             // `read_ts` ke baad ka version: abhi dikhna nahi chahiye, aage purane versions dekho.
             if ts > self.read_ts {
                 continue;
             }
+            raw.truncate(at);
             // Pichhli key merge karte-karte khatam ho gayi (base nahi mila): use bhool jao.
-            if self.merging.as_ref().is_some_and(|(key, _)| *key != user) {
+            if self.merging.as_ref().is_some_and(|(key, _)| *key != raw) {
                 self.merging = None;
             }
             if stored.first() == Some(&TAG_MERGE) {
-                let operands = match decode_merge(&stored) {
-                    Ok(o) => o,
-                    Err(e) => return Some(Err(e)),
-                };
+                let operands = decode_merge(&stored)?;
                 self.merging
-                    .get_or_insert_with(|| (user, Vec::new()))
+                    .get_or_insert_with(|| (raw, Vec::new()))
                     .1
                     .push(operands);
                 continue;
             }
-            self.resolved = Some(user.clone());
+            self.resolved = Some(raw);
             let merges = self.merging.take();
-            let now = self.now;
-            let value = decode_value(&stored).and_then(|base| {
-                // Expired = delete jaisa.
-                match (base.filter(|&(_, at)| !expired(at, now)), merges) {
-                    (Some((base, _)), Some((_, merges))) => {
-                        fold(&self.merger, base, &merges).map(Some)
-                    }
-                    (base, _) => Ok(base.map(|(value, _)| value)),
+            // Expired = delete jaisa.
+            match decode_value(&stored)?.filter(|&(_, at)| !expired(at, self.now)) {
+                Some((base, _)) => {
+                    let value = match merges {
+                        Some((_, merges)) => fold(&self.merger, base, &merges)?,
+                        None => base,
+                    };
+                    return Ok(Some((user, value)));
                 }
-            });
-            match value {
-                Ok(Some(value)) => return Some(Ok((Bytes::from(user), value))),
                 // Tombstone / expired: ye key is ts par "nahi hai".
-                Ok(None) => self.skipped += 1,
-                Err(e) => return Some(Err(e)),
+                None => self.skipped += 1,
             }
         }
-        None
+        Ok(None)
+    }
+}
+
+impl Iterator for VisibleScan<'_> {
+    type Item = Result<(Bytes, Value)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.advance().transpose()
     }
 }
 
@@ -1073,6 +1113,36 @@ mod tests {
             .map(|r| r.unwrap().0.to_vec())
             .collect();
         assert_eq!(got, vec![b"a".to_vec(), b"a\0".to_vec(), b"a\0\0".to_vec()]);
+    }
+
+    // Bina base ka merge (aam raaste se likha hi nahi jaata, isliye seedhe): uske operands agli key par na chipkein.
+    #[test]
+    fn operands_without_a_base_do_not_leak_into_the_next_key() {
+        struct Concat;
+        impl MergeOperator for Concat {
+            fn apply(&self, base: &[u8], operand: &[u8]) -> Result<Vec<u8>> {
+                Ok([base, operand].concat())
+            }
+        }
+        let dir = tempdir().unwrap();
+        let db = open(&dir);
+        db.set_merge_operator(Arc::new(Concat));
+        put_at(&db, "b", "b", 1);
+        put_at(&db, "c", "c", 1);
+        for (key, operand) in [("a", "x"), ("c", "y")] {
+            let stored = encode_merge(&[b(operand)]).unwrap();
+            let key = Bytes::from(encode_key(key.as_bytes(), Ts(2)));
+            db.inner().put(key, stored).unwrap();
+        }
+        let got: Vec<_> = db
+            .scan_at(b"a", b"z", Ts(9))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(got, [(b("b"), b("b")), (b("c"), b("cy"))]);
+        let values = db.scan_values_at_time(b"a", b"z", Ts(9), 0).unwrap();
+        let values: Vec<_> = values.map(|r| r.unwrap().1).collect();
+        assert_eq!(values, [b("b"), b("cy")]);
     }
 
     // Scan ek ts par ek key ka ek hi version dikhaye, aur deleted keys gayab.
@@ -1286,6 +1356,18 @@ mod tests {
                         (k.to_vec(), v.to_vec())
                     })
                     .collect();
+                // Sirf-values wala scan: wahi values, wahi kram, bas key khaali.
+                let values: Vec<Vec<u8>> = db
+                    .scan_values_at_time(&[], &[0xFF, 0xFF], Ts(read_ts), 0)
+                    .unwrap()
+                    .map(|r| {
+                        let (k, v) = r.unwrap();
+                        assert!(k.is_empty());
+                        v.to_vec()
+                    })
+                    .collect();
+                let want: Vec<_> = expected.iter().map(|(_, v)| v.clone()).collect();
+                prop_assert_eq!(values, want);
                 prop_assert_eq!(got, expected);
             }
         }

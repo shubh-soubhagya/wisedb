@@ -141,22 +141,29 @@ impl MemTable {
             .map(|e| (e.key().clone(), e.value().clone()))
     }
 
-    /// Pehli entry jo `lower` bound ke andar ho aur `end` (exclusive) se pehle ho. `end = None` ka matlab koi had nahi.
+    /// `lower` bound ke andar aur `end` (exclusive) se pehle ki pehli `n` entries (kam hon to utni hi). `end = None` ka
+    /// matlab koi had nahi.
     ///
-    /// Ye `MemTableCursor` ka building block hai: har call ek naya lookup hai (O(log n)), kisi borrow ya
-    /// iterator ko zinda nahi rakhta.
-    pub fn first_in(&self, lower: Bound<&[u8]>, end: Option<&[u8]>) -> Option<(Bytes, Entry)> {
+    /// Ye `MemTableCursor` ka building block hai: koi borrow ya iterator zinda nahi rehta. Skiplist mein agli entry
+    /// pichhli se judi hoti hai, to O(log n) search poori batch mein sirf ek baar lagti hai.
+    pub fn first_n_in(
+        &self,
+        lower: Bound<&[u8]>,
+        end: Option<&[u8]>,
+        n: usize,
+    ) -> Vec<(Bytes, Entry)> {
         // Ulti ya khaali range par skiplist range panic kar sakti hai, isliye pehle hi rok do.
         if let (Bound::Included(l) | Bound::Excluded(l), Some(e)) = (lower, end) {
             if l >= e {
-                return None;
+                return Vec::new();
             }
         }
         let upper = end.map_or(Bound::Unbounded, Bound::Excluded);
         self.map
             .range::<[u8], _>((lower, upper))
-            .next()
+            .take(n)
             .map(|e| (e.key().clone(), e.value().clone()))
+            .collect()
     }
 
     /// Ab tak likhe gaye key+value bytes ka andaaza.
@@ -186,11 +193,12 @@ impl MemTable {
 /// MemTable ke upar ek **owned** cursor: `start` (inclusive) se `end` (exclusive) tak sorted order mein.
 ///
 /// `range`/`iter` iterator MemTable ko borrow karte hain, isliye unhe `Db` ke scan jaise lambe samay tak chalne
-/// wale iterator mein rakhna mushkil hai. Ye cursor `Arc<MemTable>` ka malik hai aur har `next` par
-/// "pichhli key ke baad pehli" dhoondhta hai.
+/// wale iterator mein rakhna mushkil hai. Ye cursor `Arc<MemTable>` ka malik hai aur "pichhli key ke baad" ki entries
+/// batches mein uthata hai (1, 2, 4 ... `MAX_CURSOR_BATCH`).
 ///
-/// Dhyan: ye concurrent writes ko dekh sakta hai. Cursor ke aage (badi key par) koi naya write aaye to wo dikhega;
-/// peeche (chhoti key par) aaye to nahi. Poora snapshot isolation MVCC (Week 2) mein aayega.
+/// Dhyan: ye concurrent writes ko dekh sakta hai. Uthayi ja chuki batch ke aage (badi key par) koi naya write aaye to wo
+/// dikhega; peeche ya batch ke beech aaye to nahi. Snapshot isolation MVCC layer deti hai: uske `read_ts` tak ke saare
+/// versions scan shuru hone se pehle hi MemTable mein hote hain, to batch se kuch chhoot nahi sakta.
 #[derive(Debug)]
 pub struct MemTableCursor {
     // Jis MemTable par chal rahe hain (Arc se zinda rakhta hai).
@@ -199,7 +207,14 @@ pub struct MemTableCursor {
     lower: Bound<Bytes>,
     // Ye aur isse badi keys par ruk jao.
     end: Option<Bytes>,
+    // Ek saath nikaali hui entries jo abhi di nahi gayi.
+    ready: std::vec::IntoIter<(Bytes, Entry)>,
+    // Agli baar kitni entries ek saath nikaalni hain.
+    batch: usize,
 }
+
+// Ek baar mein adhiktam itni entries. 1 se shuru hokar dugna hota hai, taaki ek-key wala read faltu entries na uthaye.
+const MAX_CURSOR_BATCH: usize = 128;
 
 impl MemTableCursor {
     /// `start` (inclusive) se `end` (exclusive) tak ka cursor. `start >= end` par khaali.
@@ -208,6 +223,8 @@ impl MemTableCursor {
             mem,
             lower: Bound::Included(Bytes::copy_from_slice(start)),
             end: Some(Bytes::copy_from_slice(end)),
+            ready: Vec::new().into_iter(),
+            batch: 1,
         }
     }
 }
@@ -216,20 +233,25 @@ impl Iterator for MemTableCursor {
     type Item = (Bytes, Entry);
 
     fn next(&mut self) -> Option<Self::Item> {
+        if let Some(item) = self.ready.next() {
+            return Some(item);
+        }
         // Bound<Bytes> ko Bound<&[u8]> mein badlo (koi copy nahi).
         let lower = match &self.lower {
             Bound::Included(b) => Bound::Included(b.as_ref()),
             Bound::Excluded(b) => Bound::Excluded(b.as_ref()),
             Bound::Unbounded => Bound::Unbounded,
         };
-        let item = self.mem.first_in(lower, self.end.as_deref());
-        match &item {
-            // Agli baar is key ke baad se.
+        let found = self.mem.first_n_in(lower, self.end.as_deref(), self.batch);
+        match found.last() {
+            // Agli baar is batch ki aakhri key ke baad se.
             Some((key, _)) => self.lower = Bound::Excluded(key.clone()),
             // Khatam: dobara kabhi kuch na do, chahe naye writes aa jaayein.
             None => self.end = Some(Bytes::new()),
         }
-        item
+        self.batch = (self.batch * 2).min(MAX_CURSOR_BATCH);
+        self.ready = found.into_iter();
+        self.ready.next()
     }
 }
 
@@ -315,11 +337,27 @@ mod tests {
         assert_eq!(cursor.by_ref().count(), 6);
         mt.put(b("zz0"), b("late"));
         assert!(cursor.next().is_none());
-        // Chalte cursor ko aage ki key par naya write dikh sakta hai.
+        // Chalte cursor ko aage ki key par naya write dikh sakta hai (jab tak us jagah ki batch nikli na ho).
         let mut live = MemTableCursor::new(Arc::clone(&mt), b"a", b"zzz");
         assert_eq!(live.next().unwrap().0, b("a"));
         mt.put(b("a5"), b("new"));
         assert_eq!(live.next().unwrap().0, b("a5"));
+    }
+
+    // Batches (1, 2, 4 ... MAX_CURSOR_BATCH) ke jod par koi key na chhoote na dohraye, aur `end` batch ke beech bhi mane.
+    #[test]
+    fn cursor_batches_join_without_gaps() {
+        let mt = Arc::new(MemTable::new());
+        let key = |i: usize| Bytes::from(format!("k{i:05}"));
+        for i in 0..1000 {
+            mt.put(key(i), key(i));
+        }
+        for (from, to) in [(0, 1000), (0, 1), (3, 130), (1, 256), (500, 999)] {
+            let got: Vec<Bytes> = MemTableCursor::new(Arc::clone(&mt), &key(from), &key(to))
+                .map(|(k, _)| k)
+                .collect();
+            assert_eq!(got, (from..to).map(key).collect::<Vec<_>>(), "{from}..{to}");
+        }
     }
 
     // Test 5b: iter() poori table sorted order mein de, tombstone samet.

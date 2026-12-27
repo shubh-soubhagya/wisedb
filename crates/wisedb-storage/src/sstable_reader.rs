@@ -17,6 +17,7 @@
 //! `Arc<SsTable>` ko kai threads bina lock ke share kar sakte hain.
 
 use std::borrow::Borrow;
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io;
 use std::path::Path;
@@ -46,6 +47,9 @@ compile_error!(
 const MIN_ENTRY_LEN: usize = 9;
 // Index ke ek record ka minimum size: key_len (4) + offset (8) + len (4), khaali first_key ke saath.
 const MIN_INDEX_RECORD_LEN: usize = 16;
+
+// Ek readahead read adhiktam itna bada (bytes).
+const MAX_READAHEAD: usize = 128 * 1024;
 
 fn corruption(msg: impl Into<String>) -> StorageError {
     StorageError::Corruption(msg.into())
@@ -104,7 +108,25 @@ struct RawEntry<'b> {
     value: &'b [u8],
 }
 
+// Cache wale block ko `Bytes` ka maalik banata hai: uske slices block ko zinda rakhte hain, copy nahi karte.
+struct BlockOwner(Arc<Vec<u8>>);
+
+impl AsRef<[u8]> for BlockOwner {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
 impl RawEntry<'_> {
+    // `to_entry`, par value `block` ka hi slice (copy nahi).
+    fn to_shared_entry(&self, block: &Bytes) -> Entry {
+        if self.tag == TAG_PUT {
+            Entry::Put(block.slice_ref(self.value))
+        } else {
+            Entry::Delete
+        }
+    }
+
     // Owned `Entry`: Put ki value ki copy, Delete mein kuch nahi.
     fn to_entry(&self) -> Entry {
         if self.tag == TAG_PUT {
@@ -212,7 +234,9 @@ fn scan_table<T: Borrow<SsTable>>(
         start,
         end,
         next_block: 0,
-        block: Arc::new(Vec::new()),
+        block: Bytes::new(),
+        ahead: VecDeque::new(),
+        reads: 0,
         use_cache,
         pos: 0,
         done: false,
@@ -570,6 +594,68 @@ impl SsTable {
         n.checked_sub(1)
     }
 
+    // Block `i` cache mein ho to wahi.
+    fn cached(&self, i: usize) -> Option<Arc<Vec<u8>>> {
+        let (cache, id) = self.cache.as_ref()?;
+        cache.get(*id, i)
+    }
+
+    // `range` ke blocks (file mein lagataar hote hain) ek hi disk read mein, cache dekhe bina. Kam se kam pehla block, warna
+    // `Err`. Baad ka block kharab ho to use chhod kar ruk jaate hain: scan wahan pahunche to dobara padh kar error dega, aur
+    // na pahunche (`limit`) to us kharabi se matlab nahi.
+    fn read_blocks(
+        &self,
+        range: std::ops::Range<usize>,
+        use_cache: bool,
+    ) -> Result<VecDeque<Arc<Vec<u8>>>> {
+        let metas = &self.index[range.clone()];
+        let start = self.index[range.start].offset;
+        let mut kept = 0;
+        let mut len = 0usize;
+        for m in metas {
+            // Pehla block hamesha; baaki tabhi jab poora read seema mein rahe.
+            if kept > 0 && len + m.len as usize > MAX_READAHEAD {
+                break;
+            }
+            len += m.len as usize;
+            kept += 1;
+        }
+        let mut buf = vec![0u8; len];
+        if let Err(e) = read_at(&self.file, &mut buf, start) {
+            // Bada read fail: shayad aage ka hissa hi kharab hai, sirf pehla block try karo.
+            if kept == 1 {
+                return Err(e);
+            }
+            return self.read_blocks(range.start..range.start + 1, use_cache);
+        }
+        let mut out = VecDeque::with_capacity(kept);
+        let mut rest = buf.as_slice();
+        for (at, m) in metas.iter().take(kept).enumerate() {
+            let (raw, tail) = rest.split_at(m.len as usize);
+            rest = tail;
+            let i = range.start + at;
+            // Aage ke block ki cache jaanch yahin (pehle ki ho chuki): hit / miss ki ginti wahi rahe jo ek-ek block padhne par
+            // hoti, aur jo cache mein hai uska crc dobara na nikle.
+            if at > 0 && use_cache {
+                if let Some(hit) = self.cached(i) {
+                    out.push_back(hit);
+                    continue;
+                }
+            }
+            let block = match strip_and_verify_crc(raw.to_vec(), &format!("data block {i}")) {
+                Ok(block) => Arc::new(block),
+                Err(e) if at == 0 => return Err(e),
+                Err(_) => break,
+            };
+            self.block_reads.fetch_add(1, Ordering::Relaxed);
+            if let Some((cache, id)) = self.cache.as_ref().filter(|_| use_cache) {
+                cache.insert(*id, i, Arc::clone(&block));
+            }
+            out.push_back(block);
+        }
+        Ok(out)
+    }
+
     // Block `i` padho, crc check karo, aur crc hatakar entries ke bytes lautao.
     //
     // `use_cache`: cache se do aur cache mein bharo. Compaction ek baar mein poori file padhti hai, aur wo
@@ -607,14 +693,48 @@ pub struct SsTableIter<T> {
     end: Option<Bytes>,
     // Agla padhne wala block.
     next_block: usize,
-    // Abhi wale block ke bytes.
-    block: Arc<Vec<u8>>,
+    // Abhi wale block ke bytes. Di gayi keys / values isi ke slices hain.
+    block: Bytes,
+    // Ek hi disk read mein aaye agle blocks (`next_block` se shuru).
+    ahead: VecDeque<Arc<Vec<u8>>>,
+    // Is scan ne ab tak kitni baar disk se padha (readahead ka size isi se badhta hai).
+    reads: u32,
     // Block cache istemal karna hai? (compaction ke liye nahi.)
     use_cache: bool,
     // Abhi wale block mein kahan tak padha.
     pos: usize,
     // Khatam (ya error ke baad band).
     done: bool,
+}
+
+impl<T: Borrow<SsTable>> SsTableIter<T> {
+    // `next_block` wala block: pehle readahead se, phir cache, phir disk.
+    fn load_block(&mut self) -> Result<Arc<Vec<u8>>> {
+        if let Some(block) = self.ahead.pop_front() {
+            return Ok(block);
+        }
+        let table: &SsTable = self.table.borrow();
+        if self.use_cache {
+            if let Some(hit) = table.cached(self.next_block) {
+                return Ok(hit);
+            }
+        }
+        // Pehle do read ek-ek block ke (point lookup, chhota limit), phir 2, 4, 8 ... blocks.
+        let want = 1usize << self.reads.saturating_sub(1).min(5);
+        self.reads = self.reads.saturating_add(1);
+        // `end` ke aage ke blocks is scan ko chahiye hi nahi (`next` pehla block jaanch chuka hai).
+        let last = match &self.end {
+            Some(end) => table
+                .index
+                .partition_point(|m| m.first_key.as_ref() < end.as_ref()),
+            None => table.index.len(),
+        };
+        let upto = (self.next_block + want).min(last);
+        self.ahead = table.read_blocks(self.next_block..upto, self.use_cache)?;
+        self.ahead
+            .pop_front()
+            .ok_or_else(|| corruption("block read khaali aaya"))
+    }
 }
 
 impl<T: Borrow<SsTable>> Iterator for SsTableIter<T> {
@@ -627,17 +747,15 @@ impl<T: Borrow<SsTable>> Iterator for SsTableIter<T> {
             }
             // Abhi wala block khatam: agla block padho (ya table khatam).
             if self.pos >= self.block.len() {
-                if self.next_block >= self.table.borrow().index.len() {
+                // Table khatam, ya agla block `end` se hi shuru hota hai: use padhna bekaar.
+                let next = self.table.borrow().index.get(self.next_block);
+                if next.is_none_or(|m| self.end.as_ref().is_some_and(|end| m.first_key >= *end)) {
                     self.done = true;
                     return None;
                 }
-                match self
-                    .table
-                    .borrow()
-                    .read_block(self.next_block, self.use_cache)
-                {
+                match self.load_block() {
                     Ok(block) => {
-                        self.block = block;
+                        self.block = Bytes::from_owner(BlockOwner(block));
                         self.pos = 0;
                         self.next_block += 1;
                     }
@@ -651,8 +769,12 @@ impl<T: Borrow<SsTable>> Iterator for SsTableIter<T> {
             // Block ki agli entry decode karo. Pehle zaroori values nikaal lo (key copy), phir `pos` badhao.
             let mut r = Reader::new(&self.block[self.pos..]);
             let before = r.remaining();
-            let parsed =
-                parse_entry(&mut r).map(|raw| (Bytes::copy_from_slice(raw.key), raw.to_entry()));
+            let parsed = parse_entry(&mut r).map(|raw| {
+                (
+                    self.block.slice_ref(raw.key),
+                    raw.to_shared_entry(&self.block),
+                )
+            });
             let used = before - r.remaining();
             let (key, entry) = match parsed {
                 Ok(item) => item,
@@ -969,6 +1091,100 @@ mod tests {
             table.block_reads() - before < 5,
             "start se pehle ke blocks padh liye"
         );
+    }
+
+    // Readahead ke blocks file ke kram mein, ek bhi chhoota / dohraya nahi; aur jitne blocks utni hi ginti.
+    #[test]
+    fn readahead_returns_every_block_once_in_order() {
+        let dir = tempdir().unwrap();
+        let items = numbered(5_000);
+        let path = build(&dir, "ra.sst", &items, small_blocks());
+        let cache = Arc::new(BlockCache::new(1 << 24));
+        let table = Arc::new(SsTable::open_cached(&path, Arc::clone(&cache), 1).unwrap());
+        let want: Vec<_> = items
+            .iter()
+            .map(|(k, v)| (Bytes::from(k.clone()), entry_of(v)))
+            .collect();
+        // Pehli baar disk se, doosri baar cache se, teesri (`iter`) bina cache ke.
+        for pass in 0..2 {
+            let got: Vec<_> = SsTable::range_owned(&table, b"", &[0xFF])
+                .map(|r| r.unwrap())
+                .collect();
+            assert_eq!(got, want, "pass {pass}");
+            assert_eq!(table.block_reads(), table.block_count() as u64);
+            // Metrics: har block pehli baar miss, doosri baar hit.
+            let n = table.block_count() as u64;
+            assert_eq!((cache.misses(), cache.hits()), (n, n * pass));
+        }
+        assert_eq!(table.iter().map(|r| r.unwrap()).collect::<Vec<_>>(), want);
+    }
+
+    // `end` ke aage ke blocks aur pehle do block se aage bina maange kuch nahi padha jaata.
+    #[test]
+    fn readahead_stays_inside_the_range() {
+        let dir = tempdir().unwrap();
+        let items = numbered(5_000);
+        let table = SsTable::open(&build(&dir, "re.sst", &items, small_blocks())).unwrap();
+        // Ek item: ek hi block.
+        assert!(table.range(b"", &[0xFF]).next().is_some());
+        assert_eq!(table.block_reads(), 1);
+        // Theek pehle 9 blocks wali range: readahead 9 se aage nahi jaata.
+        let end = table.index[9].first_key.clone();
+        let before = table.block_reads();
+        assert!(table.range(b"", &end).count() > 9);
+        assert_eq!(table.block_reads() - before, 9);
+    }
+
+    // Readahead mein aaya kharab block: uske pehle ka saara data mile, error theek usi jagah, aur `limit` jaisa scan jo
+    // wahan tak jaata hi nahi use pata bhi na chale. Kata hua file bhi waisa hi.
+    #[test]
+    fn corrupt_block_inside_readahead_fails_only_when_reached() {
+        let dir = tempdir().unwrap();
+        let items = numbered(2_000);
+        let path = build(&dir, "rc.sst", &items, small_blocks());
+        let (bad, good_items) = {
+            let table = SsTable::open(&path).unwrap();
+            let bad = 40;
+            let first = table.index[bad].first_key.clone();
+            let n = items.iter().filter(|(k, _)| k[..] < first[..]).count();
+            flip_byte(&path, table.index[bad].offset as usize + 5);
+            (first, n)
+        };
+        let table = SsTable::open(&path).unwrap();
+        let mut scan = table.range(b"", &[0xFF]);
+        for (k, v) in &items[..good_items] {
+            let (key, entry) = scan.next().unwrap().unwrap();
+            assert_eq!((&key[..], entry), (&k[..], entry_of(v)));
+        }
+        assert!(matches!(
+            scan.next(),
+            Some(Err(StorageError::Corruption(_)))
+        ));
+        assert!(scan.next().is_none(), "error ke baad scan band");
+        // `bad` se theek pehle tak ki range poori safal.
+        assert_eq!(table.range(b"", &bad).filter(|r| r.is_err()).count(), 0);
+    }
+
+    // Di gayi key / value block ke slice hain: scan aage badhne, cache khaali hone aur table drop hone par bhi zinda.
+    #[test]
+    fn returned_slices_outlive_the_iterator_and_table() {
+        let dir = tempdir().unwrap();
+        let items = numbered(500);
+        let path = build(&dir, "sl.sst", &items, small_blocks());
+        let cache = Arc::new(BlockCache::new(1 << 20));
+        let table = Arc::new(SsTable::open_cached(&path, Arc::clone(&cache), 1).unwrap());
+        let kept: Vec<_> = SsTable::range_owned(&table, b"", &[0xFF])
+            .step_by(7)
+            .map(|r| r.unwrap())
+            .collect();
+        cache.set_capacity(0);
+        drop(table);
+        let want: Vec<_> = items
+            .iter()
+            .step_by(7)
+            .map(|(k, v)| (Bytes::from(k.clone()), entry_of(v)))
+            .collect();
+        assert_eq!(kept, want);
     }
 
     // 8 threads ek saath padhein: sab sahi (bina lock ke).

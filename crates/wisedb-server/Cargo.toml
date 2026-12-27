@@ -27,3 +27,5 @@ tonic-prost-build.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 rcgen.workspace = true
+# Test Raft ki metrics (watch) padhta hai.
+openraft.workspace = true

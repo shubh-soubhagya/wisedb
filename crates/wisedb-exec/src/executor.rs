@@ -15,15 +15,15 @@ use wisedb_model::{
     default_nlist, prefilter_threshold, prefilter_threshold_ivf, CheckedOptions, ColType,
     ColumnDef, ConflictMode, DataModel, Datum, Filter, FilterEstimate, HnswSettings, HybridOptions,
     HybridResult, HybridStrategy, IndexDef, IvfSettings, JsonPath, MergeKind, Metric, ModelDb,
-    ModelTxn, PathSeg, TableSchema, VectorColDef, DEFAULT_NPROBE, LIST_KEY_US, MAX_JSON_DEPTH,
-    SCAN_ROW_US,
+    ModelTxn, PathSeg, Spare, TableSchema, VectorColDef, DEFAULT_NPROBE, LIST_KEY_US,
+    MAX_JSON_DEPTH, SCAN_ROW_US,
 };
 use wisedb_storage::{Component, MemoryAccountant, MemoryUsage, Reservation, Ts, WorkMem};
 
 use crate::applier::{Applier, LocalApplier, PendingCommit};
 use crate::cost;
 use crate::error::{ExecError, Result};
-use crate::eval::{compare, eval, json_to_datum, RowView};
+use crate::eval::{columns as expr_columns, compare, eval, json_to_datum, RowView};
 use crate::plan::{column_bounds, conjuncts, sorted, Plan};
 use crate::session::{ExecLimits, QueryResult, Session};
 
@@ -77,6 +77,37 @@ struct Pipeline {
     barrier: Arc<AtomicU64>,
     // Pehla statement jisne aisi (abhi na-durable ho sakti) value padhi.
     unstable_from: Option<usize>,
+}
+
+/// Pipeline ke upar wale ko row se kya chahiye. Baaki columns poore table scan mein decode nahi hote (`Null` aate hain).
+#[derive(Clone, Default)]
+pub(crate) struct Need<'a> {
+    /// Padhe jaane wale columns ke naam (`None` = saare). Filter aur sort ke columns `pipeline` khud jodta hai.
+    pub(crate) columns: Option<&'a [&'a str]>,
+    /// Resume key chahiye (cursor)?
+    pub(crate) key: bool,
+    /// Kaam ho chuki rows ke buffer yahan wapas aate hain.
+    pub(crate) spare: Spare,
+}
+
+impl<'a> Need<'a> {
+    /// Sirf ye columns, bina resume key.
+    pub(crate) fn columns(columns: &'a [&'a str]) -> Self {
+        Self {
+            columns: Some(columns),
+            key: false,
+            spare: Spare::default(),
+        }
+    }
+}
+
+/// Projection kin columns ko padhta hai (`None` = saare).
+pub(crate) fn projected(p: &Projection) -> Option<Vec<&str>> {
+    match p {
+        Projection::All => None,
+        Projection::Columns(cols) => Some(cols.iter().map(String::as_str).collect()),
+        Projection::Paths(items) => Some(items.iter().map(|c| c.path.root()).collect()),
+    }
 }
 
 /// Lazy rows ka stream: `(resume_key, row)`.
@@ -704,7 +735,9 @@ impl Executor {
                 order,
             } => {
                 let schema = self.table(txn, &table)?;
-                let rows = self.select(txn, &schema, filter.as_ref(), &order, limit, work)?;
+                let query = (filter.as_ref(), order.as_slice(), limit);
+                let used = projected(&cols);
+                let rows = self.select_columns(txn, &schema, query, used.as_deref(), work)?;
                 let names = out_columns(&schema);
                 let (cols, rows) = project(&schema, &names, rows, &cols)?;
                 Ok(QueryResult::Rows { cols, rows })
@@ -948,6 +981,8 @@ impl Executor {
         schema: &'a TableSchema,
         plan: &Plan,
         after: Option<&[u8]>,
+        // (kaunse columns, resume key?): sirf poore table scan par lagta hai, baaki sources poori row dete hain.
+        (wanted, key, spare): (Option<Vec<bool>>, bool, Spare),
     ) -> Result<Rows<'a>> {
         let single = |row: Option<Vec<Datum>>| -> Rows<'a> {
             if after.is_some() {
@@ -988,7 +1023,7 @@ impl Executor {
                 return Err(ExecError::Unsupported("sort source nahi hai".into()))
             }
             Plan::Full => Box::new(
-                txn.scan_rows_iter(schema, after)?
+                txn.scan_rows_projected(schema, after, wanted, key, spare)?
                     .map(|i| i.map_err(ExecError::from)),
             ),
             Plan::Partition(part) => {
@@ -1035,14 +1070,40 @@ impl Executor {
         filter: Option<&'a Expr>,
         after: Option<&[u8]>,
         page: Option<usize>,
+        need: Need<'_>,
         work: &mut WorkMem,
     ) -> Result<Rows<'a>> {
         if let Plan::Sorted { source, keys } = plan {
+            // sort ko apne columns aur pk (barabari par order) bhi chahiye
+            let columns: Option<Vec<&str>> = need.columns.map(|c| {
+                let pk = schema.primary_key.iter().map(|&i| &*schema.columns[i].name);
+                let order = keys.iter().map(|k| k.col.as_str());
+                c.iter().copied().chain(order).chain(pk).collect()
+            });
+            let need = Need {
+                columns: columns.as_deref(),
+                key: false,
+                spare: Spare::default(),
+            };
             // andar ka scan poora (resume key sort key par lagti hai, source par nahi)
-            let inner = self.pipeline(txn, schema, source, filter, None, None, work)?;
+            let inner = self.pipeline(txn, schema, source, filter, None, None, need, work)?;
             return sorted(inner, schema, keys, after, page, work);
         }
-        let source = self.open_source(txn, schema, plan, after)?;
+        let wanted = need.columns.map(|columns| {
+            let mut used = Vec::new();
+            if let Some(f) = filter {
+                expr_columns(f, &mut used);
+            }
+            let read = |name: &str| columns.contains(&name) || used.iter().any(|u| u == name);
+            schema.columns.iter().map(|c| read(&c.name)).collect()
+        });
+        let source = self.open_source(
+            txn,
+            schema,
+            plan,
+            after,
+            (wanted, need.key, need.spare.clone()),
+        )?;
         let counter = &self.rows_scanned;
         let counted = source.inspect(move |item| {
             if item.is_ok() {
@@ -1060,7 +1121,11 @@ impl Executor {
                 let keep = eval(f, &RowRef { schema, row: &row }, strict);
                 match keep {
                     Ok(true) => Some(Ok((key, row))),
-                    Ok(false) => None,
+                    Ok(false) => {
+                        // giri hui row ka buffer agli row ke liye
+                        need.spare.set(row);
+                        None
+                    }
                     Err(e) => Some(Err(e)),
                 }
             }
@@ -1077,10 +1142,23 @@ impl Executor {
         limit: Option<usize>,
         work: &mut WorkMem,
     ) -> Result<Vec<Vec<Datum>>> {
+        self.select_columns(txn, schema, (filter, order, limit), None, work)
+    }
+
+    // `select`, par sirf `columns` padhe jaate hain (`None` = saare); baaki columns `Null` ho sakte hain.
+    fn select_columns(
+        &self,
+        txn: &ModelTxn,
+        schema: &TableSchema,
+        (filter, order, limit): (Option<&Expr>, &[OrderKey], Option<usize>),
+        columns: Option<&[&str]>,
+        work: &mut WorkMem,
+    ) -> Result<Vec<Vec<Datum>>> {
+        let need = columns.map_or(Need::default(), Need::columns);
         let plan = self.plan_select(schema, filter, order, limit)?;
         // sort wale plan ki rows buffer bharte waqt hi gin li jaati hain
         let presorted = matches!(plan, Plan::Sorted { .. });
-        let rows = self.pipeline(txn, schema, &plan, filter, None, limit, work)?;
+        let rows = self.pipeline(txn, schema, &plan, filter, None, limit, need, work)?;
         // `take` limit par iterator ko aage nahi badhne deta.
         let rows: Box<dyn Iterator<Item = _>> = match limit {
             Some(l) => Box::new(rows.take(l)),
@@ -2070,21 +2148,35 @@ pub(crate) fn project(
             // Document mein "id"/"doc" ke alawa top-level JSON field bhi maange ja sakte hain.
             let doc = schema.model == DataModel::Document;
             let mut out = Vec::with_capacity(rows.len());
-            for row in &rows {
-                let mut r = Vec::with_capacity(cols.len());
-                for c in cols {
-                    match names.iter().position(|n| n == c) {
-                        Some(i) => r.push(row[i].clone()),
-                        None if doc => r.push(row_get(schema, row, c)?.unwrap_or(Datum::Null)),
-                        None => {
-                            return Err(ExecError::NoSuchColumn {
-                                table: schema.name.clone(),
-                                column: c.clone(),
-                            })
-                        }
-                    }
+            if !doc && !rows.is_empty() {
+                // naam ek hi baar dhoondo, har row par nahi
+                let find = |c: &String| names.iter().position(|n| n == c);
+                let at = cols
+                    .iter()
+                    .map(|c| {
+                        find(c).ok_or_else(|| ExecError::NoSuchColumn {
+                            table: schema.name.clone(),
+                            column: c.clone(),
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                // column dobara maanga ho to pehli baar move nahi kar sakte
+                let again: Vec<bool> = (0..at.len())
+                    .map(|i| at[i + 1..].contains(&at[i]))
+                    .collect();
+                for mut row in rows {
+                    let take = |(&i, &again): (&usize, &bool)| match again {
+                        true => row[i].clone(),
+                        false => std::mem::replace(&mut row[i], Datum::Null),
+                    };
+                    out.push(at.iter().zip(&again).map(take).collect());
                 }
-                out.push(r);
+                return Ok((cols.clone(), out));
+            }
+            // khaali table, ya document: field ka naam har document mein alag se dhoondna padta hai
+            for row in &rows {
+                let read = |c: &String| Ok(row_get(schema, row, c)?.unwrap_or(Datum::Null));
+                out.push(cols.iter().map(read).collect::<Result<Vec<_>>>()?);
             }
             Ok((cols.clone(), out))
         }

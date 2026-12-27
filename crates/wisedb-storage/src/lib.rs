@@ -55,6 +55,8 @@ pub use bloom::Bloom;
 #[doc(hidden)]
 pub use cache::BlockCache;
 pub use db::{Db, DbOptions, DbStats, StorageMemory};
+// Day 68: checkpoint banana aur chalte Db mein laana.
+pub use db::{Checkpoint, CheckpointCut, CheckpointFile, PreparedInstall, StagedCheckpoint};
 pub use engine::{Engine, Key, ScanIter, Value};
 pub use error::{Result, StorageError};
 // Day 49-50: column families.

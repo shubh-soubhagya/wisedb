@@ -31,8 +31,8 @@ Note: list ke claims code padh kar the; P0 ke teeno maine pehle verify/reproduce
 - [ ] Compression nahi (prefix + LZ4/Zstd).
 
 ## P1: Cluster (Raft)
-- [ ] Snapshot = poore DB ka JSON memory mein: chunked checkpoint stream.
-- [ ] Snapshot message 256 MB cap.
+- [x] **Chunked checkpoint snapshot** (Day 68): files tukdon mein, crc + `verify`, atomic swap. Decision 0060. Tests: `wisedb-storage/src/db/checkpoint_tests.rs`, `wisedb-model/tests/checkpoint.rs`, `wisedb-raft/tests/snapshot.rs`, `wisedb-server/tests/cluster.rs` (token, mTLS). Baaki: nodes ke beech delta nahi, poora data jaata hai.
+- [x] Snapshot message 256 MB cap (Day 68): har tukda max 4 MiB. Purane version wale node ko JSON sirf 64 MiB tak.
 - [x] **Raft apply batching** (Day 35): max 256 entries, ek `sync()`, har entry ka apna result, `--apply-sync`. Tests: `batch_apply.rs` (2), `cluster.rs::concurrent_writes_with_batch_apply_leave_three_nodes_identical`. Mutations (APPLIED): batch=1 -> fail, logical error swallow -> fail. Bench: Raft 1-node 16 proposers 190 -> 270 (chhota gain).
 - [ ] Log/RPC JSON: bincode/prost.
 - [x] **Dynamic membership** (Day 34): `AddLearner`/`ChangeMembership`/`RemoveNode`/`ClusterStatus`, `--join`, `Op::AdminAddNode/AdminRemoveNode/AdminStatus` (admin token). Tests: `fourth_node_joins_as_learner_then_voter_and_data_is_identical`, `admin_commands_over_execute_add_remove_and_need_the_admin_token`, `two_simultaneous_membership_changes_are_serialized_and_both_succeed`. Mutations (APPLIED): admin check `if false` -> fail; membership list lock se pehle -> fail. Limits: hata hua node khud band nahi hota; node apne listen address se alag address advertise nahi kar sakta.
@@ -41,6 +41,7 @@ Note: list ke claims code padh kar the; P0 ke teeno maine pehle verify/reproduce
 
 ## P2: Query aur vector
 - [x] **Lazy pipeline, streaming, cursors** (Day 43): `limit` scan rokta hai (200k rows: 607 ms -> 0.14 ms), `ExecuteStream` bounded channel ke saath, `OpenCursor/FetchMore/CloseCursor` TTL ke saath. Decision 0029. Tests: `wisedb-exec/tests/stream.rs`, `wisedb-server/tests/streaming.rs`, `cluster.rs::streaming_and_cursors_follow_the_cluster_read_rules`. Baaki: `Remove`/`Modify`/hybrid filter abhi bhi sab RAM mein; in-process test mein scan window se bahut aage nikalne ki wajah samajh nahi aayi.
+- [x] **Tez full scan** (Kaam C): projection, kam allocation, readahead; `sum` 200k x 3 columns 2237 -> 511 ns/row. Decision 0058. Test: `wisedb-exec/tests/projection.rs`. Baaki: < 500 ns/row sirf `count` par; readahead `work_mem` mein nahi ginta.
 - [ ] `!=` nahi.
 - [x] **OFFSET aur aggregates** (Day 57, decision 0048). Baaki: count(distinct), disk spill, aggregate par cursor, group order ke liye index chunna.
 - [ ] Schema change nahi; online index build.
@@ -76,6 +77,7 @@ Note: list ke claims code padh kar the; P0 ke teeno maine pehle verify/reproduce
 - [x] **Vector quantization + rerank** (Day 62): `sq8` / `pq` / `binary`, f32 RAM se bahar, storage se exact rerank, drift par retrain, graph file version 2. Decision 0053. Tests: `wisedb-model/tests/{ann_quant,hnsw_quant}.rs`. Baaki: build / retrain ke waqt f32 phir bhi RAM mein; thande cache par rerank naapa nahi; `pq` ka `m` DDL mein nahi; NEON kernel chalaya nahi.
 - [x] **Filter ke saath vector search** (Day 63): stats se raasta (exact / filtered graph / nazdeeki rows par filter / partition graph), DDL partition column, graph file version 3. Decision 0054. Test: `wisedb-model/tests/ann_filter.rs`. Baaki: partition sirf `==` par, bina-tenant search har partition mein; thande cache par naapa nahi; 1M par sirf andaaza.
 - [x] **IVF-Flat index** (Day 64): HNSW wali hi indexer / log / checkpoint machinery par, k-means lists, drift par retrain, `nprobe` khud chunna. Decision 0059. Test: `wisedb-model/tests/ann_ivf.rs`. Baaki: IVF-PQ nahi (f32 RAM mein); expired (TTL) vectors sirf retrain par jaate hain; bahut purane snapshot par exact scan.
+- [x] **HNSW search transaction ke snapshot par sahi** (decision 0064): delta / apni / snapshot ke baad badli rows beam nahi bharti, purane snapshot ko hati hui rows bhi milti hain. Test: `wisedb-model/tests/ann_snapshot.rs`. Baaki: bahut purana snapshot + 4,096 se zyada badlav = exact scan; Sq8 range se bahar ki rows par `Acorn` atakta hai.
 
 ## P2: Operations
 - [ ] Backup/restore, Prometheus `/metrics`, health/admin RPCs, format versioning, periodic scrub.

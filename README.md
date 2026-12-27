@@ -20,7 +20,7 @@ Rust mein bana ek hybrid multi-model database (learning project): LSM storage + 
 | Command layer (`wisedb-lang`) | `Op` enum, language TOML (command words tum bharte ho), generic parser |
 | Executor (`wisedb-exec`) | `Executor::execute(session, op)`: auto-commit ya `Begin`/`Commit`, planner, exact/ANN/hybrid `Nearest` |
 | Server + CLI (`wisedb-server`, `wisedb-cli`) | gRPC `Execute(text)`, sessions, REPL: `wisedb-server --data d1 --lang <file>`, `wisedb-cli --lang <file>` |
-| Replication (`wisedb-raft`) | openraft: 3-node cluster (`--id N --peers ...`), writes majority commit, leader failover, snapshot catch-up, atomic transactions, tunable consistency (STRONG linearizable / EVENTUAL) |
+| Replication (`wisedb-raft`) | openraft: 3-node cluster (`--id N --peers ...`), writes majority commit, leader failover, snapshot catch-up (files, tukdon mein, apne connection par), atomic transactions, tunable consistency (STRONG linearizable / EVENTUAL) |
 | Compaction | L0 -> L1 (sorted, non-overlapping), tombstones drop, atomic manifest edit |
 | Bench + demo (`wisedb-bench`) | `bench` (8 scenarios), `demo` (articles app); numbers [docs/benchmark.md](docs/benchmark.md) mein |
 

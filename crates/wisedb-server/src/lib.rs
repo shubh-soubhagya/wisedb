@@ -29,7 +29,7 @@ pub use gate::{
     default_max_inflight, Class, Gate, GateStats, Pressure, ServiceConfig, DEFAULT_MAX_TXN_BYTES,
     DEFAULT_WORK_MEM,
 };
-pub use join::join_cluster;
+pub use join::{join_cluster, join_cluster_watching};
 pub use peer::{PeerService, WiseDbPeerServer};
 pub use server::{serve, PeerListener, ServeConfig, ServeExit};
 pub use service::{WiseDbServer, WiseDbService};

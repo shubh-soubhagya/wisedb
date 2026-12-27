@@ -31545,6 +31545,25 @@ warnings saaf. Teeno fixes ki mutation pakdi gayi.
 cargo test --workspace 1 poora run (aakhri code par): passed=769 failed=0 ignored=8. fmt, clippy aur doc -D warnings saaf. Mutation checks 16, sab pakde gaye
 (ek pehli baar bacha, uska test joda).
 
+## Kaam C (tez full scan, decision 0058)
+cargo test --workspace 3 poore run (main 29a7eeb par, ek hi source hash): har run passed=791 failed=0 ignored=8. fmt, clippy aur doc -D warnings saaf.
+Mutation checks 19, sab pakde gaye (do pehli baar bache, unke test jode). Usse pehle ka ek run 787 / 2 fail:
+- `stream_deadline_ends_it...`: tez scan ne client ko 180+ nanhe HTTP/2 frames bhej diye aur `h2` ne connection kaata. Server ab chunk ko 256 bytes tak bharta
+  hai. Purane main par yahi test 15/15 paas tha, par naya slow-reader test wahan bhi fail hota hai: kamzori purani thi.
+- `searches_and_writes_during_a_retrain...`: retrain do baar chala to hook ne wahi rows dobara delete ki. Main par bhi 15 mein 2 fail; test theek kiya.
+
+## HNSW snapshot search (decision 0064)
+cargo test --workspace 1 poora run: passed=777 failed=0 ignored=8. fmt, clippy aur doc -D warnings saaf. Mutation checks 13, sab pakde gaye.
+Main (HNSW fix) merge karne ke baad 1 poora run: passed=799 failed=0 ignored=8; fmt, clippy, doc saaf.
+
+## Day 68 (chunked snapshot, decision 0060)
+cargo test --workspace 3 poore run, ek ke baad ek (main merge ke baad): har run passed=842 failed=0 ignored=8. fmt, clippy aur doc -D warnings saaf (doc
+pehle private links par fail hua; uske baad sirf comments badle). Mutation checks 31, sab pakde gaye (9 pehli baar bache, unke test jode). Usse pehle ke fail:
+- `lagging_follower_gets_a_snapshot`: asli bug. Band peer par har koshish log purge ko taalti thi; theek kiya, test joda.
+- `searches_and_writes_during_a_retrain...`: Day 64 ke test ki galti, main par pehle hi theek.
+- `concurrent_read_modify_write_loses_no_updates`: ek baar cluster ka leader chala gaya. Akele 60/60 paas (load ke saath bhi), purana code bhi 60/60:
+  wajah pakki nahi mili. Test beech ke election ko sehta nahi.
+
 ## Phase P, Kaam B (Async commit scaling, decision 0061)
 cargo test --workspace, main (29a7eeb) ke upar. Run 1 aur 2: passed=777 failed=0 ignored=8. Run 3 bahar se band hua (326 paas, 0 fail),
 dobara chalaya: passed=776 **failed=1** ignored=8: `ann_ivf::searches_and_writes_during_a_retrain_stay_correct` (`delete_row` ne false diya).
@@ -31552,3 +31571,6 @@ Wajah test mein: hook har retrain par wahi rows 40..80 hatata tha, par retrain 2
 round ki alag rows (Kaam C ka hi badlav); source code wahi. Uske baad 1 poora run: passed=777 failed=0 ignored=8.
 fmt, clippy aur doc -D warnings saaf. Mutation checks 7: 6 pakde gaye (2 pehli baar bache, unke test jode). 1 bacha: `settle` hatana txn ke
 stress test se nahi pakda jaata (race bahut kam milti hai); wahi badlav `flush_waits_for_an_insert_that_is_still_on_its_way` pakadta hai.
+
+Day 68 wala main merge karne ke baad 1 poora run: passed=851 failed=0 ignored=8. fmt, clippy aur doc -D warnings saaf. Naya test
+`an_install_waits_for_an_insert_that_is_still_on_its_way`: `swap_in` se `settle` hatane par fail hota hai.

@@ -13,11 +13,13 @@ use openraft::type_config::alias::{LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMe
 use openraft::{EntryPayload, OptionalSend, SnapshotMeta, StoredMembership};
 use serde::{Deserialize, Serialize};
 use wisedb_exec::Executor;
+use wisedb_model::ModelDb;
 
+use crate::snapshot::{SnapshotData, Snapshots};
 use crate::types::{CommandResult, TypeConfig};
 
 /// Marker ki meta key ka naam.
-const APPLIED: &[u8] = b"raft.applied";
+pub(crate) const APPLIED: &[u8] = b"raft.applied";
 
 fn io_err(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
@@ -25,20 +27,39 @@ fn io_err(e: impl std::fmt::Display) -> io::Error {
 
 // Marker ka content: kaun si entry tak apply hua aur tab ka membership.
 #[derive(Serialize, Deserialize)]
-struct Applied {
-    log_id: Option<LogIdOf<TypeConfig>>,
+pub(crate) struct Applied {
+    pub(crate) log_id: Option<LogIdOf<TypeConfig>>,
     membership: StoredMembershipOf<TypeConfig>,
     // Ab tak apply hui entries ka sabse bada `Command::now` (cluster ki TTL ghadi; kabhi peeche nahi jaati).
     #[serde(default)]
-    now: u64,
+    pub(crate) now: u64,
 }
 
-// Snapshot data ka format. 0 = purana (bina expiry), 1 = `expiries` ke saath (Day 51).
-const SNAPSHOT_VERSION: u8 = 1;
+impl Applied {
+    pub(crate) fn into_meta(self) -> SnapshotMetaOf<TypeConfig> {
+        SnapshotMeta {
+            last_log_id: self.log_id,
+            last_membership: self.membership,
+        }
+    }
 
-// Snapshot ka data: poora model data + marker.
+    // Kuch bhi apply nahi hua.
+    fn nothing() -> Self {
+        Self {
+            log_id: None,
+            membership: StoredMembership::default(),
+            now: 0,
+        }
+    }
+}
+
+// JSON snapshot ka format. 0 = purana (bina expiry), 1 = `expiries` ke saath (Day 51). Day 68 se snapshot files mein jaata
+// hai (snapshot.rs); ye sirf purane nodes se / ko.
+const JSON_VERSION: u8 = 1;
+
+// JSON snapshot ka data: poora model data + marker ki ghadi.
 #[derive(Serialize, Deserialize)]
-struct SnapshotData {
+struct JsonSnapshot {
     #[serde(default)]
     version: u8,
     // Snapshot banate waqt ki cluster TTL ghadi (`Applied::now`).
@@ -68,6 +89,8 @@ pub struct StateMachine {
     max_batch: usize,
     // (batches, entries): kitne `apply` batch chale aur unmein kul kitni entries (monitoring/tests).
     stats: Arc<ApplyStats>,
+    // Day 68: checkpoint wale snapshots.
+    snaps: Arc<Snapshots>,
 }
 
 /// State machine ke apply batches ki ginti.
@@ -93,12 +116,20 @@ impl StateMachine {
 
     /// `new`, par batch ka size alag (kam se kam 1; 1 = purana "har entry alag" bartaav).
     pub fn with_batch(exec: Arc<Executor>, max_batch: usize) -> Self {
+        let opts = crate::node::NodeOptions::default();
+        let snaps = opts.snapshots(&exec);
+        Self::with_snapshots(exec, max_batch, snaps)
+    }
+
+    /// `with_batch`, snapshots ka hisaab bahar se (network wala hissa bhi wahi use karta hai).
+    pub fn with_snapshots(exec: Arc<Executor>, max_batch: usize, snaps: Arc<Snapshots>) -> Self {
         // Compaction tab tak kuch expire na maane jab tak cluster ki ghadi (marker) maloom na ho.
         exec.db().manager().engine().set_expiry_ceiling(0);
         Self {
             exec,
             max_batch: max_batch.max(1),
             stats: Arc::default(),
+            snaps,
         }
     }
 
@@ -150,56 +181,44 @@ impl StateMachine {
             },
         }
     }
+}
 
-    // Storage se applied marker; na ho to (None, khaali membership).
-    fn read_applied(exec: &Executor) -> io::Result<Applied> {
-        let txn = exec.db().begin();
-        match txn.meta_get(APPLIED).map_err(io_err)? {
-            Some(b) => serde_json::from_slice(&b).map_err(io_err),
-            None => Ok(Applied {
-                log_id: None,
-                membership: StoredMembership::default(),
-                now: 0,
-            }),
-        }
+// Storage se applied marker; na ho to (None, khaali membership).
+pub(crate) fn read_applied(exec: &Executor) -> io::Result<Applied> {
+    let txn = exec.db().begin();
+    match txn.meta_get(APPLIED).map_err(io_err)? {
+        Some(b) => serde_json::from_slice(&b).map_err(io_err),
+        None => Ok(Applied::nothing()),
     }
+}
 
-    // Snapshot banao (data + marker ek hi storage-snapshot se).
-    fn build(exec: &Executor) -> io::Result<SnapshotOf<TypeConfig, Vec<u8>>> {
-        // Visibility marker ki ghadi se (local ghadi se nahi), taaki snapshot mein replicated state hi ho.
-        let now = Self::read_applied(exec)?.now;
-        let (dumped, meta) = exec.db().dump_data_at(APPLIED, now).map_err(io_err)?;
-        let mut entries = Vec::with_capacity(dumped.len());
-        let mut expiries = Vec::new();
-        for (key, value, expire_at) in dumped {
-            if expire_at > 0 {
-                expiries.push((key.clone(), expire_at));
-            }
-            entries.push((key, value));
+// Poora data purane JSON format mein (data + marker ek hi storage-snapshot se). `now` = marker ki ghadi: visibility usi se,
+// local ghadi se nahi, taaki snapshot mein replicated state hi ho.
+pub(crate) fn json_snapshot(
+    db: &ModelDb,
+    now: u64,
+) -> io::Result<(SnapshotMetaOf<TypeConfig>, Vec<u8>)> {
+    let (dumped, meta) = db.dump_data_at(APPLIED, now).map_err(io_err)?;
+    let mut entries = Vec::with_capacity(dumped.len());
+    let mut expiries = Vec::new();
+    for (key, value, expire_at) in dumped {
+        if expire_at > 0 {
+            expiries.push((key.clone(), expire_at));
         }
-        let applied: Applied = match meta {
-            Some(b) => serde_json::from_slice(&b).map_err(io_err)?,
-            None => Applied {
-                log_id: None,
-                membership: StoredMembership::default(),
-                now: 0,
-            },
-        };
-        let data = serde_json::to_vec(&SnapshotData {
-            version: SNAPSHOT_VERSION,
-            now: applied.now,
-            entries,
-            expiries,
-        })
-        .map_err(io_err)?;
-        Ok(SnapshotOf::<TypeConfig, Vec<u8>> {
-            meta: SnapshotMeta {
-                last_log_id: applied.log_id,
-                last_membership: applied.membership,
-            },
-            snapshot: data,
-        })
+        entries.push((key, value));
     }
+    let applied: Applied = match meta {
+        Some(b) => serde_json::from_slice(&b).map_err(io_err)?,
+        None => Applied::nothing(),
+    };
+    let data = serde_json::to_vec(&JsonSnapshot {
+        version: JSON_VERSION,
+        now: applied.now,
+        entries,
+        expiries,
+    })
+    .map_err(io_err)?;
+    Ok((applied.into_meta(), data))
 }
 
 async fn blocking<T: Send + 'static>(
@@ -209,23 +228,31 @@ async fn blocking<T: Send + 'static>(
 }
 
 impl RaftSnapshotBuilder<TypeConfig> for StateMachine {
-    type SnapshotData = Vec<u8>;
+    type SnapshotData = SnapshotData;
 
-    async fn build_snapshot(&mut self) -> Result<SnapshotOf<TypeConfig, Vec<u8>>, io::Error> {
+    // openraft is nateeje ka sirf meta dekhta hai ("yahan tak ka log ab purge ho sakta hai"). State machine khud disk par
+    // hai, isliye data banane ka koi kaam nahi: wo tabhi banta hai jab kisi peer ko chahiye.
+    async fn build_snapshot(&mut self) -> Result<SnapshotOf<TypeConfig, SnapshotData>, io::Error> {
         let exec = Arc::clone(&self.exec);
-        blocking(move || Self::build(&exec)).await
+        let meta = blocking(move || Ok(read_applied(&exec)?.into_meta())).await?;
+        self.snaps
+            .note_built(meta.last_log_id.as_ref().map_or(0, |l| l.index));
+        Ok(SnapshotOf::<TypeConfig, SnapshotData> {
+            meta,
+            snapshot: SnapshotData::MetaOnly,
+        })
     }
 }
 
 impl RaftStateMachine<TypeConfig> for StateMachine {
-    type SnapshotData = Vec<u8>;
+    type SnapshotData = SnapshotData;
     type SnapshotBuilder = StateMachine;
 
     async fn applied_state(
         &mut self,
     ) -> Result<(Option<LogIdOf<TypeConfig>>, StoredMembershipOf<TypeConfig>), io::Error> {
         let exec = Arc::clone(&self.exec);
-        let a = blocking(move || Self::read_applied(&exec)).await?;
+        let a = blocking(move || read_applied(&exec)).await?;
         // Restart ke baad compaction ki seema wahin se jahan tak apply ho chuka.
         self.exec.db().manager().engine().set_expiry_ceiling(a.now);
         Ok((a.log_id, a.membership))
@@ -240,7 +267,7 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
     {
         // Membership alag se yaad rakhna padta hai: marker mein har entry ke saath "abhi ka membership" jaata hai.
         let exec0 = Arc::clone(&self.exec);
-        let previous = blocking(move || Self::read_applied(&exec0)).await?;
+        let previous = blocking(move || read_applied(&exec0)).await?;
         let mut membership = previous.membership;
         let mut now = previous.now;
         // Batch loop: pehli entry ka intezaar, phir jitni **abhi taiyaar** hain (max `max_batch`) unhe saath uthao.
@@ -315,6 +342,14 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
         Ok(())
     }
 
+    async fn try_create_snapshot_builder(&mut self, force: bool) -> Option<Self::SnapshotBuilder> {
+        // Koi peer catch up kar raha hai: log abhi mat kaato, agli entries par phir poocha jaayega.
+        if !force && self.snaps.defer_purge() {
+            return None;
+        }
+        Some(self.clone())
+    }
+
     async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
         self.clone()
     }
@@ -325,39 +360,65 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
         snapshot: Self::SnapshotData,
     ) -> Result<(), io::Error> {
         let exec = Arc::clone(&self.exec);
-        let mut applied = Applied {
+        let applied = Applied {
             log_id: meta.last_log_id,
             membership: meta.last_membership.clone(),
             now: 0,
         };
-        blocking(move || {
-            let data: SnapshotData = serde_json::from_slice(&snapshot).map_err(io_err)?;
-            if data.version > SNAPSHOT_VERSION {
-                return Err(io_err(format!(
-                    "snapshot version {} is binary ko nahi aata",
-                    data.version
-                )));
+        blocking(move || match snapshot {
+            SnapshotData::Json(data) => install_json(&exec, applied, &data),
+            SnapshotData::Staged(staged) => {
+                exec.db()
+                    .install_checkpoint(staged.ready, &staged.ann)
+                    .map_err(io_err)?;
+                // Marker, membership aur ghadi data ke saath hi aaye.
+                let now = read_applied(&exec)?.now;
+                exec.db().manager().engine().set_expiry_ceiling(now);
+                Ok(())
             }
-            // Cluster ghadi kabhi peeche nahi: snapshot wali ya apni, jo badi (naye leader ki ghadi peeche ho sakti hai).
-            applied.now = data.now.max(Self::read_applied(&exec)?.now);
-            let expiries = data.expiries.into_iter().collect();
-            exec.db()
-                .restore_data_expiring(&data.entries, &expiries, &marker(&applied)?)
-                .map_err(io_err)?;
-            exec.db().manager().engine().set_expiry_ceiling(applied.now);
-            Ok(())
+            // Ye dono is node ke bhejne wale roop hain, kabhi install nahi hote.
+            SnapshotData::MetaOnly | SnapshotData::Outgoing(_) => {
+                Err(io_err("snapshot mein data nahi hai"))
+            }
         })
-        .await
+        .await?;
+        self.snaps.note_installed();
+        Ok(())
     }
 
     async fn get_current_snapshot(
         &mut self,
     ) -> Result<Option<SnapshotOf<TypeConfig, Self::SnapshotData>>, io::Error> {
-        // Alag se store nahi karte: maang par abhi ke data se banate hain. Kuch apply nahi hua to None.
-        let exec = Arc::clone(&self.exec);
-        let snap = blocking(move || Self::build(&exec)).await?;
-        Ok(snap.meta.last_log_id.is_some().then_some(snap))
+        // Worker par serial chalta hai (is dauran apply nahi), isliye yahan sirf tez cut. Kuch apply nahi hua to None.
+        let (exec, snaps) = (Arc::clone(&self.exec), Arc::clone(&self.snaps));
+        let made = blocking(move || snaps.outgoing(&exec)).await?;
+        Ok(made.map(|o| SnapshotOf::<TypeConfig, SnapshotData> {
+            meta: o.meta().clone(),
+            snapshot: SnapshotData::Outgoing(o),
+        }))
     }
+}
+
+// Purana JSON snapshot (format 0/1) lagao: poora data ek transaction mein.
+fn install_json(exec: &Arc<Executor>, mut applied: Applied, data: &[u8]) -> io::Result<()> {
+    let data: JsonSnapshot = serde_json::from_slice(data).map_err(io_err)?;
+    if data.version > JSON_VERSION {
+        return Err(io_err(format!(
+            "snapshot version {} is binary ko nahi aata",
+            data.version
+        )));
+    }
+    // Cluster ghadi kabhi peeche nahi: snapshot wali ya apni, jo badi (naye leader ki ghadi peeche ho sakti hai).
+    applied.now = data.now.max(read_applied(exec)?.now);
+    let expiries = data.expiries.into_iter().collect();
+    exec.db()
+        .restore_data_expiring(&data.entries, &expiries, &marker(&applied)?)
+        .map_err(io_err)?;
+    // Iske baad openraft purana log purge karta hai: `OsDecides` engine par bhi data pehle disk par pakka ho.
+    let engine = exec.db().manager().engine();
+    engine.inner().sync().map_err(io_err)?;
+    engine.set_expiry_ceiling(applied.now);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -448,7 +509,7 @@ mod tests {
         let mut json = serde_json::to_value(&marker).unwrap();
         json.as_object_mut().unwrap().remove("now");
         assert_eq!(serde_json::from_value::<Applied>(json).unwrap().now, 0);
-        let snap: SnapshotData = serde_json::from_str(r#"{"entries":[[[1],[2]]]}"#).unwrap();
+        let snap: JsonSnapshot = serde_json::from_str(r#"{"entries":[[[1],[2]]]}"#).unwrap();
         assert_eq!((snap.version, snap.now, snap.expiries.len()), (0, 0, 0));
     }
 
@@ -560,26 +621,30 @@ mod tests {
         let (_d1, source, _) = replica(5);
         apply(&source, 1000, TABLE);
         apply(&source, 1000, INSERT_TTL);
-        let snap = StateMachine::build(&source).unwrap();
+        let now = read_applied(&source).unwrap().now;
+        let (meta, data) = json_snapshot(source.db(), now).unwrap();
 
         let (_d2, target, clock) = replica(1005);
         let mut sm = StateMachine::new(Arc::clone(&target));
         let engine = |e: &Executor| e.db().manager().engine().expiry_ceiling();
         // Marker ke bina compaction kuch expire nahi maanti.
         assert_eq!(engine(&target), 0);
-        sm.install_snapshot(&snap.meta, snap.snapshot.clone())
+        sm.install_snapshot(&meta, SnapshotData::Json(data.clone()))
             .await
             .unwrap();
         assert_eq!(engine(&target), 1000);
-        assert_eq!(StateMachine::read_applied(&target).unwrap().now, 1000);
+        assert_eq!(read_applied(&target).unwrap().now, 1000);
         assert_eq!(count(&target), 1);
         clock.store(1010, Ordering::SeqCst);
         assert_eq!(count(&target), 0, "expiry snapshot ke saath aani chahiye");
 
         // Naya version: saaf error, chup-chaap galat data nahi.
-        let mut json: serde_json::Value = serde_json::from_slice(&snap.snapshot).unwrap();
+        let mut json: serde_json::Value = serde_json::from_slice(&data).unwrap();
         json["version"] = 2.into();
         let newer = serde_json::to_vec(&json).unwrap();
-        assert!(sm.install_snapshot(&snap.meta, newer).await.is_err());
+        assert!(sm
+            .install_snapshot(&meta, SnapshotData::Json(newer))
+            .await
+            .is_err());
     }
 }

@@ -8,6 +8,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use openraft::async_runtime::watch::WatchReceiver;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
@@ -51,6 +52,8 @@ struct Opts {
     admin_token: Option<Arc<str>>,
     // Service ki seemayein (default = `ServiceConfig::default()`).
     service: ServiceConfig,
+    // Jaldi snapshot + log purge aur chhote tukde: naya node sirf snapshot se hi barabari kar sake.
+    small_snapshots: bool,
 }
 
 struct Cluster {
@@ -113,12 +116,17 @@ async fn spawn_node(
         peer_tok.clone(),
         opts.peer_mtls.as_ref().map(peer_client_tls),
     ));
-    let node_opts = NodeOptions {
+    let mut node_opts = NodeOptions {
         election_min_ms: 300,
         election_max_ms: 600,
         heartbeat_ms: 80,
         ..NodeOptions::default()
     };
+    if opts.small_snapshots {
+        node_opts.snapshot_every = 10;
+        node_opts.keep_after_snapshot = 2;
+        node_opts.snapshot_chunk = 256;
+    }
     let raft = RaftNode::start(id, &dir, Arc::clone(&exec), transport, node_opts)
         .await
         .unwrap();
@@ -657,6 +665,83 @@ async fn fourth_node_joins_as_learner_then_voter_and_data_is_identical() {
         }
         assert_eq!(got, want, "node index {i} ka data alag");
     }
+}
+
+// Naya node asli gRPC peer port se snapshot le kar judta hai: `opts` ki suraksha (token ya mTLS) snapshot wale alag
+// connection par bhi chalni chahiye.
+async fn joins_by_snapshot(opts: Opts) {
+    let mut c = start_full(
+        3,
+        Opts {
+            small_snapshots: true,
+            ..opts
+        },
+    )
+    .await;
+    fill(&c, 1, 40).await;
+    // Har node ka log aage se kat chuka ho: tab koi bhi leader ho, naye node ko snapshot hi milega.
+    let end = Instant::now() + Duration::from_secs(30);
+    while !c.nodes.iter().all(|n| {
+        let m = n.raft.raft().metrics().borrow_watched().clone();
+        m.purged.is_some_and(|p| p.index >= 10)
+    }) {
+        assert!(Instant::now() < end, "log kabhi purge nahi hua");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (cl, pl) = two_listeners().await;
+    let new = spawn_node(c._root.path(), 4, &c.opts, None, cl, pl).await;
+    let me = join_addr(&new.peer, &new.client);
+    let peer_token = match c.opts.peer_mtls {
+        Some(_) => None,
+        None => c.opts.token.clone(),
+    };
+    let t =
+        GrpcTransport::with_security(peer_token, c.opts.peer_mtls.as_ref().map(peer_client_tls));
+    wisedb_server::join_cluster(&t, &c.nodes[0].peer, 4, &me)
+        .await
+        .unwrap();
+    let got = new.raft.snapshot_stats();
+    assert!(
+        got.installed >= 1 && got.chunks_received > 1,
+        "snapshot se nahi juda: {got:?}"
+    );
+    assert!(c
+        .nodes
+        .iter()
+        .all(|n| n.raft.snapshot_stats().json_sent == 0));
+    c.addrs.push(new.client.clone());
+    c.nodes.push(new);
+    exec(&c, 0, "", "kw_put t ( id ) kw_rows (41);").await;
+    let want: Vec<i64> = (1..=41).collect();
+    for addr in c.addrs.clone() {
+        let end = Instant::now() + Duration::from_secs(30);
+        let mut ids = local_ids(&c, &addr).await;
+        while ids != want && Instant::now() < end {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            ids = local_ids(&c, &addr).await;
+        }
+        assert_eq!(ids, want, "{addr} ka data alag");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn new_node_joins_by_snapshot_over_grpc_with_a_token() {
+    joins_by_snapshot(Opts {
+        token: Some("cluster-shared-secret-123".into()),
+        ..Opts::default()
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn new_node_joins_by_snapshot_over_mutual_tls() {
+    let certs = common::gen_certs();
+    joins_by_snapshot(Opts {
+        client_tls: Some(certs.clone()),
+        peer_mtls: Some(certs),
+        ..Opts::default()
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

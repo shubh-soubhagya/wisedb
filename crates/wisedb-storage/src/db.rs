@@ -41,6 +41,12 @@
 //! (SSTable orphan hai, startup par hata di jaati hai); kadam 2 ke baad SSTable manifest mein hai aur
 //! WAL bekaar ginta hai (startup par hata diya jaata hai).
 
+mod checkpoint;
+
+pub use checkpoint::{
+    Checkpoint, CheckpointCut, CheckpointFile, PreparedInstall, StagedCheckpoint,
+};
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -63,7 +69,7 @@ use crate::family::{
 };
 use crate::filter::{CompactionFilter, CompactionSession, EntryClass};
 use crate::fsutil::sync_dir;
-use crate::manifest::{FamilyDef, FamilyEdit, Manifest, TableFamily, VersionEdit};
+use crate::manifest::{FamilyDef, FamilyEdit, Manifest, ManifestState, TableFamily, VersionEdit};
 use crate::memtable::{Entry, MemTable, MemTableCursor};
 use crate::merge::{EntryResult, MergeIterator};
 use crate::metrics::{Metrics, MetricsSnapshot};
@@ -465,6 +471,12 @@ struct Inner {
     next_file_id: AtomicU64,
     // Db band ho raha hai.
     shutdown: AtomicBool,
+    // Day 68: poora data badla ja raha hai (checkpoint install): chalti compaction apna kaam chhod de.
+    installing: AtomicBool,
+    // Day 68: flusher apne ek kaam ke dauran pakde rehta hai; install ise lekar flush ko beech mein aane se rokta hai.
+    flush_gate: Mutex<()>,
+    // Day 68: checkpoint jin SSTables ko abhi link kar raha hai (unka delete talta hai).
+    pins: Arc<checkpoint::FilePins>,
     // Background kaam fail hua to pehla error yahan; uske baad writes band (fail-stop).
     bg_error: Mutex<Option<String>>,
     // Directory ka exclusive lock (drop par chhootta hai).
@@ -478,6 +490,9 @@ struct Inner {
     // Sirf tests: `write` lock chhodne ke baad, MemTable insert se theek pehle.
     #[cfg(test)]
     before_insert_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    // Sirf tests: checkpoint install ko is kadam par "crash" karao.
+    #[cfg(test)]
+    install_crash: Mutex<Option<checkpoint::InstallCrash>>,
 }
 
 // Jab tak zinda, ginti mein ek zyada (panic par bhi wapas).
@@ -620,6 +635,95 @@ fn open_table(
             .with_metrics(Arc::clone(&ctx.metrics)),
         ),
     }))
+}
+
+// Manifest ki state se har family ki tables kholo aur jaancho (startup, aur checkpoint install dono yahi use karte hain).
+fn load_families(
+    dir: &Path,
+    mstate: &ManifestState,
+    ctx: &TableCtx,
+    max_levels: usize,
+) -> Result<(BTreeMap<u32, FamilyState>, Routes)> {
+    // Manifest ke live tables kholo (newest = sabse bada id, pehle). Koi gayab/kharab ho to open fail:
+    // chupchaap data chhod dena galat hoga.
+    let deepest = mstate.tables.values().copied().max().unwrap_or(0);
+    if deepest > MAX_LEVEL {
+        return Err(StorageError::Corruption(format!(
+            "manifest mein level {deepest} hai (seema {MAX_LEVEL})"
+        )));
+    }
+    // `max_levels` ghata kar kholne par bhi gehra data padha jaata hai.
+    let depth = max_levels.max(deepest as usize + 1);
+    let mut families = BTreeMap::new();
+    families.insert(
+        DEFAULT_FAMILY,
+        FamilyState::new(CompactionStrategy::Leveled, depth),
+    );
+    let mut routes = Vec::new();
+    for def in mstate.families.values() {
+        if def.id == DEFAULT_FAMILY {
+            return Err(StorageError::Corruption(
+                "manifest mein default family ki paribhasha".into(),
+            ));
+        }
+        routes.extend(def.prefixes.iter().map(|p| (p.clone(), def.id)));
+        families.insert(def.id, FamilyState::new(def.strategy, depth));
+    }
+    let routes = Routes::new(routes);
+    for (&id, &level) in mstate.tables.iter().rev() {
+        let meta = mstate.table_families.get(&id).copied();
+        let n = meta.map_or(DEFAULT_FAMILY, |m| m.family);
+        let family = families.get_mut(&n).ok_or_else(|| {
+            StorageError::Corruption(format!("table {id} anjaani family {n} ki hai"))
+        })?;
+        if level > 0 && !family.strategy.is_leveled() {
+            return Err(StorageError::Corruption(format!(
+                "family {n} leveled nahi, par table {id} level {level} par hai"
+            )));
+        }
+        let (age, time) = meta.map_or((id, 0), |m| (m.age, m.time));
+        let table = open_table(dir, id, ctx, age, time, wall_secs())?;
+        family.levels[level as usize].push(table);
+    }
+    // L1 se neeche har level key order mein, aur overlap nahi hona chahiye (warna lookup galat jawab dega).
+    for family in families.values_mut() {
+        if !family.strategy.is_leveled() {
+            sort_runs(&mut family.levels[0]);
+        }
+        for (n, level) in family.levels.iter_mut().enumerate().skip(1) {
+            level.sort_by(|a, b| table_first(a).cmp(table_first(b)));
+            if level.iter().any(|t| t.table.first_key().is_none()) {
+                return Err(StorageError::Corruption(format!(
+                    "L{n} mein khaali table hai"
+                )));
+            }
+            if level
+                .windows(2)
+                .any(|w| table_last(&w[0]) >= table_first(&w[1]))
+            {
+                return Err(StorageError::Corruption(format!(
+                    "L{n} tables overlap kar rahi hain"
+                )));
+            }
+        }
+    }
+    // Compaction pointers apni apni family mein.
+    for (n, family) in &mut families {
+        let pointers = if *n == DEFAULT_FAMILY {
+            mstate.compact_pointers.clone()
+        } else {
+            mstate
+                .family_pointers
+                .range((*n, 0)..=(*n, u32::MAX))
+                .map(|(&(_, level), key)| (level, key.clone()))
+                .collect()
+        };
+        family.ctl = Arc::new(FamilyCtl {
+            compaction: Mutex::new(pointers),
+            ..FamilyCtl::default()
+        });
+    }
+    Ok((families, routes))
 }
 
 fn level_ids(family: &FamilyState) -> Vec<Vec<u64>> {
@@ -782,6 +886,28 @@ impl Inner {
             Metrics::inc(&self.ctx.metrics.manifest_rewrites);
         }
         Ok(())
+    }
+
+    // SSTable file hatao. Fail ho to bhi theek: manifest mein nahi hai, startup par orphan ki tarah hat jaayegi. Kisi
+    // checkpoint ne pakdi ho to delete uske chhodne par hota hai.
+    fn remove_sst(&self, id: u64) {
+        if !self.pins.defer(id) {
+            let _ = fs::remove_file(sst_path(&self.dir, id));
+        }
+    }
+
+    // Family ka compaction state; family (install ke baad) rahi hi na ho to `None`.
+    fn ctl_of(&self, id: u32) -> Option<Arc<FamilyCtl>> {
+        self.snapshot()
+            .families
+            .get(&id)
+            .map(|f| Arc::clone(&f.ctl))
+    }
+
+    // Lock milne ke baad: kya `ctl` ab bhi is family ka hai? Checkpoint install saari families badal deta hai, tab
+    // purana lock naye data ki raksha nahi karta.
+    fn ctl_current(&self, id: u32, ctl: &Arc<FamilyCtl>) -> bool {
+        self.ctl_of(id).is_some_and(|now| Arc::ptr_eq(&now, ctl))
     }
 
     fn notify_flusher(&self) {
@@ -1464,7 +1590,13 @@ impl Inner {
                 if self.shutdown.load(Ordering::SeqCst) {
                     return;
                 }
-                let flushed = self.checkpoint_if_due().and_then(|()| self.flush_oldest());
+                let flushed = {
+                    let _gate = self
+                        .flush_gate
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    self.checkpoint_if_due().and_then(|()| self.flush_oldest())
+                };
                 match flushed {
                     // Naya L0 table: compaction threads ko batao.
                     Ok(true) => self.notify_compactors(),
@@ -1636,7 +1768,7 @@ impl Inner {
             "expired SSTables hataayi"
         );
         for table in removed {
-            let _ = fs::remove_file(sst_path(&self.dir, table));
+            self.remove_sst(table);
         }
         Ok(true)
     }
@@ -1656,8 +1788,13 @@ impl Inner {
         if force || full {
             let mut done = false;
             for id in ids {
-                let ctl = Arc::clone(&self.snapshot().family(id).ctl);
+                let Some(ctl) = self.ctl_of(id) else {
+                    continue;
+                };
                 let mut pointers = ctl.compaction.lock().map_err(|_| poisoned("compaction"))?;
+                if !self.ctl_current(id, &ctl) {
+                    continue;
+                }
                 // Lock ke BAAD ki tasveer: ab is family ki tables sirf flush badha sakta hai.
                 let jobs = self.pick(
                     self.snapshot().family(id),
@@ -1686,6 +1823,9 @@ impl Inner {
                 Err(std::sync::TryLockError::WouldBlock) => continue,
                 Err(std::sync::TryLockError::Poisoned(_)) => return Err(poisoned("compaction")),
             };
+            if !self.ctl_current(*id, ctl) {
+                continue;
+            }
             let job = self
                 .pick(
                     self.snapshot().family(*id),
@@ -1790,7 +1930,7 @@ impl Inner {
             let written = self.write_compaction_outputs(sources, lower, &mut out, &mut outputs);
             if !matches!(written, Ok(true)) {
                 for t in &outputs {
-                    let _ = fs::remove_file(sst_path(&self.dir, t.id));
+                    self.remove_sst(t.id);
                 }
                 // `Ok(false)` = Db band ho raha hai, kaam beech mein chhoda (inputs waise hi hain).
                 return written;
@@ -1869,7 +2009,7 @@ impl Inner {
         if !moved {
             // Trivial move ki file wahi rehti hai.
             for id in removed {
-                let _ = fs::remove_file(sst_path(&self.dir, id));
+                self.remove_sst(id);
             }
         }
         tracing::info!(
@@ -2030,7 +2170,8 @@ impl Inner {
         let mut ready: Vec<(Bytes, Entry)> = Vec::new();
         for item in MergeIterator::new(sources) {
             let (key, entry) = item?;
-            if self.shutdown.load(Ordering::SeqCst) {
+            // Band ho rahe hain, ya poora data badalne wala hai: ye mehnat bekaar jaayegi.
+            if self.shutdown.load(Ordering::SeqCst) || self.installing.load(Ordering::SeqCst) {
                 return Ok(false);
             }
             let size = key.len() as u64
@@ -2426,85 +2567,7 @@ impl Db {
             .unwrap_or(0);
         let next_file_id = AtomicU64::new(mstate.next_file_id.max(max_seen + 1).max(1));
 
-        // Manifest ke live tables kholo (newest = sabse bada id, pehle). Koi gayab/kharab ho to open fail:
-        // chupchaap data chhod dena galat hoga.
-        let deepest = mstate.tables.values().copied().max().unwrap_or(0);
-        if deepest > MAX_LEVEL {
-            return Err(StorageError::Corruption(format!(
-                "manifest mein level {deepest} hai (seema {MAX_LEVEL})"
-            )));
-        }
-        // `max_levels` ghata kar kholne par bhi gehra data padha jaata hai.
-        let depth = options.max_levels.max(deepest as usize + 1);
-        let mut families = BTreeMap::new();
-        families.insert(
-            DEFAULT_FAMILY,
-            FamilyState::new(CompactionStrategy::Leveled, depth),
-        );
-        let mut routes = Vec::new();
-        for def in mstate.families.values() {
-            if def.id == DEFAULT_FAMILY {
-                return Err(StorageError::Corruption(
-                    "manifest mein default family ki paribhasha".into(),
-                ));
-            }
-            routes.extend(def.prefixes.iter().map(|p| (p.clone(), def.id)));
-            families.insert(def.id, FamilyState::new(def.strategy, depth));
-        }
-        let routes = Routes::new(routes);
-        for (&id, &level) in mstate.tables.iter().rev() {
-            let meta = mstate.table_families.get(&id).copied();
-            let n = meta.map_or(DEFAULT_FAMILY, |m| m.family);
-            let family = families.get_mut(&n).ok_or_else(|| {
-                StorageError::Corruption(format!("table {id} anjaani family {n} ki hai"))
-            })?;
-            if level > 0 && !family.strategy.is_leveled() {
-                return Err(StorageError::Corruption(format!(
-                    "family {n} leveled nahi, par table {id} level {level} par hai"
-                )));
-            }
-            let (age, time) = meta.map_or((id, 0), |m| (m.age, m.time));
-            let table = open_table(&dir, id, &ctx, age, time, wall_secs())?;
-            family.levels[level as usize].push(table);
-        }
-        // L1 se neeche har level key order mein, aur overlap nahi hona chahiye (warna lookup galat jawab dega).
-        for family in families.values_mut() {
-            if !family.strategy.is_leveled() {
-                sort_runs(&mut family.levels[0]);
-            }
-            for (n, level) in family.levels.iter_mut().enumerate().skip(1) {
-                level.sort_by(|a, b| table_first(a).cmp(table_first(b)));
-                if level.iter().any(|t| t.table.first_key().is_none()) {
-                    return Err(StorageError::Corruption(format!(
-                        "L{n} mein khaali table hai"
-                    )));
-                }
-                if level
-                    .windows(2)
-                    .any(|w| table_last(&w[0]) >= table_first(&w[1]))
-                {
-                    return Err(StorageError::Corruption(format!(
-                        "L{n} tables overlap kar rahi hain"
-                    )));
-                }
-            }
-        }
-        // Compaction pointers apni apni family mein.
-        for (n, family) in &mut families {
-            let pointers = if *n == DEFAULT_FAMILY {
-                mstate.compact_pointers.clone()
-            } else {
-                mstate
-                    .family_pointers
-                    .range((*n, 0)..=(*n, u32::MAX))
-                    .map(|(&(_, level), key)| (level, key.clone()))
-                    .collect()
-            };
-            family.ctl = Arc::new(FamilyCtl {
-                compaction: Mutex::new(pointers),
-                ..FamilyCtl::default()
-            });
-        }
+        let (mut families, routes) = load_families(&dir, &mstate, &ctx, options.max_levels)?;
         // Manifest mein na hone wali SSTable orphan hai (flush ke beech crash). Uska data WAL mein abhi bhi hai.
         for id in sst_ids.difference(&mstate.tables.keys().copied().collect()) {
             let _ = fs::remove_file(sst_path(&dir, *id));
@@ -2579,6 +2642,7 @@ impl Db {
             "wisedb khula"
         );
 
+        let pins = Arc::new(checkpoint::FilePins::new(&dir));
         let inner = Arc::new(Inner {
             dir,
             options,
@@ -2625,6 +2689,9 @@ impl Db {
             filter: RwLock::new(None),
             next_file_id,
             shutdown: AtomicBool::new(false),
+            installing: AtomicBool::new(false),
+            flush_gate: Mutex::new(()),
+            pins,
             bg_error: Mutex::new(None),
             _lock: lock,
             #[cfg(test)]
@@ -2633,6 +2700,8 @@ impl Db {
             before_sync_hook: Mutex::new(None),
             #[cfg(test)]
             before_insert_hook: Mutex::new(None),
+            #[cfg(test)]
+            install_crash: Mutex::new(None),
         });
         // `Db` pehle: beech mein koi spawn fail ho to Drop baaki threads band kar de.
         let mut db = Self {

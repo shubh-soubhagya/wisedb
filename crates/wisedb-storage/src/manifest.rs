@@ -653,6 +653,28 @@ impl Manifest {
         Ok(self.rewrite(version)? || upgraded)
     }
 
+    /// Abhi ki poori state (checkpoint ke liye).
+    pub(crate) fn state(&self) -> &ManifestState {
+        &self.state
+    }
+
+    /// Poori state ek jhatke mein `state` se badlo (checkpoint install). Commit point `CURRENT` ka rename hai.
+    ///
+    /// `Ok(false)` = commit se pehle hi fail: purana manifest waisa hi chalta rahega. `Err` = rename ke baad ki gadbad:
+    /// disk par naya data ho sakta hai, isliye caller fail-stop kare.
+    pub(crate) fn replace(&mut self, state: ManifestState) -> Result<bool> {
+        let old = std::mem::replace(&mut self.state, state);
+        let version = self
+            .version
+            .max(self.snapshot_edit().needs_version())
+            .max(BASE_VERSION);
+        let done = self.rewrite(version);
+        if !matches!(done, Ok(true)) {
+            self.state = old;
+        }
+        done
+    }
+
     // Abhi ki state ek edit ke roop mein.
     fn snapshot_edit(&self) -> VersionEdit {
         VersionEdit {

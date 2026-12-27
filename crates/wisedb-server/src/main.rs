@@ -19,9 +19,9 @@ use wisedb_server::auth::read_token_file;
 use wisedb_server::memory::{default_budget, parse_bytes, storage_options as budget_options};
 use wisedb_server::tls;
 use wisedb_server::{
-    default_max_inflight, join_cluster, serve, storage_options, GrpcTransport, PeerListener,
-    ServeConfig, ServeExit, ServiceConfig, SessionLimits, StreamConfig, WiseDbService,
-    DEFAULT_MAX_TXN_BYTES, DEFAULT_WORK_MEM, STORAGE_USAGE,
+    default_max_inflight, join_cluster_watching, serve, storage_options, GrpcTransport,
+    PeerListener, ServeConfig, ServeExit, ServiceConfig, SessionLimits, StreamConfig,
+    WiseDbService, DEFAULT_MAX_TXN_BYTES, DEFAULT_WORK_MEM, STORAGE_USAGE,
 };
 use wisedb_storage::{Db, Durability, MemoryAccountant, MvccDb, SyncMode};
 use wisedb_txn::TxnManager;
@@ -61,6 +61,15 @@ fn parse_peers(
         );
     }
     Ok(out)
+}
+
+// `--join` ka address: README jaisa khaali `host:port` ho to is node ki peer security wala scheme lagao.
+fn join_target(addr: &str, peer_scheme: &str) -> String {
+    if addr.contains("://") {
+        addr.to_string()
+    } else {
+        format!("{peer_scheme}://{addr}")
+    }
 }
 
 // "http://host:port" ya "https://host:port" se sirf "host:port".
@@ -424,13 +433,15 @@ fn run() -> Result<(), String> {
                     // use learner banata hai (leader ko is node se baat karni padti hai), phir voter.
                     (None, Some(leader)) => {
                         let node = Arc::clone(&node);
-                        let leader = leader.clone();
+                        let leader = join_target(leader, peer_scheme);
                         let me = self_addr.clone().ok_or("self addr nahi")?;
                         tokio::spawn(async move {
                             if node.is_initialized().await.unwrap_or(true) {
                                 return;
                             }
-                            match join_cluster(&grpc, &leader, id, &me).await {
+                            // Snapshot aata rahe tab tak intezaar: bade database mein minutes lagte hain.
+                            let progress = || node.snapshot_stats().chunks_received;
+                            match join_cluster_watching(&grpc, &leader, id, &me, progress).await {
                                 Ok(()) => println!("cluster mein shamil hua (node {id})"),
                                 Err(e) => eprintln!("join fail: {e}"),
                             }
@@ -518,5 +529,20 @@ fn main() {
     if let Err(e) = run() {
         eprintln!("error: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Bina scheme ke address par gRPC client jud hi nahi sakta tha: `--join host:port` hamesha "transport error" deta tha.
+    #[test]
+    fn join_accepts_a_bare_address_or_a_url() {
+        assert_eq!(
+            join_target("10.0.0.1:7901", "https"),
+            "https://10.0.0.1:7901"
+        );
+        assert_eq!(join_target("http://a:1", "https"), "http://a:1");
     }
 }
