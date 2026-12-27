@@ -31554,3 +31554,4 @@ Mutation checks 19, sab pakde gaye (do pehli baar bache, unke test jode). Usse p
 
 ## HNSW snapshot search (decision 0064)
 cargo test --workspace 1 poora run: passed=777 failed=0 ignored=8. fmt, clippy aur doc -D warnings saaf. Mutation checks 13, sab pakde gaye.
+Main (HNSW fix) merge karne ke baad 1 poora run: passed=799 failed=0 ignored=8; fmt, clippy, doc saaf.
