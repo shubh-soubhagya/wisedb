@@ -2,10 +2,10 @@
 //!
 //! # Bhejne wala (leader)
 //! `get_current_snapshot` sirf ek **cut** leta hai (tez, apply ke saath serial, isliye marker aur data ek hi pal ke).
-//! Files banana ([`Outgoing::materialize`]) aur bhejna replication task mein hota hai: na apply rukta hai na heartbeat.
+//! Files banana (`Outgoing::materialize`) aur bhejna replication task mein hota hai: na apply rukta hai na heartbeat.
 //!
 //! # Wire (`Transport::call` ke teen naye `kind`; purana `snapshot` = JSON format 0/1 ab bhi chalta hai)
-//! 1. `snap_begin`: JSON [`Begin`] (version, vote, meta, files ki list). Jawab [`BeginReply`]: session, aur kaun si files
+//! 1. `snap_begin`: JSON `Begin` (version, vote, meta, files ki list). Jawab `BeginReply`: session, aur kaun si files
 //!    pichhli tooti koshish se pehle hi poori hain.
 //! 2. `snap_chunk`: `[1][session u64][file u32][offset u64][file_crc u32][crc u32][bytes]` (LE). `crc` = header + bytes ka;
 //!    `file_crc` = file ke shuru se is tukde tak ka.
