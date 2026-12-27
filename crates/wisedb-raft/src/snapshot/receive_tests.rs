@@ -299,3 +299,51 @@ fn the_marker_inside_the_data_must_be_the_announced_log_id() {
     );
     rig.assert_untouched();
 }
+
+// Bhejne wala: log purge sirf nayi pragati par rukta hai, usi jagah tak baar baar pahunchne par nahi.
+#[test]
+fn only_new_progress_defers_the_log_purge() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = open(dir.path());
+    let mut t = source.db().begin();
+    let applied = serde_json::json!({
+        "log_id": log_id(7),
+        "membership": openraft::type_config::alias::StoredMembershipOf::<TypeConfig>::default(),
+        "now": 5,
+    });
+    t.meta_put(APPLIED, &serde_json::to_vec(&applied).unwrap())
+        .unwrap();
+    t.commit().unwrap();
+    let idle = Duration::from_secs(2);
+    let snaps = Snapshots::new(dir.path(), CHUNK, idle, 5);
+    let matched = Arc::new(Mutex::new(None));
+    let seen = Arc::clone(&matched);
+    snaps.watch(move || (100, BTreeMap::from([(2, *lock(&seen))])));
+    let out = snaps.outgoing(&source).unwrap().unwrap();
+    let wait_idle = || {
+        let end = Instant::now() + Duration::from_secs(30);
+        while snaps.defer_purge() {
+            assert!(Instant::now() < end, "rok kabhi nahi hati");
+            std::thread::yield_now();
+        }
+    };
+    assert!(!snaps.defer_purge());
+    snaps.sending(2, &out);
+    snaps.sent_chunk(2, &out, 1000);
+    assert!(snaps.defer_purge());
+    wait_idle();
+    // Wahi checkpoint dobara, wahin tak: rok wapas nahi aati.
+    snaps.sending(2, &out);
+    snaps.sent_chunk(2, &out, 500);
+    snaps.sent_chunk(2, &out, 1000);
+    assert!(!snaps.defer_purge());
+    // Aage badha.
+    snaps.sent_chunk(2, &out, 1500);
+    assert!(snaps.defer_purge());
+    // Lag gaya: ab log se barabari tak, phir rok khatam.
+    snaps.sent(2, &out, 0);
+    *lock(&matched) = Some(50);
+    assert!(snaps.defer_purge());
+    *lock(&matched) = Some(95);
+    assert!(!snaps.defer_purge());
+}

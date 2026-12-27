@@ -28,7 +28,9 @@ use serde::{Deserialize, Serialize};
 use wisedb_exec::Executor;
 
 use crate::sm::StateMachine;
-use crate::snapshot::{Begin, BeginReply, End, FileReader, Outgoing, SnapshotData, Snapshots};
+use crate::snapshot::{
+    Begin, BeginReply, End, FileReader, Outgoing, SnapshotData, Snapshots, CHUNK_HEADER,
+};
 use crate::types::TypeConfig;
 
 /// Boxed future (async trait ke bina `dyn` ke liye).
@@ -171,7 +173,6 @@ impl Client {
         vote: VoteOf<TypeConfig>,
         o: &Arc<Outgoing>,
     ) -> Result<SnapshotResponse<TypeConfig>, String> {
-        self.snaps.sending(self.peer, o);
         let source = Arc::clone(o);
         let files = blocking(move || {
             source
@@ -187,13 +188,16 @@ impl Client {
             Err(e) => return Err(e),
         };
         if let Some(done) = reply.done {
-            self.snaps.sent(self.peer, 0);
+            self.snaps.sent(self.peer, o, 0);
             return Ok(done);
         }
+        self.snaps.sending(self.peer, o);
+        let mut position = 0;
         let chunk = self.snaps.chunk_size();
         for (n, file) in files.into_iter().enumerate() {
             let n = n as u32;
             if reply.have.contains(&n) {
+                position += file.size;
                 continue;
             }
             let mut reader =
@@ -210,15 +214,16 @@ impl Client {
                 let Some(message) = next else {
                     break;
                 };
+                position += (message.len() - CHUNK_HEADER) as u64;
                 self.call("snap_chunk", message).await?;
-                self.snaps.sent_chunk(self.peer, o);
+                self.snaps.sent_chunk(self.peer, o, position);
             }
         }
         let end = encode(&End {
             session: reply.session,
         })?;
         let done = decode(&self.call("snap_end", end).await?)?;
-        self.snaps.sent(self.peer, reply.have.len());
+        self.snaps.sent(self.peer, o, reply.have.len());
         Ok(done)
     }
 
@@ -237,7 +242,7 @@ impl Client {
         })?;
         let done = decode(&self.call("snapshot", rpc).await?)?;
         self.snaps.note_json();
-        self.snaps.sent(self.peer, 0);
+        self.snaps.sent(self.peer, o, 0);
         Ok(done)
     }
 }

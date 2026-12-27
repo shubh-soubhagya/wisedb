@@ -40,7 +40,7 @@ const STREAM_VERSION: u8 = 1;
 /// Ek tukda isse bada nahi (bhejne wale ki setting bhi yahin tak).
 pub(crate) const MAX_CHUNK: usize = 4 << 20;
 /// Tukde ka header.
-const CHUNK_HEADER: usize = 1 + 8 + 4 + 8 + 4 + 4;
+pub(crate) const CHUNK_HEADER: usize = 1 + 8 + 4 + 8 + 4 + 4;
 /// Ek snapshot mein itni files tak.
 const MAX_FILES: usize = 200_000;
 /// `snap_begin` ka JSON itna bada tak (files ki list + membership).
@@ -209,12 +209,29 @@ struct Counters {
     purge_deferred: AtomicU64,
 }
 
-// Ek peer ko bhejne ka haal: jab tak wo log se barabari na kar le, leader log purge nahi karta.
+// Ek peer ko bhejne ka haal: jab tak wo log se barabari na kar le, leader log purge nahi karta. Sirf **nayi** pragati par:
+// band node ya har baar wahin atakne wala peer (disk bhari) koshishon se hi log ko hamesha ke liye nahi rok sakta.
 struct Transfer {
+    // Kis checkpoint ka.
+    tag: String,
     sending: bool,
-    // Aakhri pragati.
+    // Is checkpoint mein sabse aage kahan tak pahunche (bytes, saari koshishein mila kar).
+    best: u64,
+    // Aakhri nayi pragati.
     touched: Instant,
     matched: Option<u64>,
+}
+
+impl Transfer {
+    fn new(o: &Outgoing, sending: bool) -> Self {
+        Self {
+            tag: o.tag.clone(),
+            sending,
+            best: 0,
+            touched: Instant::now(),
+            matched: None,
+        }
+    }
 }
 
 // (mera last applied, har peer ka matched index)
@@ -399,60 +416,62 @@ impl Snapshots {
             .progress
             .get()
             .map_or_else(Progress::default, |read| read());
+        let idle = self.idle;
         transfers.retain(|peer, t| {
-            if !t.sending {
-                match peers.get(peer) {
-                    // Ab hum leader nahi, ya peer cluster mein nahi.
-                    None => return false,
-                    Some(matched) => {
-                        if matched.is_some_and(|m| m.saturating_add(self.keep) >= applied) {
-                            return false; // barabar aa gaya
-                        }
-                        if *matched != t.matched {
-                            t.matched = *matched;
-                            t.touched = Instant::now();
-                        }
+            match peers.get(peer) {
+                // Ab hum leader nahi, ya peer cluster mein nahi. (Bhejte waqt metrics thode purane ho sakte hain.)
+                None => return t.sending && t.touched.elapsed() < idle,
+                Some(matched) if !t.sending => {
+                    if matched.is_some_and(|m| m.saturating_add(self.keep) >= applied) {
+                        return false; // barabar aa gaya
+                    }
+                    if *matched != t.matched {
+                        t.matched = *matched;
+                        t.touched = Instant::now();
                     }
                 }
+                Some(_) => {}
             }
-            t.touched.elapsed() < self.idle
+            // Ruka hua yaad rehta hai: usi checkpoint ki agli koshish ko naya waqt nahi milta.
+            true
         });
-        let defer = !transfers.is_empty();
+        let defer = transfers.values().any(|t| t.touched.elapsed() < idle);
         if defer {
             self.counters.purge_deferred.fetch_add(1, Ordering::Relaxed);
         }
         defer
     }
 
+    /// Peer ne `snap_begin` maan liya: is tak data ja raha hai. (Usse pehle nahi: band peer par koshish pragati nahi.)
     pub(crate) fn sending(&self, peer: u64, o: &Outgoing) {
         o.touch();
-        lock(&self.transfers).insert(
-            peer,
-            Transfer {
-                sending: true,
-                touched: Instant::now(),
-                matched: None,
-            },
-        );
+        let mut transfers = lock(&self.transfers);
+        match transfers.get_mut(&peer).filter(|t| t.tag == o.tag) {
+            Some(t) => t.sending = true,
+            None => {
+                transfers.insert(peer, Transfer::new(o, true));
+            }
+        }
     }
 
-    pub(crate) fn sent_chunk(&self, peer: u64, o: &Outgoing) {
+    /// Ek tukda pahuncha; `position` = checkpoint ke shuru se ab tak ke bytes.
+    pub(crate) fn sent_chunk(&self, peer: u64, o: &Outgoing, position: u64) {
         o.touch();
         self.counters.chunks_sent.fetch_add(1, Ordering::Relaxed);
         if let Some(t) = lock(&self.transfers).get_mut(&peer) {
-            t.touched = Instant::now();
+            if position > t.best {
+                t.best = position;
+                t.touched = Instant::now();
+            }
         }
     }
 
     /// Peer ne snapshot laga liya: ab use log se barabari karni hai.
-    pub(crate) fn sent(&self, peer: u64, reused: usize) {
+    pub(crate) fn sent(&self, peer: u64, o: &Outgoing, reused: usize) {
         self.counters
             .files_reused
             .fetch_add(reused as u64, Ordering::Relaxed);
-        if let Some(t) = lock(&self.transfers).get_mut(&peer) {
-            t.sending = false;
-            t.touched = Instant::now();
-        }
+        lock(&self.transfers).insert(peer, Transfer::new(o, false));
     }
 
     pub(crate) fn note_json(&self) {

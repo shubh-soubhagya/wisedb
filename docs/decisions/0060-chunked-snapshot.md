@@ -13,7 +13,7 @@
 7. **Peer par bharosa nahi.** File ke naam ek chhoti list ke dhaanche se milne chahiye (path, `..`, drive kuch nahi chalta); files, manifest aur begin message ki ginti/size ki seema; offset wahi chalega jiska intezaar hai. Tukde ka crc, poori file ka crc, phir har SSTable ka `verify` (saare block), phir marker == bheja hua `last_log_id`. Tab hi swap.
 8. **Alag connection.** Snapshot ke messages har peer ke liye apne gRPC channel par, wahi token / mTLS. Heartbeats uske peeche line mein nahi lagte.
 9. **Checkpoint tabhi banta hai jab bhejna ho.** Raft ka "snapshot" ab sirf meta hai (log purge ke liye); files `full_snapshot` par, state machine ke task ke bahar banti hain.
-10. **Log purge rukta hai** jab tak koi peer catch up kar raha ho: warna lambe transfer ke baad log aage kat chuka hota aur snapshot dobara, hamesha. `snapshot_idle_ms` (60 s) tak pragati na ho to rok hatti hai.
+10. **Log purge rukta hai** jab tak koi peer catch up kar raha ho: warna lambe transfer ke baad log aage kat chuka hota aur snapshot dobara, hamesha. `snapshot_idle_ms` (60 s) tak **nayi** pragati na ho to rok hatti hai: rok tabhi shuru hoti hai jab peer ne `snap_begin` maana ho, aur sirf tab badhti hai jab usi checkpoint mein pichhli koshishon se aage pahunche. Pehle har koshish ki shuruaat hi pragati ginti thi: ek band node ke retries leader ka log hamesha rok dete the (poore test run 2 mein pakda, `a_dead_peer_does_not_stop_the_log_purge`).
 11. **Toota transfer.** Agli koshish mein jo files poori aa chuki thin wo dobara nahi jaatin (usi checkpoint ki). 60 s chup rahe to dono taraf ka folder hat jaata hai, aur startup par bhi (`<db>/snap/`).
 12. **`--join` ki 300 s seema** ab pragati ke saath khisakti hai; bada database usme na aaye to join fail nahi hota.
 

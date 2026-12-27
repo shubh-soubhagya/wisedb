@@ -705,3 +705,43 @@ async fn a_disk_error_while_receiving_is_not_fatal() {
     assert!(two.raft.is_healthy());
     assert_eq!(two.stats().installed, 1);
 }
+
+// Jis node tak snapshot pahunchta hi nahi (band ho gaya) us par koshish chalti rehti hai. Us ke liye log rokna nahi: warna
+// ek node ke band rehte leader ka log hamesha badhta jaata.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dead_peer_does_not_stop_the_log_purge() {
+    let o = NodeOptions {
+        snapshot_idle_ms: 600_000, // idle ke bharose paas na ho
+        ..opts()
+    };
+    let c = Cluster::filled(600, o).await;
+    let tries = Arc::new(AtomicUsize::new(0));
+    let n = Arc::clone(&tries);
+    c.hook(move |_, kind, p| {
+        if kind == "snap_begin" {
+            n.fetch_add(1, Ordering::SeqCst);
+            return Act::Fail("node band hai");
+        }
+        Act::Pass(p)
+    });
+    let two = c.node(2).await;
+    let raft = Arc::clone(&c.leader.raft);
+    let join = tokio::spawn(async move { raft.add_learner(2, "node2".into()).await });
+    until("snapshot ki koshish nahi hui", || {
+        tries.load(Ordering::SeqCst) > 0
+    })
+    .await;
+    let purged = || {
+        let m = c.leader.raft.raft().metrics().borrow_watched().clone();
+        m.purged.map_or(0, |p| p.index)
+    };
+    let before = purged();
+    for i in 0..60 {
+        c.write(&insert(20_000 + i, 20_001 + i)).await;
+    }
+    until("band node ne log purge rok diya", || purged() > before + 20).await;
+    // Node aakhir uthe to snapshot se hi, aur poora.
+    *c.net.hook.lock().unwrap() = None;
+    join.await.unwrap().unwrap();
+    same_data(&c.leader, &two).await;
+}
