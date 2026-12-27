@@ -55,7 +55,7 @@ pub use schema::{
     Quantization, TableSchema, VectorColDef,
 };
 pub use stats::{stat_value, ColumnStats, TableStats, TermStats};
-pub use store::{Keyed, ModelStore, VectorHit, WideRow};
+pub use store::{Keyed, ModelStore, Spare, VectorHit, WideRow};
 /// Commit / table ka durability level (Day 40).
 pub use wisedb_storage::Durability;
 /// Table ki compaction strategy aur column family ke numbers (Day 49-50).

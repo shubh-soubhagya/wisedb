@@ -1154,6 +1154,17 @@ impl ModelTxn {
     ) -> Result<Keyed<'a, Vec<Datum>>> {
         ModelStore::scan_rows_iter(&self.txn, schema, after)
     }
+    /// Rows ka lazy stream, sirf zaroori columns / keys ke saath (dekho `ModelStore::scan_rows_projected`).
+    pub fn scan_rows_projected<'a>(
+        &'a self,
+        schema: &'a TableSchema,
+        after: Option<&[u8]>,
+        wanted: Option<Vec<bool>>,
+        keys: bool,
+        spare: crate::store::Spare,
+    ) -> Result<impl Iterator<Item = Result<(Vec<u8>, Vec<Datum>)>> + 'a> {
+        ModelStore::scan_rows_projected(&self.txn, schema, after, wanted, keys, spare)
+    }
     /// Inverted index se matching pks, lazy (dekho `ModelStore::scan_inverted_iter`).
     pub fn scan_inverted_iter<'a>(
         &'a self,
