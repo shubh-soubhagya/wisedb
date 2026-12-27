@@ -55,7 +55,7 @@ lambe scan ek saath chalne lagein to `MAX_READAHEAD` ghatana ya use memory budge
 
 ## Streaming: nanhe chunks ki bharti
 
-Tez scan ne ek purani kamzori saamne laayi: client bina padhe pade 256 byte se chhote HTTP/2 DATA frames ka hisaab rakhta hai
+Tez scan ne ek purani kamzori saamne laayi (dheeme client par ye purane code mein bhi hoti thi): client bina padhe pade 256 byte se chhote HTTP/2 DATA frames ka hisaab rakhta hai
 (`h2` crate: had = connection window / 2) aur had par poora connection kaat deta hai (`too_many_data_frames`). 64 KiB window par
 ~180 nanhe chunks kaafi hain. Isliye server har chunk ko kam se kam 256 bytes karta hai (`ResultChunk.padding`, naya proto field 8; purane
 clients anjaana field chhod dete hain, `stream.rs` ka test ise jaanchta hai). Chunk rok kar jodna bhi socha: usme timer aur der judti, aur ruk-ruk kar aane wale chunks phir bhi nanhe

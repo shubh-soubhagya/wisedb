@@ -31544,3 +31544,10 @@ warnings saaf. Teeno fixes ki mutation pakdi gayi.
 ## Day 64 (IVF-Flat index)
 cargo test --workspace 1 poora run (aakhri code par): passed=769 failed=0 ignored=8. fmt, clippy aur doc -D warnings saaf. Mutation checks 16, sab pakde gaye
 (ek pehli baar bacha, uska test joda).
+
+## Kaam C (tez full scan, decision 0058)
+cargo test --workspace 3 poore run (main 29a7eeb par, ek hi source hash): har run passed=791 failed=0 ignored=8. fmt, clippy aur doc -D warnings saaf.
+Mutation checks 19, sab pakde gaye (do pehli baar bache, unke test jode). Usse pehle ka ek run 787 / 2 fail:
+- `stream_deadline_ends_it...`: tez scan ne client ko 180+ nanhe HTTP/2 frames bhej diye aur `h2` ne connection kaata. Server ab chunk ko 256 bytes tak bharta
+  hai. Purane main par yahi test 15/15 paas tha, par naya slow-reader test wahan bhi fail hota hai: kamzori purani thi.
+- `searches_and_writes_during_a_retrain...`: retrain do baar chala to hook ne wahi rows dobara delete ki. Main par bhi 15 mein 2 fail; test theek kiya.

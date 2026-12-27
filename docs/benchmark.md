@@ -306,3 +306,103 @@ Sirf index, 1 thread QPS (p99 ms):
 DB ke andar SIFT 50k par (ek run) ulta: recall ~0.96 par IVF 3755 QPS, HNSW f32 ~2600, kyunki HNSW saare `ef` candidates storage se
 jaanchta hai. Drift (SIFT1M, aadha data naye clusters ka): recall wahi, QPS 4-5 guna kam, retrain 31 s mein theek. Ryzen 5 5500U; SIFT1M
 charger par, baaki battery par.
+
+## Non-improved items: diagnosis + fix
+
+### Kaam C: poore table ka scan (`bench_full_scan`, decision 0058)
+
+Windows 11 Home, Ryzen 5 5500U (6 core / 12 thread), 16 GB, NVMe SSD (Micron MTFDKBA512TFK). Saare numbers **ns/row**: 3 alag process
+ke median ka median, bracket mein min-max. "base" = commit 7373766. Row: `id`, `v`, 60 byte ka text; 20 columns mein baaki int / text /
+float. Query: `count(*)`, `sum(v)`, `v = 3` (10% rows, bina index), poori rows, `group by v`.
+
+**Diagnosis:** waqt heap allocation mein ja raha tha (ek row par key ki kai copies, value, `Vec<Datum>`, har text column). 200k x 3 columns par
+`Db::scan` 377, + MVCC 899, + Txn 940 ns/row; baaki decode aur executor.
+
+**Pehle / baad (charger par; "baad" = saare rakhe hue options, A/B binary mein flags se):**
+
+| table | | count | sum | filter | poori row | group by |
+|---|---|---|---|---|---|---|
+| 3 col, 25k, garam | pehle | 1133 (1120-1187) | 2303 (2284-2545) | 2224 (2195-2279) | 2232 (2183-3597) | 2832 (2779-3061) |
+| 3 col, 25k, garam | baad | 380 (369-416) | 631 (615-660) | 684 (668-801) | 896 (882-1154) | 819 (800-1312) |
+| 3 col, 200k, garam | pehle | 927 (909-930) | 2237 (2042-2539) | 2286 (2005-2495) | 2101 (2004-2471) | 2577 (2553-2633) |
+| 3 col, 200k, garam | baad | 251 (250-323) | 511 (494-561) | 597 (543-668) | 823 (777-835) | 710 (688-861) |
+| 20 col, 200k, garam | pehle | 1575 (1574-1589) | 5031 (5020-5042) | 5123 (5104-5198) | 5207 (5186-5264) | 5612 (5552-5622) |
+| 20 col, 200k, garam | baad | 558 (555-577) | 1182 (1156-1197) | 1263 (1253-1291) | 2430 (2424-2474) | 1370 (1356-1399) |
+| 3 col, 1000k, garam | pehle | 1187 (1186-1245) | 2372 (2355-2388) | 2328 (2316-2356) | 2312 (2298-2323) | 2873 (2855-2919) |
+| 3 col, 1000k, garam | baad | 403 (397-409) | 660 (659-665) | 703 (699-735) | 942 (921-951) | 849 (845-853) |
+| 20 col, 1000k, garam | pehle * | 1740 (1740-1761) | 5499 (5470-6089) | 5705 (5550-5955) | 5864 (5731-6213) | 6438 (6360-6451) |
+| 20 col, 1000k, garam | baad | 694 (663-867) | 1324 (1314-1512) | 1433 (1417-1475) | 3158 (3096-3643) | 1573 (1542-1738) |
+| 3 col, 1000k, thanda | pehle * | 1221 (1221-1263) | 2527 (2493-2690) | 2433 (2393-2464) | 2410 (2375-2416) | 2952 (2948-3010) |
+| 3 col, 1000k, thanda | baad | 437 (435-437) | 687 (685-694) | 748 (740-750) | 1009 (1003-1020) | 875 (870-891) |
+| 20 col, 1000k, thanda | pehle * | - | 6017 (5818-6068) | - | 5719 (5622-6197) | - |
+| 20 col, 1000k, thanda | baad | - | 1410 (1382-1523) | - | 3092 (3086-3241) | - |
+
+`*` = A/B binary, saare flags band (asli base se ~0-18% dheemi ho sakti hai). 25k rows memtable mein, baaki ek SSTable level mein. "Thanda" = DB dobara
+khola aur SSTables OS cache se nikaali (Windows par unbuffered open se; disk tak pahuncha ya nahi, alag se verify nahi kiya).
+
+**Aakhri code (main 29a7eeb par), base 29a7eeb ke saamne:**
+
+Do round, dono binaries baari-baari; round 1 battery par (BatteryStatus 1, 48%), round 2 charger par: isliye min-max chaude hain.
+
+| table | | count | sum | filter | poori row | group by |
+|---|---|---|---|---|---|---|
+| 3 col, 1000k, garam | pehle | 2067 (1448-2687) | 3000 (2916-3085) | 3987 (3159-4816) | 3093 (2433-3753) | 3779 (3013-4546) |
+| 3 col, 1000k, garam | baad | 464 (448-480) | 752 (719-785) | 738 (695-782) | 1304 (1198-1411) | 1082 (1064-1100) |
+| 20 col, 1000k, garam | pehle | 2884 (1910-3859) | 7120 (5154-9086) | 7461 (5252-9670) | 7712 (5513-9911) | 7006 (5697-8315) |
+| 20 col, 1000k, garam | baad | 669 (645-694) | 1364 (1265-1463) | 1692 (1331-2054) | 2826 (2779-2874) | 1418 (1417-1420) |
+
+**Pehle wale do round (dono battery par), base 7373766; tab ka code aakhri jaisa hi tha:**
+
+| table | | count | sum | filter | poori row | group by |
+|---|---|---|---|---|---|---|
+| 3 col, 25k, garam | pehle | 1392 (1166-1698) | 2599 (2467-3344) | 3124 (2374-3582) | 3115 (2407-3853) | 3661 (3111-4125) |
+| 3 col, 25k, garam | baad | 446 (384-524) | 719 (621-866) | 754 (658-877) | 931 (894-1359) | 948 (817-1154) |
+| 3 col, 200k, garam | pehle | 1199 (1010-1248) | 2623 (2466-2760) | 2640 (2230-2660) | 2486 (2282-2589) | 3206 (2949-3222) |
+| 3 col, 200k, garam | baad | 272 (251-284) | 552 (514-559) | 640 (553-704) | 942 (793-1084) | 898 (749-976) |
+| 20 col, 200k, garam | pehle | 1858 (1847-1870) | 6072 (6043-6102) | 6221 (5759-6683) | 6396 (6177-6615) | 6823 (6591-7055) |
+| 20 col, 200k, garam | baad | 653 (648-658) | 1403 (1381-1425) | 1585 (1508-1662) | 3220 (2886-3555) | 1626 (1624-1628) |
+| 3 col, 1000k, garam | pehle | 1389 (1357-1422) | 2897 (2895-2900) | 2852 (2818-2886) | 2912 (2849-2976) | 3779 (3693-3865) |
+| 3 col, 1000k, garam | baad | 482 (465-500) | 740 (727-754) | 795 (771-820) | 1054 (1048-1060) | 943 (938-949) |
+| 20 col, 1000k, garam | pehle | 1806 (1763-1849) | 6047 (6017-6077) | 6113 (6109-6117) | 6535 (6410-6660) | 6666 (6642-6690) |
+| 20 col, 1000k, garam | baad | 795 (787-804) | 1453 (1404-1503) | 1571 (1571-1572) | 3257 (3219-3295) | 1754 (1690-1819) |
+| 3 col, 1000k, thanda | pehle | 1484 (1435-1534) | 2895 (2878-2912) | 2881 (2786-2976) | 2856 (2831-2881) | 3501 (3357-3645) |
+| 3 col, 1000k, thanda | baad | 519 (496-543) | 813 (806-821) | 822 (795-849) | 1124 (1107-1141) | 1033 (1030-1037) |
+| 20 col, 1000k, thanda | pehle | 1930 (1928-1932) | 6204 (6144-6265) | 6575 (6336-6814) | 6501 (6463-6539) | 7594 (7546-7642) |
+| 20 col, 1000k, thanda | baad | 1043 (1038-1048) | 1624 (1557-1692) | 1656 (1624-1688) | 3485 (3445-3525) | 1860 (1829-1891) |
+
+| 2-4 runs (battery aur charger) | pehle | baad |
+|---|---|---|
+| `bench_aggregate` group by, 1M | 2717 ms (2662-2771) | 1083 ms (1070-1096) |
+| top-10 | 2680 ms (2674-2686) | 1660 ms (1654-1667) |
+| poora sort | 5397 ms (5285-5509) | 4429 ms (4389-4469) |
+| `bench_scan` poora scan, 200k | 598 ms (514-721) | 231 ms (183-413) |
+
+`get_row` p50 / p99 (µs, 1M x 3 columns, battery): 23.7 / 88.9 -> 19.1 / 73.2.
+
+**Chhoti queries (`bench_scan`, 200k rows, charger par, 6 baari-baari jode, kram har baar ulta; laptop garam hokar dheema hua, isliye jode
+dekho):** `limit 10` 223 (198-238) -> 205 (143-211) µs, `filter + limit 10` 556 (350-608) -> 333 (217-341) µs, poora scan 849 (493-1042) ->
+353 (182-380) ms. Har jode mein baad wala tez ya barabar.
+
+**Options (charger par, 200k rows).** "Akela" = sirf ye option on (base jaisi binary par, pehli line). "Iske bina" = saare rakhe hue options, bas ye band:
+jitna zyada, utna option ka hissa.
+
+| option | akela: sum, 3 col | akela: sum, 20 col | iske bina: sum, 3 col | iske bina: sum, 20 col | sabse bada farq (iske bina) | faisla |
+|---|---|---|---|---|---|---|
+| (kuch nahi / sab) | 2636 (2112-11766) | 5939 (5607-5994) | 511 (494-561) | 1182 (1156-1197) | - | - |
+| C1 projection | 1604 (1483-1985) | 2610 (2573-2618) | 768 (749-958) | 2404 (2379-2433) | sum(v), 20 col, 200k: +103% | rakha |
+| C2 text theek size + values move | 1694 (1577-2024) | 4476 (4036-4485) | 505 (497-557) | 1193 (1187-1216) | full fetch, 3 col, 200k: +69% | rakha |
+| C2 zero-copy key / value | 1965 (1826-2065) | 5248 (5231-5268) | 879 (854-919) | 1573 (1554-1586) | count, 3 col, 200k: +152% | rakha |
+| C2 key hi mat banao | 2272 (2011-2501) | 5901 (5514-5963) | 673 (659-768) | 1377 (1342-1397) | count, 3 col, 200k: +60% | rakha |
+| C2 aggregate ke tay column + key buffer | 2477 (1996-2620) | 5914 (5427-5917) | 734 (720-805) | 1430 (1419-1475) | group by v, 3 col, 200k: +70% | rakha |
+| C2 row buffer dobara (C1 ke saath) | 1716 (1491-1991) | 2720 (2593-2737) | 601 (592-1549) | 1331 (1292-1381) | filter v==3, 3 col, 200k: +22% | rakha |
+| C3 memtable batches | 2441 (2104-2606) | 5889 (5591-6003) | 510 (497-563) | 1173 (1172-1224) | count, 3 col, 25k: +109% | rakha |
+| C4 MVCC fast path | 2660 (2008-3182) | 6178 (5438-6191) | 949 (845-963) | 1580 (1574-1591) | count, 3 col, 200k: +150% | rakha |
+| C4 merge: ek hi source | 2510 (2067-2706) | 5624 (5466-5974) | 566 (563-3528) | 1261 (1238-1267) | count, 3 col, 200k: +28% | rakha |
+| C5 readahead | 2513 (2097-2601) | 5222 (5172-5231) | 529 (499-553) | 1506 (1504-1513) | count, 20 col, 200k: +59% | rakha |
+| C3 executor mein 1024-row batches (sabke upar) | - | - | 794 (614-3848) | 1387 (1352-1440) | count, 3 col: 0%; sum(v), 3 col: +55% | **hataya** |
+| `memchr` (sabke upar) | - | - | 581 (473-2839) | 1161 (1152-1211) | filter v==3, 3 col: -9%; sum(v), 3 col: +14% | **hataya** |
+
+Aakhri column mein "sab on" se farq; hataye gaye options ke liye sabse achha aur sabse bura.
+
+**Lakshya < 500 ns/row:** sirf `count` par mila (3 columns). `sum` 3 columns par 500 ke aas-paas; poori row, filter, group by aur 20 columns par nahi
+mila. Bacha hua kharcha storage + MVCC + Txn (~430 ns/row) aur har maange hue text ka allocation hai; isse neeche jaane ke liye shayad columnar layout chahiye (naapa nahi).
