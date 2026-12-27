@@ -913,6 +913,9 @@ fn process_of(source: &str) -> &str {
 }
 
 #[cfg(test)]
+mod receive_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
