@@ -31555,3 +31555,11 @@ Mutation checks 19, sab pakde gaye (do pehli baar bache, unke test jode). Usse p
 ## HNSW snapshot search (decision 0064)
 cargo test --workspace 1 poora run: passed=777 failed=0 ignored=8. fmt, clippy aur doc -D warnings saaf. Mutation checks 13, sab pakde gaye.
 Main (HNSW fix) merge karne ke baad 1 poora run: passed=799 failed=0 ignored=8; fmt, clippy, doc saaf.
+
+## Day 68 (chunked snapshot, decision 0060)
+cargo test --workspace 3 poore run, ek ke baad ek (main merge ke baad): har run passed=842 failed=0 ignored=8. fmt, clippy aur doc -D warnings saaf (doc
+pehle private links par fail hua; uske baad sirf comments badle). Mutation checks 31, sab pakde gaye (9 pehli baar bache, unke test jode). Usse pehle ke fail:
+- `lagging_follower_gets_a_snapshot`: asli bug. Band peer par har koshish log purge ko taalti thi; theek kiya, test joda.
+- `searches_and_writes_during_a_retrain...`: Day 64 ke test ki galti, main par pehle hi theek.
+- `concurrent_read_modify_write_loses_no_updates`: ek baar cluster ka leader chala gaya. Akele 60/60 paas (load ke saath bhi), purana code bhi 60/60:
+  wajah pakki nahi mili. Test beech ke election ko sehta nahi.
