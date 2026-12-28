@@ -31619,3 +31619,9 @@ fmt, clippy, doc -D warnings saaf. 1 poora run: passed=882 failed=1 ignored=8. F
 
 fmt, clippy, doc -D warnings saaf. 1 poora run: passed=885 failed=0 ignored=8. Mutation: badli list par purana plan likhna -> naya
 test `a_planned_insert_does_not_erase_its_peers_link` pakadta hai (clusters wale recall test se nahi pakda gaya tha).
+
+## Raft: hataayi gayi write "anjaan", shutdown database chhootne tak ruke
+
+fmt, clippy, doc -D warnings saaf. 1 poora run (user ki marzi se 3 ki jagah 1): passed=886 failed=0 ignored=8. Pehle raft cluster
+tests 12/12 aur server cluster tests 6/6 lagataar paas. Naya test `a_write_discarded_by_a_new_leader_is_unknown_not_refused`
+(purane mapping par fail). Chaos test aur HNSW parallel build flake ki wajah abhi pakki nahi.
