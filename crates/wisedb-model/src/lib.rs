@@ -6,6 +6,7 @@
 pub mod ann;
 mod ann_file;
 mod ann_search;
+pub mod auto_index;
 pub mod catalog;
 mod checkpoint;
 pub mod datum;
@@ -33,6 +34,7 @@ pub mod vamana;
 pub mod vector;
 
 pub use ann::{ConflictRow, ModelCommitHandle, ModelDb, ModelTxn};
+pub use auto_index::{ann_name, auto_ann_settings};
 pub use catalog::Catalog;
 pub use checkpoint::meta_storage_key;
 pub use datum::Datum;

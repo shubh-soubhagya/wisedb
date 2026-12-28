@@ -154,13 +154,14 @@ fn explain_output_is_stable() {
     let QueryResult::Rows { cols, rows } = env.auto(&format!("kw_explain {q}")) else {
         panic!("rows chahiye");
     };
-    assert_eq!(cols, ["plan", "estimated_rows", "actual_rows"]);
+    assert_eq!(cols, ["plan", "estimated_rows", "actual_rows", "index"]);
     assert_eq!(
         rows,
         vec![vec![
             Datum::Text("IndexScan(kind)".into()),
             Datum::Int(20),
-            Datum::Int(20)
+            Datum::Int(20),
+            Datum::Null
         ]]
     );
     assert_eq!(

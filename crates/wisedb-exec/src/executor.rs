@@ -12,11 +12,11 @@ use std::sync::Arc;
 use serde_json::Value;
 use wisedb_lang::{Expr, IndexKind, KeySpec, Op, OrderKey, PathAssign, Projection, ReadCheck};
 use wisedb_model::{
-    default_nlist, prefilter_threshold, prefilter_threshold_disk, prefilter_threshold_ivf,
-    CheckedOptions, ColType, ColumnDef, ConflictMode, DataModel, Datum, Filter, FilterEstimate,
-    HnswSettings, HybridOptions, HybridResult, HybridStrategy, IndexDef, IvfSettings, JsonPath,
-    MergeKind, Metric, ModelDb, ModelTxn, PathSeg, Spare, TableSchema, VectorColDef,
-    DEFAULT_NPROBE, LIST_KEY_US, MAX_JSON_DEPTH, SCAN_ROW_US,
+    ann_name, auto_ann_settings, default_nlist, prefilter_threshold, prefilter_threshold_disk,
+    prefilter_threshold_ivf, CheckedOptions, ColType, ColumnDef, ConflictMode, DataModel, Datum,
+    Filter, FilterEstimate, HnswSettings, HybridOptions, HybridResult, HybridStrategy, IndexDef,
+    IvfSettings, JsonPath, MergeKind, Metric, ModelDb, ModelTxn, PathSeg, Spare, TableSchema,
+    VectorColDef, DEFAULT_NPROBE, LIST_KEY_US, MAX_JSON_DEPTH, SCAN_ROW_US,
 };
 use wisedb_storage::{Component, MemoryAccountant, MemoryUsage, Reservation, Ts, WorkMem};
 
@@ -650,8 +650,25 @@ impl Executor {
                 match kind {
                     // Index ka naam = column ka naam.
                     IndexKind::Secondary => {
-                        self.table(txn, &table)?;
-                        txn.create_index(&table, &col, &col)?;
+                        let schema = self.table(txn, &table)?;
+                        let vector = schema
+                            .vector_cols
+                            .iter()
+                            .find(|v| schema.columns[v.col].name == col);
+                        match vector {
+                            // Day 66: vector column par bina type ke index = khud chuno.
+                            Some(v) => {
+                                let rows = txn.count_rows(&schema)? as u64;
+                                let usage = self.memory_usage();
+                                let free = (usage.budget > 0)
+                                    .then(|| usage.budget.saturating_sub(usage.total()) as u64);
+                                let settings = auto_ann_settings(rows, usize::from(v.dim), free);
+                                txn.enable_ann(&table, &col, settings)?;
+                            }
+                            None => {
+                                txn.create_index(&table, &col, &col)?;
+                            }
+                        }
                     }
                     // Composite / desc / unique: naam columns (aur disha) se banta hai, jaise "unique:a,b-".
                     IndexKind::Ordered {
@@ -1669,6 +1686,8 @@ impl Executor {
 
     // ---- EXPLAIN (Day 56): statement chalao (sirf read), plan, andaazan rows (stats hon to) aur asli rows batao.
     fn explain(&self, txn: &ModelTxn, op: Op, work: &mut WorkMem) -> Result<QueryResult> {
+        // Day 66: nearest kis vector index se chala.
+        let mut index = Datum::Null;
         let (plan, estimate, actual) = match op {
             Op::Fetch {
                 table,
@@ -1715,6 +1734,27 @@ impl Executor {
                     }
                     _ => "Nearest".into(),
                 };
+                let vc = schema
+                    .vector_cols
+                    .iter()
+                    .find(|v| schema.columns[v.col].name == col);
+                if let Some(vc) = vc {
+                    let mut text = ann_name(vc.hnsw.as_ref()).to_string();
+                    if let Some(h) = vc.hnsw {
+                        // Recall target ho to wahi andaazan recall hai; bina target ke dawa nahi karte.
+                        if let Some(r) = h.recall {
+                            text.push_str(&format!(" target_recall={r}%"));
+                        }
+                        match h.ivf {
+                            Some(ivf) => text.push_str(&format!(
+                                " nprobe={}",
+                                ivf.nprobe.unwrap_or(DEFAULT_NPROBE)
+                            )),
+                            None => text.push_str(&format!(" ef={}", h.ef.unwrap_or(DEFAULT_EF))),
+                        }
+                    }
+                    index = Datum::Text(text);
+                }
                 let n = match out {
                     QueryResult::Scored { rows, .. } => rows.len(),
                     _ => 0,
@@ -1733,11 +1773,17 @@ impl Executor {
         };
         let int = |n: usize| Datum::Int(i64::try_from(n).unwrap_or(i64::MAX));
         Ok(QueryResult::Rows {
-            cols: vec!["plan".into(), "estimated_rows".into(), "actual_rows".into()],
+            cols: vec![
+                "plan".into(),
+                "estimated_rows".into(),
+                "actual_rows".into(),
+                "index".into(),
+            ],
             rows: vec![vec![
                 Datum::Text(plan),
                 estimate.map_or(Datum::Null, |e| int(e.round() as usize)),
                 int(actual),
+                index,
             ]],
         })
     }

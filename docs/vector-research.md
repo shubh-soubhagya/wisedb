@@ -932,3 +932,17 @@ Vamana barabar `ef` par sabse ooncha recall; NSG jaisa sabse sasta build. Farq i
 Aadhi RAM, ~26% zyada waqt, recall lagbhag wahi.
 
 **Naapa nahi:** 10M+, SATA, tez NVMe, 768d / 1536d, database ke andar DiskANN ki raftaar, merge ke dauran latency.
+
+## Day 66: kaunsa index kab
+
+Naye benchmark nahi chale; ye Day 58-65 ke upar ke numbers ka saar hai. Auto-select ka niyam: decision 0066.
+
+| Haalat | Best (naape hue mein se) | Kis naap se |
+|---|---|---|
+| RAM mein aaye (default) | HNSW + sq8, rerank x4 | Day 62: SIFT1M, DBpedia 100k; Day 64 DB ke andar SIFT 50k |
+| RAM se bada / budget tang | DiskANN | Day 65: SIFT1M (1536d naapa nahi) |
+| Baar-baar bulk build, RAM kaafi | IVF-Flat (build 33 s vs 177 s, QPS HNSW se kam) | Day 64: SIFT1M |
+| Tenant / category filter | HNSW partition column par | Day 63: SIFT, DBpedia, GloVe subsets |
+| Exact jawab chahiye | index nahi (flat) | Day 64: SIFT1M 9 QPS, chhoti table ke liye |
+
+IVF-PQ bana nahi, isliye table mein nahi. Flat aur HNSW ka row-count crossover naapa nahi.
