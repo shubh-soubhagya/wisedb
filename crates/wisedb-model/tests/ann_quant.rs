@@ -454,8 +454,8 @@ fn drift_retrains(kind: Quantization) {
         "{kind:?}: retrain chahiye tha"
     );
     let before = recall(&db, &s, moved, 80);
-    // Drift ka hisaab file mein bhi: restart ke baad retrain phir bhi due hai.
-    db.set_ann_checkpoint_hook(None);
+    // Drift ka hisaab file mein bhi: restart ke baad retrain phir bhi due hai. Hook laga hi rehta hai (checkpoint
+    // par asar nahi): hatate hi background upkeep ka chalta retrain swap ho jaata.
     assert!(db.checkpoint_ann(index_id(&s)).unwrap());
     drop(db);
     let db = open(dir.path());
