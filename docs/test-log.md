@@ -31609,3 +31609,8 @@ fmt, clippy, doc -D warnings saaf. Run 1: passed=878 failed=1; run 2: passed=879
   deri daal kar pehle fail, ab paas.
 - Run 3 `hnsw::build::tests::parallel_build_of_ordered_clusters_is_as_good_as_sequential`: recall 0.9935 vs 1.0 (seema 0.005). **Khula
   flaky:** 8-thread build nondeterministic; in badlavon se juda code nahi. Akele 6/6 paas.
+
+## Day 66 (vector index auto-select, decision 0066)
+
+fmt, clippy, doc -D warnings saaf. 1 poora run: passed=882 failed=1 ignored=8. Fail `aggregate::explain_names_the_chosen_operators`:
+`EXPLAIN` ka naya `index` column test mein nahi tha. Theek karke wo file akeli dobara paas. Mutation check: budget anadekha -> pakda gaya.

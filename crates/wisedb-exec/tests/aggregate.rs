@@ -468,7 +468,7 @@ fn explain_names_the_chosen_operators() {
     assert_eq!(env.plan(count), "CountKeys(SeqScan)");
     assert_eq!(
         env.rows(&format!("kw_explain {count}"))[0][1..],
-        [Int(1), Int(1)]
+        [Int(1), Int(1), Null]
     );
     for (q, plan) in [
         ("kw_get f_sum(amt) kw_from s", "Aggregate(SeqScan)"),
