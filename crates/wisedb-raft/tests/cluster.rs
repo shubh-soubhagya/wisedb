@@ -382,6 +382,10 @@ async fn whole_cluster_restart_keeps_data_and_does_not_double_apply() {
     c.wait_rows("kw_get id kw_from t;", 30).await;
     assert!(c.write(&insert(30, 40)).await.error.is_none());
     c.wait_rows("kw_get id kw_from t;", 40).await;
+    // Sirf ginti nahi: dobara bani state teenon par bilkul wahi (WAL band ho to ye Raft log se bani hai).
+    let a = c.read(1, "kw_get kw_all kw_from t;");
+    assert_eq!(a, c.read(2, "kw_get kw_all kw_from t;"));
+    assert_eq!(a, c.read(3, "kw_get kw_all kw_from t;"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
