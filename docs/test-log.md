@@ -31614,3 +31614,8 @@ fmt, clippy, doc -D warnings saaf. Run 1: passed=878 failed=1; run 2: passed=879
 
 fmt, clippy, doc -D warnings saaf. 1 poora run: passed=882 failed=1 ignored=8. Fail `aggregate::explain_names_the_chosen_operators`:
 `EXPLAIN` ka naya `index` column test mein nahi tha. Theek karke wo file akeli dobara paas. Mutation check: budget anadekha -> pakda gaya.
+
+## Phase P, Kaam D (parallel insert plan, decision 0067)
+
+fmt, clippy, doc -D warnings saaf. 1 poora run: passed=885 failed=0 ignored=8. Mutation: badli list par purana plan likhna -> naya
+test `a_planned_insert_does_not_erase_its_peers_link` pakadta hai (clusters wale recall test se nahi pakda gaya tha).
