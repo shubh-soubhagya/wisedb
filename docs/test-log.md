@@ -31601,3 +31601,11 @@ Do flaky test (storage lib dobara chala kar; dono mein delay wala raasta chalta 
 - `crash_at_any_step_of_the_install_reopens_as_all_old_or_all_new` (Day 68): ek baar, kadam 4 (`AfterCurrent`) ke baad reopen par `l/`
   family ki kuch keys purani, baaki nayi. Ye asli bug nikla aur theek ho gaya (upar "Snapshot install").
 
+
+## Snapshot fix + pre-vote + Kaam A/E, main par 3 poore run
+
+fmt, clippy, doc -D warnings saaf. Run 1: passed=878 failed=1; run 2: passed=879 failed=0; run 3: passed=878 failed=1 (ignored=8).
+- Run 1 `ann_quant::drift_retrains_the_codec`: test ki race (hook hatate hi background upkeep ka retrain swap ho jaata). Theek; 5 s
+  deri daal kar pehle fail, ab paas.
+- Run 3 `hnsw::build::tests::parallel_build_of_ordered_clusters_is_as_good_as_sequential`: recall 0.9935 vs 1.0 (seema 0.005). **Khula
+  flaky:** 8-thread build nondeterministic; in badlavon se juda code nahi. Akele 6/6 paas.
