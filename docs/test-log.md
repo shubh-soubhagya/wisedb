@@ -31631,3 +31631,7 @@ tests 12/12 aur server cluster tests 6/6 lagataar paas. Naya test `a_write_disca
 Storage + raft + server: passed=378 failed=0. `WISEDB_TEST_NOWAL=1` ke saath raft cluster tests (chaos samet) 8/8 paas.
 Pehli run mein ek bug mila: node log store ka apna handle pakde tha, `shutdown` usi ke intezaar mein atak jaata (ab weak handle).
 **Baaki:** benchmark (cluster writes/s, fsync per write), purge/apply ke beech crash injection, 3 node par md5 barabari.
+
+Main par: fmt, clippy, doc saaf; 1 poora run passed=894 failed=0 ignored=8; raft cluster 10/10; storage 3 baar mein se 2 paas.
+Teesre mein `wal_size_limit_forces_a_flush_in_both_sync_paths`: test ki race (`flush` ke baad purani WAL mitti hai, list aur
+`metadata` ke beech gayab). Test theek, 20/20 paas. User ki marzi se 3 poore run ki jagah ye.

@@ -1017,7 +1017,8 @@ fn wal_size_limit_forces_a_flush_in_both_sync_paths() {
         // ~70 bytes per record * 100 = ~7000 bytes -> 3 baar seema paar.
         assert!(m.checkpoint_rotations >= 3, "{sync_mode:?}: {m}");
         for wal in files(dir.path(), "wal") {
-            assert!(fs::metadata(wal).unwrap().len() < 2100);
+            // `flush` purani WAL mitne se pehle lautta hai: list ke baad file gayab ho sakti hai.
+            assert!(fs::metadata(wal).map_or(true, |m| m.len() < 2100));
         }
         assert_eq!(
             db.get(b"wahi-key").unwrap(),
