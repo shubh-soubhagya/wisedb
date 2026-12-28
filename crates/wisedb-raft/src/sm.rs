@@ -3,6 +3,12 @@
 //! "Ye entry apply ho chuki" ka marker (`applied` meta key) **usi transaction mein** likha jaata hai jisme entry ka
 //! asar hota hai (`Executor::execute_atomic`). Isse crash ke baad na entry do baar chalti hai, na adhi: ya dono
 //! hue, ya koi nahi.
+//!
+//! # WAL ke bina (Day 69, decision 0068)
+//! Engine `wal_disabled` ho to Raft log hi WAL hai: restart par disk ka marker aakhri flush tak peeche hota hai aur
+//! openraft wahan se entries dobara apply karta hai. Do niyam: (1) log purge sirf flush ho chuke marker tak
+//! (`build_snapshot` pehle flush karta hai); (2) compaction ki expiry seema bhi flush ho chuke marker ki ghadi tak, warna
+//! dobara apply hoti purani entry ko wo row na milti jo pehli baar mili thi.
 
 use std::io;
 use std::sync::Arc;
@@ -241,9 +247,21 @@ impl RaftSnapshotBuilder<TypeConfig> for StateMachine {
 
     // openraft is nateeje ka sirf meta dekhta hai ("yahan tak ka log ab purge ho sakta hai"). State machine khud disk par
     // hai, isliye data banane ka koi kaam nahi: wo tabhi banta hai jab kisi peer ko chahiye.
+    //
+    // Meta wala marker pehle padhte hain, **phir** `sync`: WAL ke bina `sync` = flush, to lautaya hua index hamesha
+    // SSTables mein hota hai (purge usse aage nahi jaata).
     async fn build_snapshot(&mut self) -> Result<SnapshotOf<TypeConfig, SnapshotData>, io::Error> {
         let exec = Arc::clone(&self.exec);
-        let meta = blocking(move || Ok(read_applied(&exec)?.into_meta())).await?;
+        let meta = blocking(move || {
+            let applied = read_applied(&exec)?;
+            let engine = exec.db().manager().engine();
+            if engine.inner().wal_disabled() {
+                engine.inner().sync().map_err(io_err)?;
+                engine.set_expiry_ceiling(applied.now);
+            }
+            Ok(applied.into_meta())
+        })
+        .await?;
         self.snaps
             .note_built(meta.last_log_id.as_ref().map_or(0, |l| l.index));
         Ok(SnapshotOf::<TypeConfig, SnapshotData> {
@@ -325,20 +343,28 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
                 .entries
                 .fetch_add(work.len() as u64, std::sync::atomic::Ordering::Relaxed);
             let results = blocking(move || {
+                let no_wal = exec.db().manager().engine().inner().wal_disabled();
                 let mut out = Vec::with_capacity(work.len());
                 for (applied, cmd) in work {
                     out.push(Self::apply_one(&exec, &applied, cmd)?);
                     // Entry commit ho chuki: ab compaction is waqt tak ka expired data hata sakta hai.
-                    exec.db().manager().engine().set_expiry_ceiling(applied.now);
+                    // WAL ke bina abhi nahi: ye marker disk par nahi (dekho upar, niyam 2).
+                    if !no_wal {
+                        exec.db().manager().engine().set_expiry_ceiling(applied.now);
+                    }
                 }
                 // Poore batch ke baad ek hi sync: `SyncMode::OsDecides` engine par ye batch ki durability hai (EveryWrite par
                 // pehle se durable, ye sasta no-op). Jawab (ack) isi ke baad jaate hain.
-                exec.db()
-                    .manager()
-                    .engine()
-                    .inner()
-                    .sync()
-                    .map_err(io_err)?;
+                // WAL ke bina yahan kuch nahi: entries majority ke Raft log mein pehle se durable hain, aur `sync` = flush
+                // har batch par bahut mehnga hota.
+                if !no_wal {
+                    exec.db()
+                        .manager()
+                        .engine()
+                        .inner()
+                        .sync()
+                        .map_err(io_err)?;
+                }
                 Ok(out)
             })
             .await?;

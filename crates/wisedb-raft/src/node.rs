@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use openraft::async_runtime::watch::WatchReceiver;
@@ -12,11 +12,12 @@ use openraft::{BasicNode, Config, Raft, SnapshotPolicy};
 use tokio::sync::mpsc;
 use wisedb_exec::Executor;
 use wisedb_lang::Op;
+use wisedb_storage::Db;
 
 use crate::network::{handle_rpc, Network, Transport};
 use crate::sm::StateMachine;
 use crate::snapshot::{SnapshotStats, Snapshots};
-use crate::store::LogStore;
+use crate::store::{LogStats, LogStore};
 use crate::types::{Command, CommandResult, TypeConfig};
 
 /// Node ke timing / snapshot options (milliseconds).
@@ -110,6 +111,10 @@ pub struct NodeStatus {
 pub struct RaftNode {
     // Apply batch ginti (state machine ke saath saanjha).
     apply_stats: Arc<crate::sm::ApplyStats>,
+    // Raft log: group commit ki ginti, aur fsync ginti ke liye engine ka **weak** handle (pakka handle rakhte to
+    // `shutdown` khud hi ke intezaar mein atak jaata).
+    log_stats: Arc<LogStats>,
+    log_db: Weak<Db>,
     // Ek waqt par ek membership badlaav (do admin ek saath chalayein to doosra intezaar kare).
     membership_lock: tokio::sync::Mutex<()>,
     id: u64,
@@ -157,6 +162,8 @@ impl RaftNode {
                 .tracked(alive);
         let apply_stats = sm.stats();
         let network = Network::new(transport, Arc::clone(&snaps));
+        let log_stats = log.stats();
+        let log_db = log.weak_db();
         let raft = Raft::new(id, Arc::new(config), network, log, sm)
             .await
             .map_err(|e| e.to_string())?;
@@ -175,6 +182,8 @@ impl RaftNode {
         snaps.spawn_reaper();
         Ok(Arc::new(Self {
             apply_stats,
+            log_stats,
+            log_db,
             membership_lock: tokio::sync::Mutex::new(()),
             id,
             exec,
@@ -283,6 +292,17 @@ impl RaftNode {
     /// `(batches, entries)`: state machine ne ab tak kitne apply batch chalaye aur kul kitni entries apply kin.
     pub fn apply_stats(&self) -> (u64, u64) {
         self.apply_stats.snapshot()
+    }
+
+    /// `(entries, append calls, fsyncs)`: Raft log ka group commit. `entries / fsyncs` = proposals per fsync (fsyncs mein
+    /// vote / purge wale bhi gine jaate hain).
+    pub fn log_stats(&self) -> (u64, u64, u64) {
+        let (entries, appends) = self.log_stats.snapshot();
+        let syncs = self
+            .log_db
+            .upgrade()
+            .map_or(0, |db| db.metrics().group_syncs);
+        (entries, appends, syncs)
     }
 
     /// Snapshot bhejne / lene ki ginti (is process mein ab tak).

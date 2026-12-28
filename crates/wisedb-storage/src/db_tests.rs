@@ -1847,3 +1847,132 @@ fn plain_writes_to_one_key_keep_wal_order() {
     assert!(last.is_some());
     assert_eq!(open(&dir, options).get(b"k").unwrap(), last);
 }
+
+// ---- Day 69: WAL band (`wal_disabled`) ----
+
+fn no_wal(memtable_size_limit: usize) -> DbOptions {
+    DbOptions {
+        wal_disabled: true,
+        // Waqt / size wale checkpoint test ke beech mein na aayein.
+        max_wal_age_secs: 0,
+        ..opts(memtable_size_limit)
+    }
+}
+
+fn wal_file_bytes(dir: &Path) -> u64 {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "wal"))
+        .map(|p| fs::metadata(p).unwrap().len())
+        .sum()
+}
+
+// Contract: WAL mein kuch nahi jaata; `sync` tak ka data bachta hai, uske baad ka (bina flush band / crash) nahi.
+#[test]
+fn without_a_wal_only_synced_writes_survive_a_reopen() {
+    for sync_mode in [SyncMode::OsDecides, SyncMode::EveryWrite] {
+        let dir = tempdir().unwrap();
+        let options = DbOptions {
+            sync_mode,
+            ..no_wal(1 << 20)
+        };
+        assert!(!Db::needs_external_log(dir.path()));
+        {
+            let db = Db::open_with_options(dir.path(), options).unwrap();
+            db.put(b("a"), b("1")).unwrap();
+            db.sync().unwrap();
+            db.put(b("b"), b("2")).unwrap();
+            // Ticket turant durable maana jaata hai: intezaar karne ko kuch nahi.
+            let mut batch = WriteBatch::new();
+            batch.put(b("c"), b("3"));
+            let ticket = db.write_batch_deferred(batch).unwrap();
+            db.wait_durable(ticket).unwrap();
+            assert_eq!(db.durable_ticket(), u64::MAX);
+            assert_eq!(db.get(b"c").unwrap(), Some(b("3")));
+            assert_eq!(wal_file_bytes(dir.path()), 0);
+        }
+        assert!(Db::needs_external_log(dir.path()));
+        let db = Db::open_with_options(dir.path(), options).unwrap();
+        assert_eq!(db.get(b"a").unwrap(), Some(b("1")));
+        assert_eq!(db.get(b"b").unwrap(), None);
+        assert_eq!(db.get(b"c").unwrap(), None);
+    }
+}
+
+// Do families: ek bhar jaaye to dono saath flush hoti hain, aur reopen par bacha data writes ka poora prefix hota hai:
+// kisi batch ka aadha hissa (ek family) akela nahi.
+#[test]
+fn without_a_wal_all_families_are_cut_together() {
+    let dir = tempdir().unwrap();
+    let options = no_wal(2048);
+    let pair = |i: u32| {
+        let mut batch = WriteBatch::new();
+        // "big/" wali family jaldi bharti hai, default wali kabhi akele nahi bharti.
+        batch.put(b(&format!("big/{i:04}")), Bytes::from(vec![7u8; 100]));
+        batch.put(b(&format!("m{i:04}")), b("x"));
+        batch
+    };
+    {
+        let db = Db::open_with_options(dir.path(), options).unwrap();
+        db.declare_family(&[b"big/".to_vec()], crate::CompactionStrategy::Leveled)
+            .unwrap()
+            .unwrap();
+        for i in 0..200 {
+            db.write_batch(pair(i)).unwrap();
+        }
+    }
+    let db = Db::open_with_options(dir.path(), options).unwrap();
+    let mut kept = 0;
+    for i in 0..200 {
+        let big = db.get(format!("big/{i:04}").as_bytes()).unwrap().is_some();
+        let small = db.get(format!("m{i:04}").as_bytes()).unwrap().is_some();
+        assert_eq!(big, small, "batch {i} aadha bacha");
+        if big {
+            assert_eq!(kept, i, "beech mein ched");
+            kept += 1;
+        }
+    }
+    assert!(kept > 0, "koi flush hua hi nahi: test ne kuch nahi jaancha");
+}
+
+// WAL wale Db mein adhoore aakhri record ke saath crash, phir WAL band karke kholo: poore records flush ho kar bachte
+// hain, adhoora nahi; aur wapas WAL chalu karne par bhi wahi.
+#[test]
+fn switching_the_wal_off_and_on_keeps_recovered_data_and_drops_the_torn_tail() {
+    let dir = tempdir().unwrap();
+    {
+        let db = Db::open_with_options(dir.path(), opts(1 << 20)).unwrap();
+        db.put(b("a"), b("1")).unwrap();
+        db.put(b("b"), b("2")).unwrap();
+    }
+    let wal = fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|x| x == "wal") && fs::metadata(p).unwrap().len() > 0)
+        .unwrap();
+    let len = fs::metadata(&wal).unwrap().len();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&wal)
+        .unwrap()
+        .set_len(len - 1)
+        .unwrap();
+    {
+        let db = Db::open_with_options(dir.path(), no_wal(1 << 20)).unwrap();
+        assert_eq!(db.get(b"a").unwrap(), Some(b("1")));
+        assert_eq!(db.get(b"b").unwrap(), None);
+    }
+    let db = Db::open_with_options(dir.path(), opts(1 << 20)).unwrap();
+    assert_eq!(db.get(b"a").unwrap(), Some(b("1")));
+    db.put(b("c"), b("3")).unwrap();
+    drop(db);
+    let db = Db::open_with_options(dir.path(), opts(1 << 20)).unwrap();
+    assert_eq!(db.get(b"c").unwrap(), Some(b("3")));
+}
+
+#[test]
+fn the_wal_cannot_be_disabled_from_a_config_file() {
+    assert!(!DbOptions::default().wal_disabled);
+    assert!(DbOptions::from_toml_str("wal_disabled = true").is_err());
+}

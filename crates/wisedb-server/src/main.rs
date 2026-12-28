@@ -26,7 +26,7 @@ use wisedb_server::{
 use wisedb_storage::{Db, Durability, MemoryAccountant, MvccDb, SyncMode};
 use wisedb_txn::TxnManager;
 
-const USAGE: &str = "use: wisedb-server --data <dir> [--addr 127.0.0.1:7878] [--lang <file.lang.toml>] [--id N --peer-addr host:port (--peers 1=peer#client,2=peer#client,... | --join <leader-peer-addr>)] [--peer-tls-cert <pem> --peer-tls-key <pem> --peer-tls-ca <pem>] [--apply-sync batch|every] [--durability strict|periodic] [--session-idle-secs 300] [--txn-max-secs 300] [--auth-token-file <file>] [--admin-token-file <file>] [--insecure] [--tls-cert <pem> --tls-key <pem>] [--request-timeout-secs 30] [--max-result-rows 100000] [--max-inflight cores*4] [--max-inflight-reads N] [--max-inflight-writes N] [--max-queued inflight*4] [--queue-timeout-ms 50] [--max-prepared 256] [--drain-secs 10] [--ann-max-delta 1000] [--memory-budget <RAM ka 50%>] [--work-mem 64M] [--max-txn-bytes 64M] [--lock-wait-ms 5000]";
+const USAGE: &str = "use: wisedb-server --data <dir> [--addr 127.0.0.1:7878] [--lang <file.lang.toml>] [--id N --peer-addr host:port (--peers 1=peer#client,2=peer#client,... | --join <leader-peer-addr>)] [--peer-tls-cert <pem> --peer-tls-key <pem> --peer-tls-ca <pem>] [--apply-sync none|batch|every] [--durability strict|periodic] [--session-idle-secs 300] [--txn-max-secs 300] [--auth-token-file <file>] [--admin-token-file <file>] [--insecure] [--tls-cert <pem> --tls-key <pem>] [--request-timeout-secs 30] [--max-result-rows 100000] [--max-inflight cores*4] [--max-inflight-reads N] [--max-inflight-writes N] [--max-queued inflight*4] [--queue-timeout-ms 50] [--max-prepared 256] [--drain-secs 10] [--ann-max-delta 1000] [--memory-budget <RAM ka 50%>] [--work-mem 64M] [--max-txn-bytes 64M] [--lock-wait-ms 5000]";
 
 // Chhota flag parser (bahari crate ki zaroorat nahi): `--naam value` jodiyan.
 fn arg(args: &[String], name: &str) -> Option<String> {
@@ -196,15 +196,21 @@ fn run() -> Result<(), String> {
         (None, None) if cluster_mode => return Err("cluster mode mein --peer-addr chahiye".into()),
         (None, None) => None,
     };
-    // Cluster mein state-machine engine ka sync: `batch` (default) = har commit par fsync nahi, Raft apply batch ke baad ek
-    // sync (Raft log khud durable hai: crash par marker se wahi entries dobara apply hoti hain). `every` = purana, har commit
-    // par fsync. Cluster ke bina hamesha `every`.
-    let apply_sync = match arg(&args, "--apply-sync").as_deref() {
-        None | Some("batch") => SyncMode::OsDecides,
-        Some("every") => SyncMode::EveryWrite,
+    // Cluster mein state-machine engine ka apna log: `none` (opt-in, Day 69) = WAL band, Raft log hi WAL hai (crash par
+    // aakhri flush ke baad ki entries Raft log se dobara apply). `batch` (default) = WAL, har Raft apply batch ke baad ek sync.
+    // `every` = WAL, har commit par fsync. Cluster ke bina hamesha `every`, aur `none` mana.
+    let (apply_sync, wal_disabled) = match arg(&args, "--apply-sync").as_deref() {
+        Some("none") if !cluster_mode => {
+            return Err(
+                "--apply-sync none sirf cluster mein (Raft log ke bina data kho jaata)".into(),
+            )
+        }
+        Some("none") => (SyncMode::OsDecides, true),
+        None | Some("batch") => (SyncMode::OsDecides, false),
+        Some("every") => (SyncMode::EveryWrite, false),
         Some(other) => {
             return Err(format!(
-                "--apply-sync `{other}`: `batch` ya `every` chahiye"
+                "--apply-sync `{other}`: `none`, `batch` ya `every` chahiye"
             ))
         }
     };
@@ -239,7 +245,16 @@ fn run() -> Result<(), String> {
     } else {
         SyncMode::EveryWrite
     };
-    let options = storage_options(&args, budget_options(budget, mode))?;
+    let mut options = storage_options(&args, budget_options(budget, mode))?;
+    options.wal_disabled = cluster_mode && wal_disabled;
+    // Jo folder WAL ke bina cluster node raha, uska naya data sirf Raft log mein ho sakta hai: akele kholna mana.
+    if !cluster_mode && (Db::needs_external_log(&db_dir) || Db::needs_external_log(data.join("db")))
+    {
+        return Err(format!(
+            "data dir {} cluster node ka hai (WAL band): --id/--peer-addr ke saath chalao",
+            db_dir.display()
+        ));
+    }
     let engine = Db::open_with_options(&db_dir, options)
         .map(MvccDb::new)
         .map_err(|e| format!("data dir {}: {e}", db_dir.display()))?;

@@ -42,6 +42,8 @@
 //! WAL bekaar ginta hai (startup par hata diya jaata hai).
 
 mod checkpoint;
+#[cfg(test)]
+mod nowal_tests;
 
 pub use checkpoint::{
     Checkpoint, CheckpointCut, CheckpointFile, PreparedInstall, StagedCheckpoint,
@@ -84,6 +86,8 @@ use bytes::Bytes;
 
 /// Directory lock file ka naam.
 const LOCK_FILE: &str = "LOCK";
+/// Ye file batati hai ki folder kabhi `wal_disabled` ke saath khula tha (dekho [`Db::needs_external_log`]).
+const NO_WAL_MARKER: &str = "NOWAL";
 /// Condvar ka wait kitni der ka ho. Notification chhoot bhi jaaye to itni der baad khud dekh leta hai.
 const WAIT_SLICE: Duration = Duration::from_millis(200);
 /// Flusher kaam na ho to itni der sota hai (WAL ki umar itni der ki chook se dekhi jaati hai).
@@ -154,6 +158,13 @@ pub struct DbOptions {
     pub commit_delay_us: u64,
     /// `commit_delay_us` tabhi lagta hai jab itne ya zyada records fsync ke intezaar mein hon. Default 4.
     pub commit_siblings: u64,
+    /// Is Db ka apna WAL band (Day 69): writes sirf MemTable mein jaate hain, aur [`Db::sync`] = [`Db::flush`].
+    /// Crash (ya bina flush band karne) par aakhri flush ke baad ka **sab** data jaata hai, isliye sirf tab jab upar koi
+    /// durable log ho jisse use dobara chalaya ja sake (cluster mein Raft log). Har flush saari families ko ek saath
+    /// manifest ke ek edit mein daalta hai, to bacha data hamesha writes ka ek poora prefix hota hai. Config file se set
+    /// nahi hota (decision 0068). Default `false`.
+    #[serde(skip)]
+    pub wal_disabled: bool,
     /// Kul levels, L0 samet (7 = L0..L6). Default 7. Pehle se isse gehra data ho to wo waise hi padha jaata hai.
     pub max_levels: usize,
     /// L1 ka lakshya size (bytes); isse bada ho to compaction data L2 mein bhejti hai. Default 64 MiB.
@@ -172,6 +183,11 @@ pub struct DbOptions {
 impl DbOptions {
     // Stall ki asli seemayein (slowdown, stop): compaction `len > trigger` par hi chalti hai, to brake usse pehle
     // nahi lagna chahiye (stop <= trigger hota to writes hamesha ke liye atak jaate).
+    // Group commit (fsync baantna) sirf `EveryWrite` + WAL chalu ho tab.
+    fn group_commit(&self) -> bool {
+        self.sync_mode == SyncMode::EveryWrite && !self.wal_disabled
+    }
+
     fn stall_limits(&self) -> (usize, usize) {
         let floor = self.l0_compaction_trigger.saturating_add(1);
         let stop = self.l0_stop_trigger.max(floor);
@@ -201,6 +217,7 @@ impl Default for DbOptions {
             async_max_late_ms: 100,
             commit_delay_us: 200,
             commit_siblings: 4,
+            wal_disabled: false,
             max_levels: 7,
             l1_bytes: 64 * 1024 * 1024,
             level_multiplier: 10,
@@ -490,6 +507,9 @@ struct Inner {
     bg_error: Mutex<Option<String>>,
     // Directory ka exclusive lock (drop par chhootta hai).
     _lock: File,
+    // Sirf tests: group flush ko pehli SSTable ke baad "crash" karao.
+    #[cfg(test)]
+    crash_flush: AtomicBool,
     // Sirf tests: flush ke state swap ke TURANT baad flusher ko yahan rok kar race ko deterministic banane ke liye.
     #[cfg(test)]
     after_swap_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -1075,7 +1095,7 @@ impl Inner {
     fn write(&self, record: &WalRecord, durability: Durability) -> Result<()> {
         let seq = self.append(record, durability, false)?;
         // Sirf Strict write fsync ka intezaar karti hai; Async ko background syncer pakka karega.
-        if durability == Durability::Strict && self.options.sync_mode == SyncMode::EveryWrite {
+        if durability == Durability::Strict && self.options.group_commit() {
             self.wait_durable(seq)?;
         }
         Ok(())
@@ -1091,7 +1111,7 @@ impl Inner {
         let mut lap = Lap::start();
         self.slow_down_if_needed(record);
         lap.hit(Spot::SlowCheck);
-        let group_commit = self.options.sync_mode == SyncMode::EveryWrite;
+        let group_commit = self.options.group_commit();
         // Encode + crc `write` lock se PEHLE: is record ke bytes kisi aur par nahi tike, to doosre writers kyun rukein.
         let bytes = if group_commit {
             encode_record(record)?
@@ -1172,7 +1192,7 @@ impl Inner {
             drop(g);
             lap.hit(Spot::GroupHold);
             ws.group_bytes += bytes.len() as u64;
-        } else {
+        } else if !self.options.wal_disabled {
             ws.wal.append(record)?;
         }
         ws.next_seq = seq;
@@ -1386,6 +1406,10 @@ impl Inner {
 
     // Abhi tak ke saare records disk par pakke karo (caller `write` lock pakde hai, to naye records nahi aa rahe).
     fn drain(&self, ws: &mut WriteState) -> Result<()> {
+        // WAL band: disk par pakka karne ko kuch nahi (durability sirf flush se).
+        if self.options.wal_disabled {
+            return Ok(());
+        }
         if self.options.sync_mode != SyncMode::EveryWrite {
             return ws.wal.sync();
         }
@@ -1411,6 +1435,15 @@ impl Inner {
         if !ids.iter().any(|id| ws.active.contains_key(id)) {
             return Ok(());
         }
+        // WAL ke bina har cut mein saari families: ek family akeli flush hoti to crash ke baad kisi batch (data + Raft
+        // marker) ka aadha hissa bachta, aur koi WAL nahi jo baaki laaye.
+        let all: Vec<u32>;
+        let ids = if self.options.wal_disabled {
+            all = ws.active.keys().copied().collect();
+            &all[..]
+        } else {
+            ids
+        };
         // Purana WAL disk par pakka karo: uske baad koi "ched" nahi rehna chahiye jab naya WAL shuru ho.
         // (Group commit mein pending records bhi: unhe purane WAL mein hi jaana hai.)
         self.drain(ws)?;
@@ -1465,9 +1498,12 @@ impl Inner {
 
     // Sabse purana frozen MemTable (kisi bhi family ka) SSTable mein flush karo. `true` agar kuch flush hua.
     // Sirf flusher thread isko chalata hai, isliye chuna hua MemTable beech mein koi aur nahi uthata.
+    //
+    // WAL band ho to ek rotation ke **saare** MemTables (har family ke) saath: sab SSTables pehle, phir manifest ka ek hi
+    // edit. Crash kahin bhi ho, ya to poora cut bachta hai ya uska kuch nahi.
     fn flush_oldest(&self) -> Result<bool> {
         let snapshot = self.snapshot();
-        let Some(imm) = snapshot
+        let Some(oldest_imm) = snapshot
             .families
             .values()
             .filter_map(|f| f.immutables.last())
@@ -1476,32 +1512,53 @@ impl Inner {
         else {
             return Ok(false);
         };
+        let group: Vec<Arc<ImmMem>> = if self.options.wal_disabled {
+            snapshot
+                .families
+                .values()
+                .flat_map(|f| f.immutables.iter())
+                .filter(|i| i.end_wal == oldest_imm.end_wal)
+                .cloned()
+                .collect()
+        } else {
+            vec![oldest_imm]
+        };
+        let in_group = |imm: &Arc<ImmMem>| group.iter().any(|g| Arc::ptr_eq(g, imm));
         let started = Instant::now();
 
-        // 1. SSTable likho (tmp -> fsync -> rename) aur kholo.
-        let id = self.alloc_id();
-        let path = sst_path(&self.dir, id);
+        // 1. SSTables likho (tmp -> fsync -> rename) aur kholo.
         let filter = self
             .filter
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        write_memtable_classified(&imm.mem, &path, self.options.sstable, filter.as_deref())?;
         let time = self.now_secs();
-        let table = open_table(&self.dir, id, &self.ctx, id, time, time)?;
-        let (entries, bytes) = (table.table.entry_count(), table.table.file_size());
-        Metrics::add(&self.ctx.metrics.flush_bytes_written, bytes);
-        Metrics::add(&snapshot.family(imm.family).ctl.flush_bytes, bytes);
+        let mut tables = Vec::with_capacity(group.len());
+        for imm in &group {
+            // Test hook: cut ki kuch tables ban chuki, manifest abhi nahi (jaise process yahin mara).
+            #[cfg(test)]
+            if !tables.is_empty() && self.crash_flush.load(Ordering::SeqCst) {
+                return Err(io::Error::other("test crash: flush ke beech").into());
+            }
+            let id = self.alloc_id();
+            let path = sst_path(&self.dir, id);
+            write_memtable_classified(&imm.mem, &path, self.options.sstable, filter.as_deref())?;
+            let table = open_table(&self.dir, id, &self.ctx, id, time, time)?;
+            let bytes = table.table.file_size();
+            Metrics::add(&self.ctx.metrics.flush_bytes_written, bytes);
+            Metrics::add(&snapshot.family(imm.family).ctl.flush_bytes, bytes);
+            tables.push((imm.family, id, table));
+        }
 
-        // 2. Manifest: table jodo + wo WAL bekaar karo jinka data ab SSTables mein hai. `min_log` = **saari** families
+        // 2. Manifest: tables jodo + wo WAL bekaar karo jinka data ab SSTables mein hai. `min_log` = **saari** families
         //    ke bache hue data ka sabse purana WAL. Baad ke writes isse naye WAL mein hi jaate hain.
-        let (min_log, family_log, many) = {
+        let (min_log, family_logs, many) = {
             let ws = self.lock_write()?;
             let state = self.snapshot();
             let oldest = |family: u32, f: &FamilyState| {
                 f.immutables
                     .iter()
-                    .filter(|i| !Arc::ptr_eq(i, &imm))
+                    .filter(|i| !in_group(i))
                     .map(|i| i.first_wal)
                     .chain(ws.active.get(&family).map(|a| a.first_wal))
                     .min()
@@ -1512,26 +1569,29 @@ impl Inner {
                 .filter_map(|(&n, f)| oldest(n, f))
                 .min()
                 .unwrap_or(ws.wal_id);
-            let family_log = oldest(imm.family, state.family(imm.family)).unwrap_or(ws.wal_id);
-            (min_log, family_log, state.families.len() > 1)
+            let family_logs: Vec<(u32, u64)> = tables
+                .iter()
+                .map(|&(n, _, _)| (n, oldest(n, state.family(n)).unwrap_or(ws.wal_id)))
+                .collect();
+            (min_log, family_logs, state.families.len() > 1)
         };
         let mut families = FamilyEdit::default();
         // Sirf default family ho to `min_log` hi kaafi hai (manifest purane format mein hi rahta hai).
         if many {
-            families.logs.push((imm.family, family_log));
+            families.logs.extend(family_logs);
         }
-        if imm.family != DEFAULT_FAMILY {
-            families.tables.push((
-                id,
-                TableFamily {
-                    family: imm.family,
+        for &(family, id, _) in &tables {
+            if family != DEFAULT_FAMILY {
+                let meta = TableFamily {
+                    family,
                     age: id,
                     time,
-                },
-            ));
+                };
+                families.tables.push((id, meta));
+            }
         }
         self.append_manifest(&VersionEdit {
-            add_tables: vec![(id, 0)],
+            add_tables: tables.iter().map(|&(_, id, _)| (id, 0)).collect(),
             remove_tables: Vec::new(),
             min_log: Some(min_log),
             next_file_id: Some(self.next_file_id.load(Ordering::SeqCst)),
@@ -1542,15 +1602,21 @@ impl Inner {
         // Counter state swap se PEHLE: `Db::flush()` ka waiter "immutables khaali" dekh kar laut jaata hai, aur wo state
         // swap ke baad hi khaali dikhta hai. Counter swap ke baad badhta to flush() ke turant baad `metrics().flushes`
         // purani (0) value dikha sakta tha (CI mein dikha bhi: metrics_count_operations). Manifest append commit-point hai.
-        Metrics::inc(&self.ctx.metrics.flushes);
+        Metrics::add(&self.ctx.metrics.flushes, tables.len() as u64);
 
-        // 3. State swap: naya table jodo aur immutable hatao, ek saath (readers ko beech ka haal nahi dikhta).
+        // 3. State swap: naye tables jodo aur immutables hatao, ek saath (readers ko beech ka haal nahi dikhta).
+        let mut flushed = Vec::with_capacity(tables.len());
         self.update_state(|current| {
-            current.with_family(imm.family, |family| {
-                family.immutables.retain(|i| !Arc::ptr_eq(i, &imm));
-                // Naya flush L0 mein sabse aage (newest).
-                family.levels[0].insert(0, table);
-            })
+            let mut next = current.clone();
+            for (n, id, table) in &tables {
+                flushed.push((*n, *id, table.table.entry_count(), table.table.file_size()));
+                next = next.with_family(*n, |family| {
+                    family.immutables.retain(|i| !in_group(i));
+                    // Naya flush L0 mein sabse aage (newest).
+                    family.levels[0].insert(0, Arc::clone(table));
+                });
+            }
+            next
         });
 
         // Test hook: swap ho chuka, ab waiter chhoot sakte hain; flusher yahan ruka rehta hai (sirf tests mein).
@@ -1569,14 +1635,16 @@ impl Inner {
             let _ = fs::remove_file(wal_path(&self.dir, wal));
         }
         self.notify_space();
-        tracing::info!(
-            table_id = id,
-            family = imm.family,
-            entries,
-            bytes,
-            elapsed_ms = started.elapsed().as_millis() as u64,
-            "memtable SSTable mein flush hua"
-        );
+        for (family, table_id, entries, bytes) in flushed {
+            tracing::info!(
+                table_id,
+                family,
+                entries,
+                bytes,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "memtable SSTable mein flush hua"
+            );
+        }
         Ok(true)
     }
 
@@ -2656,6 +2724,10 @@ impl Db {
             }
         }
 
+        // Pehle marker pakka, tabhi koi write bina WAL ke jaaye.
+        if options.wal_disabled {
+            File::create(dir.join(NO_WAL_MARKER))?.sync_all()?;
+        }
         let wal = Wal::open(&wal_path(&dir, new_wal_id), options.sync_mode)?;
         sync_dir(&dir)?;
         tracing::info!(
@@ -2723,6 +2795,8 @@ impl Db {
             bg_error: Mutex::new(None),
             _lock: lock,
             #[cfg(test)]
+            crash_flush: AtomicBool::new(false),
+            #[cfg(test)]
             after_swap_hook: Mutex::new(None),
             #[cfg(test)]
             before_sync_hook: Mutex::new(None),
@@ -2742,7 +2816,7 @@ impl Db {
             Inner::flusher_loop,
         )?);
         // Background fsync sirf group-commit mode mein chahiye (baaki modes ka apna sync niyam hai).
-        if options.sync_mode == SyncMode::EveryWrite {
+        if options.group_commit() {
             db.workers.push(spawn_worker(
                 &db.inner,
                 "wisedb-walsync".into(),
@@ -2796,8 +2870,23 @@ impl Db {
         &self.inner.dir
     }
 
-    /// WAL ko abhi disk par pakka karta hai (`SyncMode::OsDecides` / `EveryN` mein haath se durability ke liye).
+    /// Kya `dir` kabhi `wal_disabled` ke saath khula tha. Tab uska sabse naya data sirf bahar wale log (Raft) mein ho
+    /// sakta hai: us log ke bina ise kholna chup-chaap purana data dikhata. Marker apne aap nahi hatta.
+    pub fn needs_external_log(dir: impl AsRef<Path>) -> bool {
+        dir.as_ref().join(NO_WAL_MARKER).exists()
+    }
+
+    /// Kya is Db ka WAL band hai (`DbOptions::wal_disabled`).
+    pub fn wal_disabled(&self) -> bool {
+        self.inner.options.wal_disabled
+    }
+
+    /// Ab tak ke saare writes ko disk par pakka karta hai: WAL ka fsync (`SyncMode::OsDecides` / `EveryN` mein haath se
+    /// durability ke liye), ya WAL band ho to [`Db::flush`] (mehnga: har call par SSTables banti hain).
     pub fn sync(&self) -> Result<()> {
+        if self.inner.options.wal_disabled {
+            return self.flush();
+        }
         let mut ws = self.inner.lock_write()?;
         self.inner.drain(&mut ws)
     }
@@ -2859,8 +2948,8 @@ impl Db {
     /// `ticket` tak ke saare records disk par pakke hone tak ruko (zaroorat ho to khud fsync leader bano; ek fsync tab
     /// tak ke saare pending records le jaata hai). `EveryWrite` ke alawa modes mein turant lautta hai.
     pub fn wait_durable(&self, ticket: u64) -> Result<()> {
-        // EveryN / OsDecides mein ack ka wada fsync par nahi tika.
-        if self.inner.options.sync_mode != SyncMode::EveryWrite {
+        // EveryN / OsDecides / WAL band mein ack ka wada fsync par nahi tika.
+        if !self.inner.options.group_commit() {
             return Ok(());
         }
         self.inner.wait_durable(ticket)
@@ -2868,7 +2957,7 @@ impl Db {
 
     /// Is ticket tak ke records durable hain. `EveryWrite` ke alawa modes mein `u64::MAX` (intezaar ki cheez nahi).
     pub fn durable_ticket(&self) -> u64 {
-        if self.inner.options.sync_mode != SyncMode::EveryWrite {
+        if !self.inner.options.group_commit() {
             return u64::MAX;
         }
         self.inner.lock_group().synced

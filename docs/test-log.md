@@ -31625,3 +31625,9 @@ test `a_planned_insert_does_not_erase_its_peers_link` pakadta hai (clusters wale
 fmt, clippy, doc -D warnings saaf. 1 poora run (user ki marzi se 3 ki jagah 1): passed=886 failed=0 ignored=8. Pehle raft cluster
 tests 12/12 aur server cluster tests 6/6 lagataar paas. Naya test `a_write_discarded_by_a_new_leader_is_unknown_not_refused`
 (purane mapping par fail). Chaos test aur HNSW parallel build flake ki wajah abhi pakki nahi.
+
+## Day 69 (Raft log group commit; `--apply-sync none` opt-in, decision 0068)
+
+Storage + raft + server: passed=378 failed=0. `WISEDB_TEST_NOWAL=1` ke saath raft cluster tests (chaos samet) 8/8 paas.
+Pehli run mein ek bug mila: node log store ka apna handle pakde tha, `shutdown` usi ke intezaar mein atak jaata (ab weak handle).
+**Baaki:** benchmark (cluster writes/s, fsync per write), purge/apply ke beech crash injection, 3 node par md5 barabari.

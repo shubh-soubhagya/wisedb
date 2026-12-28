@@ -11,7 +11,7 @@ use wisedb_exec::{Executor, QueryResult, Session};
 use wisedb_lang::{Language, Op};
 use wisedb_model::{Datum, ModelDb};
 use wisedb_raft::{BoxFut, NodeOptions, ProposeError, RaftNode, Transport};
-use wisedb_storage::MvccDb;
+use wisedb_storage::{Db, DbOptions, MvccDb};
 use wisedb_txn::TxnManager;
 
 // ---- in-process network
@@ -81,7 +81,12 @@ fn fast_opts() -> NodeOptions {
 }
 
 async fn start_member(net: &Arc<Net>, id: u64, dir: &Path, opts: &NodeOptions) -> Member {
-    let engine = MvccDb::open(dir.join("data")).unwrap();
+    // `WISEDB_TEST_NOWAL=1`: yahi saare tests state machine ka WAL band karke (Day 69).
+    let options = DbOptions {
+        wal_disabled: std::env::var_os("WISEDB_TEST_NOWAL").is_some(),
+        ..DbOptions::default()
+    };
+    let engine = MvccDb::new(Db::open_with_options(dir.join("data"), options).unwrap());
     let mgr = TxnManager::open(Arc::new(engine)).unwrap();
     let exec = Arc::new(Executor::new(ModelDb::new(mgr)));
     let transport: Arc<dyn Transport> =
