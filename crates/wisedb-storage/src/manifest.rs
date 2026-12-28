@@ -511,6 +511,8 @@ pub(crate) struct Manifest {
     limit: u64,
     // Pichhle rewrite ke snapshot ka size: snapshot hi limit se bada ho to har edit par rewrite na chale.
     snapshot_size: u64,
+    // Commit ke baad wali fail: `state` aur disk ka manifest ab mel nahi khaate, isliye dobara open tak koi edit nahi.
+    failed: bool,
     // Sirf tests: rewrite ko kisi kadam par "crash" karwana.
     #[cfg(test)]
     crash_at: Option<CrashPoint>,
@@ -592,6 +594,7 @@ impl Manifest {
             size: offset as u64,
             limit: 0,
             snapshot_size: 0,
+            failed: false,
             #[cfg(test)]
             crash_at: None,
         };
@@ -632,6 +635,7 @@ impl Manifest {
     /// Ek edit likhta hai aur `sync_all` se disk par pakka karta hai. Return hone ke baad edit crash-safe hai.
     /// `Ok(true)` = is edit ke baad manifest naya (chhota) likha gaya.
     pub(crate) fn append(&mut self, edit: &VersionEdit) -> Result<bool> {
+        self.check_usable()?;
         // Pehla leveled / family edit: pehle naye version header wala manifest. Na ban paaye to edit likhna hi nahi.
         let need = edit.needs_version();
         let upgraded = need >= LEVELED_VERSION && self.version < need;
@@ -663,6 +667,7 @@ impl Manifest {
     /// `Ok(false)` = commit se pehle hi fail: purana manifest waisa hi chalta rahega. `Err` = rename ke baad ki gadbad:
     /// disk par naya data ho sakta hai, isliye caller fail-stop kare.
     pub(crate) fn replace(&mut self, state: ManifestState) -> Result<bool> {
+        self.check_usable()?;
         let old = std::mem::replace(&mut self.state, state);
         let version = self
             .version
@@ -673,6 +678,15 @@ impl Manifest {
             self.state = old;
         }
         done
+    }
+
+    fn check_usable(&self) -> Result<()> {
+        if self.failed {
+            return Err(
+                io::Error::other("manifest commit fail hua tha; database dobara kholo").into(),
+            );
+        }
+        Ok(())
     }
 
     // Abhi ki state ek edit ke roop mein.
@@ -739,11 +753,14 @@ impl Manifest {
         self.size = data.len() as u64;
         self.snapshot_size = self.size;
         // Rename disk par pakka (unix; Windows par no-op). Fail = pata nahi kaunsa CURRENT bachega: caller fail-stop kare.
+        // Tab tak `failed` rehta hai: background compaction bhi naye manifest mein purani state se kuch na likhe.
+        self.failed = true;
         sync_dir(&self.dir)?;
         #[cfg(test)]
         if self.crash_at == Some(CrashPoint::AfterCurrent) {
             return Err(io::Error::other("test crash: AfterCurrent").into());
         }
+        self.failed = false;
         // Safai fail ho to agle open par dobara hogi.
         if let Err(e) = self.cleanup() {
             tracing::warn!(error = %e, "purane manifest ki safai fail hui");

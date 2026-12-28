@@ -308,6 +308,26 @@ fn crash_at_any_step_of_the_install_reopens_as_all_old_or_all_new() {
     }
 }
 
+// `CURRENT` badalne ke baad install fail ho to purana `Db` naye manifest mein kuch nahi likh sakta.
+#[test]
+fn a_compaction_after_a_failed_commit_cannot_bring_old_data_back() {
+    let tmp = tempdir().unwrap();
+    let source = open(&tmp.path().join("src"));
+    fill(&source, "new", 120);
+    let new = rows(&source);
+    source.checkpoint(tmp.path().join("cp")).unwrap();
+    let live = tmp.path().join("db");
+    let db = open(&live);
+    fill(&db, "old", 90);
+    db.flush().unwrap();
+    db.crash_next_manifest_rewrite(CrashPoint::AfterCurrent);
+    assert!(install(&db, &tmp.path().join("cp")).is_err());
+    // Wahi jo background compactor fail-stop ke baad bhi kar sakta hai.
+    let _ = db.inner.compact(true, true);
+    drop(db);
+    assert_eq!(rows(&open(&live)), new);
+}
+
 #[test]
 fn a_dropped_prepare_changes_nothing() {
     let tmp = tempdir().unwrap();

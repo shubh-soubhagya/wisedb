@@ -31579,3 +31579,10 @@ Day 68 wala main merge karne ke baad 1 poora run: passed=851 failed=0 ignored=8.
 
 Main merge ke baad 1 poora run: passed=875 failed=0 ignored=8. fmt, clippy aur doc -D warnings saaf. Mutation checks 19/19 pakde
 gaye (pehli baar 5 bache the, tests sudhaare). Naap: `docs/vector-research.md` "Day 65".
+
+## Snapshot install: commit ke baad wali fail (Day 68 ka bug)
+
+`CURRENT` badalne ke baad install fail hota to background compaction purani state se naye manifest mein likh sakta tha aur purana
+data wapas aa jaata. Ab manifest dobara open tak koi edit nahi leta. Naya test
+`a_compaction_after_a_failed_commit_cannot_bring_old_data_back` (fix ke bina fail). Ek flaky test bhi pakka kiya
+(`async_writers_wait_once_the_fsync_is_too_late`: 300 ms ke bajaye counter ka intezaar).

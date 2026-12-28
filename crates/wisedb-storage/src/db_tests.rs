@@ -1617,6 +1617,15 @@ fn async_writers_wait_once_the_fsync_is_too_late() {
         std::thread::yield_now();
     }
     let second = async_put_in_thread(&db, "b");
+    // Loaded machine par thread der se chalta hai: tay waqt nahi, counter ka intezaar.
+    let deadline = std::time::Instant::now() + patience;
+    while db.metrics().async_backpressure == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "backpressure laga hi nahi"
+        );
+        std::thread::yield_now();
+    }
     assert!(
         second
             .recv_timeout(std::time::Duration::from_millis(300))
