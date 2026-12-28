@@ -160,7 +160,9 @@ impl Cluster {
             let leader = self.wait_leader().await;
             match self.member(leader).node.propose(ops.clone()).await {
                 Ok(r) => return r,
-                Err(ProposeError::NotLeader { .. }) | Err(ProposeError::Raft(_)) => {
+                Err(ProposeError::NotLeader { .. })
+                | Err(ProposeError::Raft(_))
+                | Err(ProposeError::Unknown(_)) => {
                     assert!(Instant::now() < end, "write nahi hua");
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
@@ -213,10 +215,29 @@ impl Cluster {
     async fn restart(&mut self, id: u64) {
         let idx = self.members.iter().position(|m| m.id == id).unwrap();
         let dir = self.members[idx].dir.clone();
-        // Purane engine ka Arc drop ho chuka hona chahiye warna directory lock/files khuli rahengi.
+        // Purana engine band hona chahiye warna directory lock/files khuli rahengi. `shutdown` ke baad raft ke tasks ke
+        // paas kuch nahi; bacha ho sakta hai sirf raaste wala RPC (`MemTransport` ka future `RaftNode` pakadta hai).
+        // Tay samay ki neend ke bajaye wahi shart dekho, aur na poori ho to batao ki kisne pakda hai.
         let old = self.members.remove(idx);
+        let (node, exec) = (Arc::downgrade(&old.node), Arc::downgrade(&old.exec));
         drop(old);
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            // Ginti 0 hone ke baad bhi kisi aur thread par drop chal raha ho sakta hai, isliye lock bhi aazma kar dekho.
+            let free = node.strong_count() == 0
+                && exec.strong_count() == 0
+                && MvccDb::open(dir.join("data")).is_ok();
+            if free {
+                break;
+            }
+            assert!(
+                Instant::now() < end,
+                "node {id} ka database nahi chhoota: RaftNode refs {}, Executor refs {}",
+                node.strong_count(),
+                exec.strong_count()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         let m = start_member(&self.net, id, &dir, &self.opts).await;
         self.members.insert(idx, m);
     }
@@ -528,6 +549,49 @@ async fn a_follower_that_misses_heartbeats_does_not_unseat_the_leader() {
     }
     assert!(c.write(&insert(0, 5)).await.error.is_none());
     c.wait_rows("kw_get id kw_from t;", 5).await;
+}
+
+// Kata hua leader entry apne log mein le leta hai; naya leader use hata deta hai. Aise write ko `NotLeader` ("pakka nahi
+// laga, dobara bhejo") nahi kehna: entry doosre node tak pahunch chuki hoti to wo commit bhi ho sakti thi.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_discarded_by_a_new_leader_is_unknown_not_refused() {
+    let c = Cluster::new(3, fast_opts()).await;
+    c.write(CREATE).await;
+    c.wait_rows("kw_get id kw_from t;", 0).await;
+    let old = c.wait_leader().await;
+    let last_log = |id: u64| {
+        let m = c.member(id).node.raft().metrics();
+        let l = m.borrow_watched().last_log_index;
+        l
+    };
+    let before = last_log(old);
+    c.net
+        .isolated
+        .lock()
+        .unwrap()
+        .insert(c.member(old).addr.clone());
+    let node = Arc::clone(&c.member(old).node);
+    let ops = c.ops(&insert(0, 1));
+    let lost = tokio::spawn(async move { node.propose(ops).await });
+    let end = Instant::now() + Duration::from_secs(20);
+    while last_log(old) == before {
+        assert!(
+            Instant::now() < end,
+            "entry purane leader ke log mein nahi gayi"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // Baaki do naya leader chunte hain (uski pehli entry usi index par aati hai).
+    while !c.members.iter().any(|m| m.id != old && m.node.is_leader()) {
+        assert!(Instant::now() < end, "naya leader nahi bana");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    c.net.isolated.lock().unwrap().clear();
+    let got = tokio::time::timeout(Duration::from_secs(20), lost)
+        .await
+        .expect("purana propose atak gaya")
+        .unwrap();
+    assert!(matches!(got, Err(ProposeError::Unknown(_))), "{got:?}");
 }
 
 // ---- Day 27: chaos

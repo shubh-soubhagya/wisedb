@@ -62,13 +62,24 @@ async fn blocking<T: Send + 'static>(
 #[derive(Clone)]
 pub struct LogStore {
     db: Arc<Db>,
+    // `StateMachine::alive` jaisa hi; `db` ke baad drop ho.
+    alive: Option<tokio::sync::mpsc::Sender<()>>,
 }
 
 impl LogStore {
     /// `dir` mein khola (ya banaya) hua log store.
     pub fn open(dir: impl AsRef<Path>) -> io::Result<Self> {
         let db = Db::open_with(dir, SyncMode::EveryWrite).map_err(io_err)?;
-        Ok(Self { db: Arc::new(db) })
+        Ok(Self {
+            db: Arc::new(db),
+            alive: None,
+        })
+    }
+
+    // Is store ki har copy (log readers bhi) `alive` saath rakhti hai.
+    pub(crate) fn tracked(mut self, alive: tokio::sync::mpsc::Sender<()>) -> Self {
+        self.alive = Some(alive);
+        self
     }
 }
 

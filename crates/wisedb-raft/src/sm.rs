@@ -91,6 +91,8 @@ pub struct StateMachine {
     stats: Arc<ApplyStats>,
     // Day 68: checkpoint wale snapshots.
     snaps: Arc<Snapshots>,
+    // `RaftNode::shutdown` isse jaanta hai ki har copy ja chuki. **Aakhri field**: `exec` ke baad drop ho.
+    alive: Option<tokio::sync::mpsc::Sender<()>>,
 }
 
 /// State machine ke apply batches ki ginti.
@@ -130,7 +132,14 @@ impl StateMachine {
             max_batch: max_batch.max(1),
             stats: Arc::default(),
             snaps,
+            alive: None,
         }
+    }
+
+    // Is handle ki har copy (openraft ka worker, snapshot builder) `alive` saath rakhti hai.
+    pub(crate) fn tracked(mut self, alive: tokio::sync::mpsc::Sender<()>) -> Self {
+        self.alive = Some(alive);
+        self
     }
 
     /// Apply batches ki ginti ka handle.

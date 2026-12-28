@@ -9,6 +9,7 @@ use openraft::async_runtime::watch::WatchReceiver;
 use openraft::errors::{ClientWriteError, LinearizableReadError, RaftError};
 use openraft::impls::ChangeMembers;
 use openraft::{BasicNode, Config, Raft, SnapshotPolicy};
+use tokio::sync::mpsc;
 use wisedb_exec::Executor;
 use wisedb_lang::Op;
 
@@ -82,6 +83,10 @@ pub enum ProposeError {
     /// Raft ya storage ki dikkat.
     #[error("raft error: {0}")]
     Raft(String),
+    /// Entry is node ke log mein ja chuki thi, phir leader badla aur wo yahan se hata di gayi: commit hui ya nahi, **pata
+    /// nahi** (doosra leader use commit kar chuka ho sakta hai). Bina jaanche dobara bhejna = write do baar.
+    #[error("leader badal gaya, write ka nateeja anjaan hai (commit ho sakta hai): {0}")]
+    Unknown(String),
 }
 
 /// Ek node ka haal (`RaftNode::status`).
@@ -112,7 +117,12 @@ pub struct RaftNode {
     exec: Arc<Executor>,
     raft: Raft<TypeConfig, StateMachine>,
     snaps: Arc<Snapshots>,
+    // State machine aur log store ki har copy ke paas iska sender hai: `recv` tab lautta hai jab saari copies ja chuki.
+    released: tokio::sync::Mutex<mpsc::Receiver<()>>,
 }
+
+// `shutdown` itni der tak state machine / log store ke chhootne ka intezaar karta hai.
+const RELEASE_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl RaftNode {
     /// Node shuru karo: `dir/raft` mein log, `exec` ke database par state machine.
@@ -137,10 +147,14 @@ impl RaftNode {
         }
         .validate()
         .map_err(|e| e.to_string())?;
-        let log = LogStore::open(dir.join("raft")).map_err(|e| e.to_string())?;
+        let (alive, released) = mpsc::channel::<()>(1);
+        let log = LogStore::open(dir.join("raft"))
+            .map_err(|e| e.to_string())?
+            .tracked(alive.clone());
         let snaps = opts.snapshots(&exec);
         let sm =
-            StateMachine::with_snapshots(Arc::clone(&exec), opts.apply_batch, Arc::clone(&snaps));
+            StateMachine::with_snapshots(Arc::clone(&exec), opts.apply_batch, Arc::clone(&snaps))
+                .tracked(alive);
         let apply_stats = sm.stats();
         let network = Network::new(transport, Arc::clone(&snaps));
         let raft = Raft::new(id, Arc::new(config), network, log, sm)
@@ -166,6 +180,7 @@ impl RaftNode {
             exec,
             raft,
             snaps,
+            released: tokio::sync::Mutex::new(released),
         }))
     }
 
@@ -228,12 +243,17 @@ impl RaftNode {
         let now = self.exec.db().manager().engine().now();
         match self.raft.client_write(Command { ops, now }).await {
             Ok(resp) => Ok(resp.data),
-            Err(RaftError::APIError(
-                ClientWriteError::ForwardToLeader(f) | ClientWriteError::LogEntryDiscarded(f),
-            )) => Err(ProposeError::NotLeader {
-                leader_id: f.leader_id,
-                leader_addr: f.leader_node.map(|n| n.addr),
-            }),
+            // Log mein jaane se **pehle** mana: pakka nahi laga, client leader ke paas dobara bhej sakta hai.
+            Err(RaftError::APIError(ClientWriteError::ForwardToLeader(f))) => {
+                Err(ProposeError::NotLeader {
+                    leader_id: f.leader_id,
+                    leader_addr: f.leader_node.map(|n| n.addr),
+                })
+            }
+            // Log mein ja chuki thi: `NotLeader` kehna galat hota (client dobara bhejta aur write do baar lag sakta).
+            Err(RaftError::APIError(e @ ClientWriteError::LogEntryDiscarded(_))) => {
+                Err(ProposeError::Unknown(e.to_string()))
+            }
             Err(e) => Err(ProposeError::Raft(e.to_string())),
         }
     }
@@ -377,7 +397,8 @@ impl RaftNode {
         m.membership_config.membership().voter_ids().collect()
     }
 
-    // openraft ka admin error -> `ProposeError` (leader nahi to redirect jaankari).
+    // openraft ka admin error -> `ProposeError` (leader nahi to redirect jaankari). Membership badlaav dobara bhejna
+    // nuksaan nahi karta (learner / voter pehle se ho to wahi rehta hai), isliye yahan `LogEntryDiscarded` bhi redirect.
     fn admin_err(e: RaftError<TypeConfig, ClientWriteError<TypeConfig>>) -> ProposeError {
         match e {
             RaftError::APIError(
@@ -395,8 +416,18 @@ impl RaftNode {
         handle_rpc(&self.raft, &self.exec, &self.snaps, kind, payload).await
     }
 
-    /// Band karo.
+    /// Band karo. Lautne tak state machine (yaani `exec` ki is node wali har copy) aur log store chhoot chuke hote hain,
+    /// isliye apne `exec` / `RaftNode` handles drop karke wahi directory dobara kholi ja sakti hai.
+    ///
+    /// Kyun intezaar: openraft ka `shutdown` sirf core task ko join karta hai; state machine worker aur replication tasks
+    /// uske baad bhi thodi der database pakde reh sakte hain.
     pub async fn shutdown(&self) -> Result<(), String> {
-        self.raft.shutdown().await.map_err(|e| e.to_string())
+        self.raft.shutdown().await.map_err(|e| e.to_string())?;
+        let mut released = self.released.lock().await;
+        // Koi bhejta nahi: `recv` `None` tabhi deta hai jab saare senders drop ho gaye.
+        tokio::time::timeout(RELEASE_TIMEOUT, released.recv())
+            .await
+            .map(|_| ())
+            .map_err(|_| "shutdown: raft tasks ne database nahi chhoda".to_string())
     }
 }

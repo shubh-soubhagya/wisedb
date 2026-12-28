@@ -472,6 +472,40 @@ mod tests {
         assert!(lost <= lost1 + 4, "na pahunchne wale: {lost} vs {lost1}");
         assert!(small <= small1 + 4, "chhoti lists: {small} vs {small1}");
         let (r1, r) = (recall(&one), recall(&many));
-        assert!(r >= r1 - 0.005, "recall {r} vs {r1}");
+        assert!(
+            r >= r1 - 0.005,
+            "recall {r} vs {r1}; {}",
+            misses(&many, &flat, &queries)
+        );
+    }
+
+    // Fail hone par: kaun si rows chhooti, unke padosi kitne (andar / bahar), aur kya bada `ef` unhe dhoond leta hai.
+    // Bada `ef` bhi na dhoonde to graph mein chhed hai; dhoond le to sirf search ki seema.
+    fn misses(h: &Hnsw, flat: &FlatIndex, queries: &[Vec<f32>]) -> String {
+        let mut incoming = vec![0usize; h.ids.len()];
+        for n in 0..h.ids.len() as u32 {
+            for &nb in h.links.get(n, 0) {
+                incoming[nb as usize] += 1;
+            }
+        }
+        let ids = |found: Vec<(u64, f32)>| found.iter().map(|x| x.0).collect::<HashSet<u64>>();
+        let mut out = String::new();
+        for (qi, q) in queries.iter().enumerate() {
+            let want = ids(flat.search(q, 10, None).unwrap());
+            let got = ids(h.search(q, 10, 64, None).unwrap());
+            let wide = ids(h.search(q, 10, 512, None).unwrap());
+            for id in want.difference(&got) {
+                // `clustered` mein id = node index.
+                let n = *id as u32;
+                out += &format!(
+                    "\n  query {qi}: id {id} (cluster {}) out={} in={} ef512={}",
+                    id / 200,
+                    h.links.get(n, 0).len(),
+                    incoming[n as usize],
+                    wide.contains(id)
+                );
+            }
+        }
+        out
     }
 }

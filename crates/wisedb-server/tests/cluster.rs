@@ -1448,6 +1448,23 @@ async fn read_checks_cover_read_only_phantoms_and_index_reads() {
     assert_eq!(ints(&must(&c, &leader, "", READ_N).await), vec![9]);
 }
 
+// Ek transaction: counter padho, +1 likho. `Err` = jis statement ne mana kiya uska jawab.
+async fn add_one(c: &Cluster, leader: &str, tx: &str) -> Result<(), ExecuteResponse> {
+    let run = |text: String| async move {
+        let r = send_to(c, leader, tx, &text).await;
+        if r.error.is_empty() {
+            Ok(r)
+        } else {
+            Err(r)
+        }
+    };
+    run("kw_begin;".into()).await?;
+    let n = ints(&run(READ_N.into()).await?)[0];
+    run(set_n(n + 1)).await?;
+    run("kw_commit;".into()).await?;
+    Ok(())
+}
+
 // Kai clients ek hi counter badhate hain (padho, +1 likho, Conflict par dobara): koi update nahi khota.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_read_modify_write_loses_no_updates() {
@@ -1457,24 +1474,24 @@ async fn concurrent_read_modify_write_loses_no_updates() {
     let leader = counter_cluster(&c).await;
     let mut tasks = Vec::new();
     for _ in 0..CLIENTS {
-        let (c, leader) = (Arc::clone(&c), leader.clone());
+        let (c, mut leader) = (Arc::clone(&c), leader.clone());
         tasks.push(tokio::spawn(async move {
-            let tx = open_session_on(&c, &leader).await;
-            let mut conflicts = 0;
-            for _ in 0..EACH {
-                loop {
-                    must(&c, &leader, &tx, "kw_begin;").await;
-                    let n = ints(&must(&c, &leader, &tx, READ_N).await)[0];
-                    must(&c, &leader, &tx, &set_n(n + 1)).await;
-                    let r = send_to(&c, &leader, &tx, "kw_commit;").await;
-                    if r.code == ErrorCode::Ok as i32 {
-                        break;
+            let mut tx = open_session_on(&c, &leader).await;
+            let mut done = 0;
+            while done < EACH {
+                match add_one(&c, &leader, &tx).await {
+                    Ok(()) => done += 1,
+                    Err(r) if r.code == ErrorCode::Conflict as i32 => {}
+                    // Bhaari load mein election ho sakti hai. `NotLeader` = pakka kuch nahi likha, isliye asli client ki
+                    // tarah naye leader par poori transaction dobara. Aakhri ginti phir bhi bilkul sahi honi chahiye.
+                    // `Timeout` (nateeja anjaan) yahan nahi: us par test fail hi hona chahiye.
+                    Err(r) if r.code == ErrorCode::NotLeader as i32 => {
+                        leader = find_leader(&c).await;
+                        tx = open_session_on(&c, &leader).await;
                     }
-                    assert_eq!(r.code, ErrorCode::Conflict as i32, "{}", r.error);
-                    conflicts += 1;
+                    Err(r) => panic!("{}: {}", r.code, r.error),
                 }
             }
-            conflicts
         }));
     }
     for t in tasks {

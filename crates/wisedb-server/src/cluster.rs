@@ -291,6 +291,10 @@ impl ClusterBackend {
                 msg: format!("ye node leader nahi hai (leader: {leader_id:?})"),
                 leader: leader_addr.map(|a| client_of(&a).to_string()),
             }),
+            // Leader badla aur entry ka haal pata nahi: redirect nahi (client dobara bhej deta), TIMEOUT jaisa "anjaan".
+            Err(e @ ProposeError::Unknown(_)) => {
+                Err(Stop::Error(e.to_string(), ErrorCode::Timeout))
+            }
             // Raft ne mana kiya (quorum nahi, shutdown, ...): baad mein / dusre node par try karo.
             Err(e) => Err(Stop::Error(e.to_string(), ErrorCode::Unavailable)),
         }
