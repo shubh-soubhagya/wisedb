@@ -31591,3 +31591,13 @@ data wapas aa jaata. Ab manifest dobara open tak koi edit nahi leta. Naya test
 
 Peeche reh gaya akela follower ab healthy leader ko nahi hata sakta (`enable_pre_vote`). Test
 `a_follower_that_misses_heartbeats_does_not_unseat_the_leader` (fix ke bina 20/20 fail).
+
+## Phase P, Kaam A + E (commit delay, decision 0062)
+cargo test --workspace 3 poore run: run 1 aur 3 passed=853 failed=0 ignored=8; run 2 passed=852 **failed=1** ignored=8. fmt, clippy
+-D warnings saaf. Mutation checks 4 (delay hatao, siblings shart hatao, validation hatao, CLI flag anadekha): sab pakde gaye.
+Do flaky test (storage lib dobara chala kar; dono mein delay wala raasta chalta hi nahi, 25-25 akele run mein panic daal kar jaancha;
+`main` par alag se nahi dohraya):
+- `async_writers_wait_once_the_fsync_is_too_late` (backpressure 0, 1 chahiye): bhari load mein kai baar; akela 100 + 320 parallel run paas.
+- `crash_at_any_step_of_the_install_reopens_as_all_old_or_all_new` (Day 68): ek baar, kadam 4 (`AfterCurrent`) ke baad reopen par `l/`
+  family ki kuch keys purani, baaki nayi. Ye asli bug nikla aur theek ho gaya (upar "Snapshot install").
+

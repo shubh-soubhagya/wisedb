@@ -81,6 +81,8 @@ fn option_and_stats_shapes_are_frozen() {
         max_manifest_bytes: 0,
         async_sync_ms: 1,
         async_max_late_ms: 0,
+        commit_delay_us: 0,
+        commit_siblings: 1,
         max_levels: 2,
         l1_bytes: 1,
         level_multiplier: 2,

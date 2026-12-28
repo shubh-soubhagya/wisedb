@@ -19,6 +19,8 @@
 //! max_manifest_bytes = 4194304     # 0 = rewrite band
 //! async_sync_ms = 10               # Async writes kitni der mein fsync hon
 //! async_max_late_ms = 100          # fsync itna late ho to Async writers rukein (0 = kabhi nahi)
+//! commit_delay_us = 200            # Strict group commit leader fsync se pehle itna ruke (0 = band)
+//! commit_siblings = 4              # ... sirf jab itne records fsync ke baaki hon
 //! max_levels = 7                   # L0..L6
 //! l1_bytes = 67108864              # L1 ka lakshya size
 //! level_multiplier = 10            # har agla level itne guna
@@ -110,6 +112,13 @@ impl DbOptions {
         if self.async_max_late_ms > 3_600_000 {
             return Err(invalid("async_max_late_ms 3600000 se bada nahi ho sakta"));
         }
+        // Ek second se lamba commit delay = har Strict commit atka hua. 0 siblings ka koi matlab nahi.
+        if self.commit_delay_us > 1_000_000 {
+            return Err(invalid("commit_delay_us 1000000 se bada nahi ho sakta"));
+        }
+        if self.commit_siblings == 0 {
+            return Err(invalid("commit_siblings kam se kam 1 hona chahiye"));
+        }
         // Bahut chhota block har entry ko apna block bana deta hai; bahut bada ek lookup mein MBs padhwata hai.
         if !(64..=16 * 1024 * 1024).contains(&self.sstable.block_size) {
             return Err(invalid(
@@ -156,6 +165,8 @@ mod tests {
             max_manifest_bytes = 4000
             sync_mode = { every_n = 500 }
             max_levels = 5
+            commit_delay_us = 200
+            commit_siblings = 8
             l1_bytes = 7000000
             level_multiplier = 8
             twcs_window_secs = 3600
@@ -170,6 +181,7 @@ mod tests {
         .unwrap();
         assert_eq!(options.memtable_size_limit, 1_000_000);
         assert_eq!(options.max_immutables, 3);
+        assert_eq!((options.commit_delay_us, options.commit_siblings), (200, 8));
         assert_eq!(options.block_cache_bytes, 0);
         assert_eq!(options.l0_compaction_trigger, 6);
         assert_eq!(options.target_file_size, 2_000_000);
@@ -271,6 +283,8 @@ mod tests {
             "l0_stop_trigger = 5",
             "max_levels = 1",
             "max_levels = 17",
+            "commit_delay_us = 1000001",
+            "commit_siblings = 0",
             "l1_bytes = 0",
             "level_multiplier = 1",
             "twcs_window_secs = 0",

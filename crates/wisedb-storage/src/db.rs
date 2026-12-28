@@ -147,6 +147,13 @@ pub struct DbOptions {
     /// durable hone tak rukte hain (backpressure). Isse crash mein ja sakne wale saare acked writes ek dusre ke
     /// `async_sync_ms + async_max_late_ms` ke andar ke hote hain, fsync kitna bhi dheema ho. Default 100; 0 = band.
     pub async_max_late_ms: u64,
+    /// Group commit delay (Postgres ke `commit_delay` jaisa): `Strict` leader fsync se itne microseconds pehle rukta hai
+    /// taaki aur commits usi fsync mein aa jaayein. Sirf tab jab kam se kam `commit_siblings` records fsync ke baaki
+    /// hon. Default 200; 0 = band (decision 0062). Sirf `SyncMode::EveryWrite` mein. Ms-wale fsync par naapa gaya hai;
+    /// bahut tez disk (fsync < 1 ms) par 0 rakh kar tulna karo.
+    pub commit_delay_us: u64,
+    /// `commit_delay_us` tabhi lagta hai jab itne ya zyada records fsync ke intezaar mein hon. Default 4.
+    pub commit_siblings: u64,
     /// Kul levels, L0 samet (7 = L0..L6). Default 7. Pehle se isse gehra data ho to wo waise hi padha jaata hai.
     pub max_levels: usize,
     /// L1 ka lakshya size (bytes); isse bada ho to compaction data L2 mein bhejti hai. Default 64 MiB.
@@ -192,6 +199,8 @@ impl Default for DbOptions {
             max_manifest_bytes: 4 * 1024 * 1024,
             async_sync_ms: 10,
             async_max_late_ms: 100,
+            commit_delay_us: 200,
+            commit_siblings: 4,
             max_levels: 7,
             l1_bytes: 64 * 1024 * 1024,
             level_multiplier: 10,
@@ -1249,10 +1258,29 @@ impl Inner {
                 g = self.wait_group(g);
                 lap.hit(Spot::FollowWait);
             } else {
+                g = self.delay_commit(g);
                 g = self.lead(g);
                 lap.skip();
             }
         }
+    }
+
+    // Commit delay (decision 0062): bheed ho to leader fsync se pehle thoda rukta hai, taaki aur writers isi batch mein
+    // aa jaayein. Akela writer (`appended - synced` chhota) kabhi nahi rukta. `syncing = true` rakhte hain taaki
+    // doosra koi leader na bane; `lead` use waise bhi `true` karta hai.
+    fn delay_commit<'a>(&'a self, mut g: MutexGuard<'a, Group>) -> MutexGuard<'a, Group> {
+        let delay = self.options.commit_delay_us;
+        if delay == 0 || g.appended - g.synced < self.options.commit_siblings {
+            return g;
+        }
+        g.syncing = true;
+        drop(g);
+        // `sleep` nahi: Windows par uska tick ~0.5 ms+ hai, humein microseconds chahiye.
+        let until = Instant::now() + Duration::from_micros(delay);
+        while Instant::now() < until {
+            std::thread::yield_now();
+        }
+        self.lock_group()
     }
 
     fn wait_group<'a>(&self, g: MutexGuard<'a, Group>) -> MutexGuard<'a, Group> {
@@ -2915,6 +2943,11 @@ impl Db {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .crash_next_rewrite(point);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_sync_leader(&self) -> bool {
+        self.inner.lock_group().syncing
     }
 
     // Sirf tests: har fsync se pehle `hook` chalega.

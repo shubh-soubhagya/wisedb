@@ -71,6 +71,14 @@ fn run(threads: usize, level: Durability, c: &Config) {
     {
         options.async_max_late_ms = v;
     }
+    // `COMMIT_DELAY_US` / `COMMIT_SIBLINGS`: group commit delay ki A/B tulna (decision 0062).
+    let env = |name: &str| std::env::var(name).ok().and_then(|v| v.parse().ok());
+    if let Some(v) = env("COMMIT_DELAY_US") {
+        options.commit_delay_us = v;
+    }
+    if let Some(v) = env("COMMIT_SIBLINGS") {
+        options.commit_siblings = v;
+    }
     let db = Db::open_with_options(dir.path(), options).expect("open");
     let db = Arc::new(MvccDb::new(db));
     let mgr = TxnManager::open(db).expect("txn");

@@ -1661,6 +1661,58 @@ fn async_writers_never_wait_when_the_late_limit_is_off() {
     release.send(()).unwrap();
 }
 
+// ---- Group commit delay (decision 0062) ----
+
+fn delayed_db(dir: &tempfile::TempDir, delay_us: u64, siblings: u64) -> Arc<Db> {
+    let options = DbOptions {
+        sync_mode: SyncMode::EveryWrite,
+        commit_delay_us: delay_us,
+        commit_siblings: siblings,
+        ..opts(usize::MAX)
+    };
+    Arc::new(open(dir, options))
+}
+
+fn deferred_put(db: &Db, key: &str) -> u64 {
+    let mut batch = WriteBatch::new();
+    batch.put(b(key), b("v"));
+    db.write_batch_deferred(batch).unwrap()
+}
+
+#[test]
+fn commit_delay_lets_a_later_write_join_the_same_fsync() {
+    let dir = tempdir().unwrap();
+    let db = delayed_db(&dir, 1_000_000, 2);
+    deferred_put(&db, "a");
+    let second = deferred_put(&db, "b");
+    let leader = std::thread::spawn({
+        let db = Arc::clone(&db);
+        move || db.wait_durable(second).unwrap()
+    });
+    // Leader delay mein pahunch jaaye (`syncing`), tabhi teesri write: bina delay ke wo is fsync mein nahi aa sakti.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !db.has_sync_leader() {
+        assert!(Instant::now() < deadline, "koi leader bana hi nahi");
+        std::thread::yield_now();
+    }
+    let third = deferred_put(&db, "c");
+    leader.join().unwrap();
+    assert!(db.durable_ticket() >= third);
+    assert_eq!(db.stats().group_syncs, 1);
+}
+
+#[test]
+fn commit_delay_skips_a_writer_without_enough_siblings() {
+    let dir = tempdir().unwrap();
+    let db = delayed_db(&dir, 1_000_000, 3);
+    deferred_put(&db, "a");
+    let second = deferred_put(&db, "b");
+    let started = Instant::now();
+    db.wait_durable(second).unwrap();
+    // 2 < 3 siblings: 1 second ka delay nahi lagna chahiye.
+    assert!(started.elapsed() < Duration::from_millis(900));
+}
+
 // ---- MemTable insert `write` lock ke bahar (decision 0061) ----
 
 // Ek MVCC-jaisi write jo WAL mein pahunch kar MemTable insert se pehle atki hai. Lautata hai: chhodne wala sender, aur

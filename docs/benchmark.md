@@ -451,3 +451,74 @@ Aakhri column mein "sab on" se farq; hataye gaye options ke liye sabse achha aur
 
 **Lakshya < 500 ns/row:** sirf `count` par mila (3 columns). `sum` 3 columns par 500 ke aas-paas; poori row, filter, group by aur 20 columns par nahi
 mila. Bacha hua kharcha storage + MVCC + Txn (~430 ns/row) aur har maange hue text ka allocation hai; isse neeche jaane ke liye shayad columnar layout chahiye (naapa nahi).
+
+### Kaam A: safe (Strict) writes (`bench_fsync`, `bench_durability --levels strict`, decision 0062)
+
+Windows 11 Home, Ryzen 5 5500U (6C/12T), 16 GB, NVMe SSD (Micron MTFDKBA512TFK). 3 runs, **median** [min-max], khaali machine
+(`QUIET` lock). Round 1 battery par (35%), round 2 charger par.
+
+**Hadd (physics):** 1 client ka Strict txn/s ≈ 1 / fsync waqt. Yahan fsync ~2.7 ms, to ~365/s. Isse upar sirf tez disk ya
+sasta fsync le ja sakta hai; ye bug nahi hai.
+
+**Disk akeli (`bench_fsync`, 4 KiB x 1000):**
+
+| raasta | Windows ops/s | p50 / p99 us | Linux (WSL2 ext4) ops/s | p50 / p99 us |
+|---|---|---|---|---|
+| append + `sync_all` | 365 [351-392] | 2687 / 3470 | 104 [75-107] | 9343 / 14334 |
+| append + `sync_data` (A1) | 378 [377-391] | 2605 / 3252 | 108 [104-115] | 9105 / 11918 |
+| preallocated + `sync_all` (A2) | 378 [365-391] | 2601 / 3117 | 119 [116-121] | 8343 / 10263 |
+| preallocated + `sync_data` (A1 + A2) | 363 [357-388] | 2721 / 3356 | **288** [279-295] | 3435 / 4147 |
+| append + write-through (A4) | 2690 [2441-2936] | 327 / 771 | - | - |
+| preallocated + write-through (A4) | 6116 [5806-6409] | 141 / 309 | - | - |
+
+- **A1 / A2 Windows par:** 4% se kam, nahi apnaya.
+- **Linux par A1 + A2 saath mein 2.7x** (akele akele 4% aur 14%). Engine mein **nahi banaya**: WSL mein cargo nahi, to asli
+  WisedB bench aur crash tests Linux par chala nahi sakte, aur WSL2 ki virtual disk asli Linux disk nahi. Khula kaam.
+- **A4 write-through:** 7-17x, par durable tabhi jab disk ka write cache power-safe ho (aam laptop SSD par nahi maana ja
+  sakta). Sirf record kiya; engine mein nahi.
+- **A5 (lock ke bahar kaam):** pehle se theek. Encode `write` lock se pehle, aur leader `pending` `take` karke write + fsync
+  bina kisi lock ke karta hai. Koi badlav nahi.
+
+**A3 commit delay (`COMMIT_DELAY_US`, `commit_siblings` 4), txn/s:**
+
+| round | threads | 0 (pehle) | 50 us | **200 us** | 500 us |
+|---|---|---|---|---|---|
+| 1 | 1 | 357 [45-369] | 364 [362-378] | 356 [131-360] | 351 [59-371] |
+| 1 | 16 | 2870 [412-2885] | 3694 [3669-3758] | **4024** [1258-4115] | 3616 [2171-3717] |
+| 1 | 64 | 10101 [2854-10472] | 11734 [10971-11764] | **11318** [11017-11580] | 12518 [12220-12673] |
+| 2 | 4 | 779 [678-806] | 794 [755-831] | 812 [777-821] | - |
+| 2 | 8 | 1390 [161-1394] | 1655 [1629-1730] | **1859** [1842-1912] | - |
+| 2 | 16 | 2841 [2558-2880] | 3263 [2375-3284] | **3543** [3457-3561] | - |
+| 2 | 64 | 10108 [10001-10189] | 10689 [1395-11089] | **11674** [11669-11876] | - |
+
+p99 (us) aur fsync/txn, median:
+
+| round | threads | p99: 0 / 50 / 200 / 500 | fsync/txn: 0 / 50 / 200 / 500 |
+|---|---|---|---|
+| 1 | 1 | 5092 / 3409 / 4151 / 4540 | 1 / 1 / 1 / 1 |
+| 1 | 16 | 7289 / 6910 / 6487 / 8673 | 0.123 / 0.093 / 0.084 / 0.085 |
+| 1 | 64 | 8581 / 7509 / 8882 / 8219 | 0.031 / 0.027 / 0.026 / 0.022 |
+| 2 | 4 | 9362 / 7192 / 7324 / - | 0.444 / 0.450 / 0.436 / - |
+| 2 | 8 | 7788 / 7440 / 6905 / - | 0.243 / 0.204 / 0.178 / - |
+| 2 | 16 | 7556 / 7951 / 7745 / - | 0.123 / 0.105 / 0.092 / - |
+| 2 | 64 | 8892 / 8454 / 8243 / - | 0.031 / 0.028 / 0.026 / - |
+
+Min wale bahut chhote numbers ek-ek run ke disk stall hain (us run mein fsync/s hi gir gaya), isliye median.
+
+**Jeeta: 200 us (naya default).** 8 / 16 / 64 threads par +34% / +25% / +15% (round 1: 16 par +40%, 64 par +12%), p99 3.5% se
+zyada kharab nahi, 1 aur 4 threads par farq nahi. 50 us round 2 mein 64 par sirf +6%; 500 us par 16 threads ka p99 19%
+kharab. `--commit-delay-us 0` se band. **Naapa nahi:** tez disk (fsync < 1 ms) aur Linux par commit delay.
+
+### Kaam E: single-thread schema guard ka kharcha
+
+Decision 0042 wala ~21% ab nahi dikhta. Wahi laptop, battery par, 3 runs median [min-max]:
+
+| bench | threads | guard ke bina | guard ke saath | farq |
+|---|---|---|---|---|
+| `bench_guard` (Async) | 1 | 121,527 [119,125-133,695] | 118,234 [99,410-124,324] | -2.7% |
+| `bench_guard` (Async) | 8 | 240,860 [231,785-244,621] | 232,326 [228,755-237,592] | -3.5% |
+| `bench_guard` (Async) | 64 | 219,299 [215,501-220,114] | 220,800 [218,098-223,149] | +0.7% |
+| `bench_durability` Strict (`--guard`) | 1 | 358 [356-381] | 366 [360-367] | shor ke andar |
+
+Strict par p50 2681 -> 2682 us; p99 ka median 3415 -> 4284 us, par runs 3164-4593 tak hilte hain (disk). 5% ki seema ke
+andar, isliye E1 / E2 ka code nahi joda. 1 thread ke Async runs khud ~20% hilte hain.
