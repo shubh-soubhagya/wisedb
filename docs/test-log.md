@@ -31586,3 +31586,8 @@ gaye (pehli baar 5 bache the, tests sudhaare). Naap: `docs/vector-research.md` "
 data wapas aa jaata. Ab manifest dobara open tak koi edit nahi leta. Naya test
 `a_compaction_after_a_failed_commit_cannot_bring_old_data_back` (fix ke bina fail). Ek flaky test bhi pakka kiya
 (`async_writers_wait_once_the_fsync_is_too_late`: 300 ms ke bajaye counter ka intezaar).
+
+## Raft pre-vote
+
+Peeche reh gaya akela follower ab healthy leader ko nahi hata sakta (`enable_pre_vote`). Test
+`a_follower_that_misses_heartbeats_does_not_unseat_the_leader` (fix ke bina 20/20 fail).

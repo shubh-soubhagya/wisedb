@@ -128,6 +128,9 @@ impl RaftNode {
             election_timeout_min: opts.election_min_ms,
             election_timeout_max: opts.election_max_ms,
             heartbeat_interval: opts.heartbeat_ms,
+            // Pre-vote (openraft mein default band): jis node ko kuch der heartbeat na mile wo pehle poochhta hai ki vote
+            // milega bhi. Bina iske wo term badha leta hai aur agle heartbeat par achha-bhala leader gaddi chhod deta hai.
+            enable_pre_vote: Some(true),
             snapshot_policy: SnapshotPolicy::LogsSinceLast(opts.snapshot_every),
             max_in_snapshot_log_to_keep: opts.keep_after_snapshot,
             ..Default::default()

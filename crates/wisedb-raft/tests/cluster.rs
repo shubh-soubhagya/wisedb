@@ -20,6 +20,8 @@ struct Net {
     nodes: Mutex<HashMap<String, Arc<RaftNode>>>,
     // Partition: in addresses ka network kata hua hai (inke aane-jaane wale sab RPC fail).
     isolated: Mutex<HashSet<String>>,
+    // In addresses tak leader ka `append` (heartbeat bhi) nahi pahunchta; baaki sab RPC chalte hain.
+    deaf: Mutex<HashSet<String>>,
 }
 
 // (network, is transport ke owner node ka address)
@@ -35,7 +37,7 @@ impl Transport for MemTransport {
         let cut = {
             let iso = self.0.isolated.lock().unwrap();
             iso.contains(&addr) || iso.contains(&self.1)
-        };
+        } || (kind == "append" && self.0.deaf.lock().unwrap().contains(&addr));
         let node = self.0.nodes.lock().unwrap().get(&addr).cloned();
         Box::pin(async move {
             match node {
@@ -493,6 +495,39 @@ async fn partitioned_old_leader_is_stale_for_eventual_and_refused_for_strong() {
         .await
         .expect("barrier atak gaya");
     assert!(t.is_err(), "kata hua purana leader STRONG read de gaya");
+}
+
+// Ek follower ko kuch der heartbeat na mile (CPU / disk atakne jaisa) to wo akela leader ko nahi gira sakta: pre-vote mein
+// baaki nodes mana karte hain aur term nahi badhta. Bina pre-vote ke wo term badha leta, aur heartbeat wapas aate hi
+// leader `HigherVote` dekh kar gaddi chhod deta.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_follower_that_misses_heartbeats_does_not_unseat_the_leader() {
+    let c = Cluster::new(3, fast_opts()).await;
+    assert!(c.write(CREATE).await.error.is_none());
+    c.wait_rows("kw_get id kw_from t;", 0).await;
+    let leader = c.wait_leader().await;
+    let follower = c.members.iter().find(|m| m.id != leader).unwrap();
+    let term = |id: u64| {
+        let m = c.member(id).node.raft().metrics();
+        let t = m.borrow_watched().current_term;
+        t
+    };
+    let before = term(leader);
+
+    c.net.deaf.lock().unwrap().insert(follower.addr.clone());
+    // Lease (600) + election timeout (600 tak) se kaafi zyada: follower kai baar koshish karta hai.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(term(follower.id), before, "follower ne term badha diya");
+    c.net.deaf.lock().unwrap().clear();
+
+    // Heartbeat wapas: leader wahi, term wahi.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    for m in &c.members {
+        assert_eq!(m.node.leader().map(|l| l.0), Some(leader), "node {}", m.id);
+        assert_eq!(term(m.id), before, "node {}", m.id);
+    }
+    assert!(c.write(&insert(0, 5)).await.error.is_none());
+    c.wait_rows("kw_get id kw_from t;", 5).await;
 }
 
 // ---- Day 27: chaos
