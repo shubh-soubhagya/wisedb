@@ -30,26 +30,26 @@ const CENTROIDS: usize = 64;
 const MINI_BATCH: usize = 10_000;
 
 /// Point ka centroid aur us tak squared L2.
-pub(super) type Owner = (u32, f32);
+pub(crate) type Owner = (u32, f32);
 
 /// k-means ki settings.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct KMeans {
+pub(crate) struct KMeans {
     /// Kitne centroids (points ki alag values kam hon to utne hi bante hain).
-    pub(super) k: usize,
-    pub(super) seed: u64,
+    pub(crate) k: usize,
+    pub(crate) seed: u64,
     /// Centroids unit length (cosine).
-    pub(super) spherical: bool,
+    pub(crate) spherical: bool,
     /// Har chakkar mein sample ka ek hissa hi.
-    pub(super) mini_batch: bool,
-    pub(super) kernels: &'static Kernels,
+    pub(crate) mini_batch: bool,
+    pub(crate) kernels: &'static Kernels,
 }
 
 // splitmix64.
-struct Rng(u64);
+pub(crate) struct Rng(pub(crate) u64);
 
 impl Rng {
-    fn next(&mut self) -> u64 {
+    pub(crate) fn next(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let z = (self.0 ^ (self.0 >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         let z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
@@ -64,7 +64,7 @@ impl Rng {
 
 /// `0..n` mein se `want` (ya kam hon to saare), poore kram mein bikhre: har barabar tukde se ek, uske andar kahin bhi.
 /// Seedhe barabar kadam nahi: data mein dohraav ho (jaise id ke hisaab se guchhe) to kuch guchhe chhoot hi jaate.
-pub(super) fn spread(n: usize, want: usize, seed: u64) -> Vec<usize> {
+pub(crate) fn spread(n: usize, want: usize, seed: u64) -> Vec<usize> {
     let want = want.min(n);
     let mut rng = Rng(seed ^ 0x5A5A);
     (0..want)
@@ -76,7 +76,7 @@ pub(super) fn spread(n: usize, want: usize, seed: u64) -> Vec<usize> {
 }
 
 /// Unit length karo (zero vector waisa hi).
-pub(super) fn normalize(v: &mut [f32]) {
+pub(crate) fn normalize(v: &mut [f32]) {
     let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
     if norm > 0.0 {
         v.iter_mut().for_each(|x| *x /= norm);
@@ -84,7 +84,7 @@ pub(super) fn normalize(v: &mut [f32]) {
 }
 
 /// `points` mein `first` se aage ke `out.len()` points ka sabse paas wala centroid (barabari par chhota number).
-pub(super) fn nearest(
+pub(crate) fn nearest(
     kernels: &Kernels,
     centroids: &Aligned,
     points: &Aligned,
@@ -107,7 +107,7 @@ pub(super) fn nearest(
 }
 
 /// [`nearest`], saare points par, threads mein baant kar. `false` = roka gaya.
-pub(super) fn assign(
+pub(crate) fn assign(
     kernels: &Kernels,
     centroids: &Aligned,
     points: &Aligned,
@@ -121,7 +121,7 @@ pub(super) fn assign(
 
 impl KMeans {
     /// `sample` (khaali nahi) ke centroids. `None` = `work.stop` se roka gaya.
-    pub(super) fn train(&self, sample: &Aligned, work: &Work<'_>) -> Option<Aligned> {
+    pub(crate) fn train(&self, sample: &Aligned, work: &Work<'_>) -> Option<Aligned> {
         let n = sample.len();
         let mut centroids = self.init(sample, work)?;
         let k = centroids.len();

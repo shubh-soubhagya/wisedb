@@ -1,14 +1,17 @@
-//! Vector index ki kism: HNSW graph ya IVF lists. Commit log, delta, checkpoint file, retrain + swap, pk <-> node naksha
-//! dono ke liye ek hi hai (`ann.rs`, `indexer.rs`); farq sirf yahan ke methods mein.
+//! Vector index ki kism: HNSW graph, IVF lists ya DiskANN (disk par graph). Commit log, delta, checkpoint file, retrain + swap, pk <-> node naksha
+//! sab ke liye ek hi hai (`ann.rs`, `indexer.rs`); farq sirf yahan ke methods mein.
 
 use std::io;
+use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
 use crate::ann_file::{tag, Meta, Reader, Writer};
-use crate::error::Result;
-use crate::hnsw::{Hnsw, HnswParams, PlannedInsert};
-use crate::ivf::{Ivf, IvfParams, PlannedAppend};
+use crate::error::{ModelError, Result};
+use crate::hnsw::{Hnsw, HnswParams, PlannedInsert, SearchStats};
+use crate::ivf::{nprobe_for_share, Ivf, IvfParams, PlannedAppend};
+use crate::quant::Work;
 use crate::schema::VectorColDef;
+use crate::vamana::DiskAnn;
 
 /// Index ka andar wala hissa: vectors `u64` node ids par.
 // Ek index ka ek hi `Engine` hota hai: size ka farq maayne nahi rakhta, `Box` ka ek aur pointer HNSW ko dheema karta.
@@ -17,11 +20,13 @@ use crate::schema::VectorColDef;
 pub(crate) enum Engine {
     Hnsw(Hnsw),
     Ivf(Ivf),
+    Disk(DiskAnn),
 }
 
 /// Insert ka taiyaar hisaab (read lock mein bana, write lock mein likhna baaki).
 #[derive(Debug)]
 pub(crate) enum Plan {
+    /// HNSW, ya DiskANN ke RAM wale graph ka.
     Hnsw(PlannedInsert),
     Ivf(PlannedAppend),
 }
@@ -34,12 +39,21 @@ pub(crate) struct VectorLayout {
     pub(crate) parts: Vec<usize>,
 }
 
-// Dono kism par ek hi naam ka method.
+/// [`Engine::probe`] ka jawab.
+pub(crate) struct Found {
+    /// `(id, asli distance)`.
+    pub(crate) ids: Vec<(u64, f32)>,
+    /// Index ki saari rows dekhi gayi, aur `take` par kuch kata nahi.
+    pub(crate) complete: bool,
+}
+
+// Har kism par ek hi naam ka method.
 macro_rules! both {
     ($self:expr, $x:ident => $body:expr) => {
         match $self {
             Engine::Hnsw($x) => $body,
             Engine::Ivf($x) => $body,
+            Engine::Disk($x) => $body,
         }
     };
 }
@@ -56,6 +70,10 @@ impl Engine {
             };
             return Ok(Self::Ivf(Ivf::new(dim, vc.metric, params)?));
         }
+        if vc.is_disk_ann() {
+            let r = vc.hnsw.and_then(|h| h.m);
+            return Ok(Self::Disk(DiskAnn::new(dim, vc.metric, r, params.seed)?));
+        }
         let mut hnsw = Hnsw::new(dim, vc.metric, params)?;
         if vc.partition().is_some() {
             hnsw.enable_groups();
@@ -66,21 +84,69 @@ impl Engine {
     pub(crate) fn hnsw(&self) -> Option<&Hnsw> {
         match self {
             Self::Hnsw(h) => Some(h),
-            Self::Ivf(_) => None,
+            Self::Ivf(_) | Self::Disk(_) => None,
         }
     }
 
     pub(crate) fn ivf(&self) -> Option<&Ivf> {
         match self {
-            Self::Hnsw(_) => None,
+            Self::Hnsw(_) | Self::Disk(_) => None,
             Self::Ivf(i) => Some(i),
+        }
+    }
+
+    pub(crate) fn disk(&self) -> Option<&DiskAnn> {
+        match self {
+            Self::Hnsw(_) | Self::Ivf(_) => None,
+            Self::Disk(d) => Some(d),
+        }
+    }
+
+    /// Files ka folder: jo index vectors disk par rakhta hai use build / load se pehle chahiye.
+    pub(crate) fn set_home(&mut self, dir: &Path, index_id: u32) {
+        if let Self::Disk(d) = self {
+            d.set_home(dir, index_id);
         }
     }
 
     pub(crate) fn ivf_mut(&mut self) -> Option<&mut Ivf> {
         match self {
-            Self::Hnsw(_) => None,
+            Self::Hnsw(_) | Self::Disk(_) => None,
             Self::Ivf(i) => Some(i),
+        }
+    }
+
+    /// `take` sabse paas ke, `width` gehraai se (IVF: `nprobe`, DiskANN: beam), jinhe `filter` maane. `None` = index se
+    /// jawab nahi ban sakta, storage par exact chalao. HNSW ka raasta alag hai (`ann.rs`, `hybrid.rs`).
+    pub(crate) fn probe(
+        &self,
+        query: &[f32],
+        take: usize,
+        width: usize,
+        filter: Option<&dyn Fn(u64) -> bool>,
+    ) -> Result<Option<Found>> {
+        match self {
+            Self::Hnsw(_) => Err(ModelError::NotFound("IVF / disk index".into())),
+            Self::Ivf(i) => {
+                let full = width >= i.nlist();
+                let st = &mut SearchStats::default();
+                // Saari lists dekhi ja rahi hon tabhi barabari ka faisla exact ho sakta hai.
+                let ids = i.probe(query, take, width, filter, full, st)?;
+                let complete = full && ids.len() < take;
+                Ok(Some(Found { ids, complete }))
+            }
+            Self::Disk(d) => Ok(d.probe(query, take, width, filter)?.map(|ids| Found {
+                ids,
+                complete: false, // beam se bahar kya bacha ye pata nahi: poora jawab hamesha storage se
+            })),
+        }
+    }
+
+    /// Filter `share` (0..=1) rows hi maanta ho to `k` nateejon ke liye gehraai.
+    pub(crate) fn width_for_share(&self, width: usize, k: usize, share: f64) -> usize {
+        match self {
+            Self::Disk(_) => DiskAnn::width_for(width, k, share),
+            _ => nprobe_for_share(width, share),
         }
     }
 
@@ -131,21 +197,24 @@ impl Engine {
         match self {
             Self::Hnsw(h) => h.push_unlinked(id, vector, group),
             Self::Ivf(i) => i.push_unlinked(id, vector),
+            Self::Disk(d) => d.push_unlinked(id, vector),
         }
     }
 
     /// Bulk load ke jode hue vectors ko index mein jodo. `false` = `stop` se roka gaya.
-    pub(crate) fn link(&mut self, threads: usize, stop: &AtomicBool) -> bool {
-        match self {
+    pub(crate) fn link(&mut self, threads: usize, stop: &AtomicBool) -> Result<bool> {
+        Ok(match self {
             Self::Hnsw(h) => h.link_from(0, threads, stop),
             Self::Ivf(i) => i.link(threads, stop),
-        }
+            Self::Disk(d) => d.link(&Work { threads, stop })?,
+        })
     }
 
     pub(crate) fn plan_insert(&self, vector: &[f32], group: u32) -> Result<Plan> {
         Ok(match self {
             Self::Hnsw(h) => Plan::Hnsw(h.plan_insert(vector, group)?),
             Self::Ivf(i) => Plan::Ivf(i.plan_insert(vector)?),
+            Self::Disk(d) => Plan::Hnsw(d.fresh().plan_insert(vector, 0)?),
         })
     }
 
@@ -153,6 +222,7 @@ impl Engine {
         match (self, plan) {
             (Self::Hnsw(h), Plan::Hnsw(p)) => h.finish_insert(id, p)?,
             (Self::Ivf(i), Plan::Ivf(p)) => i.finish_insert(id, p),
+            (Self::Disk(d), Plan::Hnsw(p)) => d.fresh_mut().finish_insert(id, p)?,
             // Ek slot ki kism kabhi nahi badalti (settings badlein to naya slot): yahan aana hamara bug hai.
             _ => return Err(crate::ann_file::bad("insert plan doosri kism ke index ka").into()),
         }
@@ -168,6 +238,7 @@ impl Engine {
         match self {
             Self::Hnsw(h) => Box::new((0..h.nodes()).map(|n| h.node(n))),
             Self::Ivf(i) => Box::new(i.rows()),
+            Self::Disk(d) => Box::new(d.rows()),
         }
     }
 
@@ -178,6 +249,7 @@ impl Engine {
         match self {
             Self::Hnsw(h) => h.write_graph(w),
             Self::Ivf(i) => i.write_lists(w),
+            Self::Disk(d) => d.write_state(w),
         }
     }
 
@@ -185,20 +257,22 @@ impl Engine {
     pub(crate) fn write_codec(&self, w: &mut Writer) -> io::Result<()> {
         match self {
             Self::Hnsw(h) => h.write_codec(w),
-            Self::Ivf(_) => Ok(()),
+            Self::Ivf(_) | Self::Disk(_) => Ok(()),
         }
     }
 
     pub(crate) fn vector_layout(&self) -> VectorLayout {
-        match self {
-            Self::Hnsw(h) => {
-                let (tag, each) = h.vector_section();
-                VectorLayout {
-                    tag,
-                    each,
-                    parts: vec![h.nodes()],
-                }
+        let graph = |h: &Hnsw| {
+            let (tag, each) = h.vector_section();
+            VectorLayout {
+                tag,
+                each,
+                parts: vec![h.nodes()],
             }
+        };
+        match self {
+            Self::Hnsw(h) => graph(h),
+            Self::Disk(d) => graph(d.fresh()), // disk wale vectors apni file mein hain
             Self::Ivf(i) => VectorLayout {
                 tag: tag::VECTORS,
                 each: i.dim() * 4,
@@ -212,6 +286,7 @@ impl Engine {
         match self {
             Self::Hnsw(h) => h.copy_vectors(from, to, out),
             Self::Ivf(i) => i.copy_vectors(part, from, to, out),
+            Self::Disk(d) => d.fresh().copy_vectors(from, to, out),
         }
     }
 
@@ -242,6 +317,7 @@ impl Engine {
                 };
                 keys(r, rows)
             })?),
+            Self::Disk(d) => Self::Disk(d.read_state(r, meta, keys)?),
         })
     }
 }

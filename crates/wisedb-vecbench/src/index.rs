@@ -2,7 +2,7 @@
 
 use wisedb_model::{
     default_nlist, FlatIndex, Hnsw, HnswOptions, HnswParams, Ivf, IvfParams, Metric, Reorder,
-    SearchStats,
+    SearchStats, Vamana, VamanaParams,
 };
 
 use crate::data::Matrix;
@@ -275,6 +275,52 @@ impl VectorIndex for IvfFlat {
     }
 }
 
+// Ek layer ka graph, RAM mein: Vamana ya NSG jaisa. HNSW ki layer 0 ke barabar links ke liye `R = 2M`; `L` = ef_construction.
+struct Flatten {
+    params: BuildParams,
+    nsg: bool,
+    graph: Option<Vamana>,
+}
+
+impl VectorIndex for Flatten {
+    fn build(&mut self, base: &Matrix) -> Result<(), String> {
+        let (r, l) = (self.params.m * 2, self.params.ef_construction);
+        let params = if self.nsg {
+            VamanaParams::nsg(r, l)
+        } else {
+            VamanaParams {
+                r,
+                l,
+                ..VamanaParams::default()
+            }
+        };
+        let row = |i: usize| base.row(i);
+        let (n, threads) = (base.len(), self.params.threads);
+        let g = Vamana::build(base.dim, self.params.metric, params, n, row, threads)
+            .map_err(|e| e.to_string())?;
+        println!(
+            "  average padosi {:.1}, entry se pahunch {} / {n}",
+            g.mean_degree(),
+            g.reachable()
+        );
+        self.graph = Some(g);
+        Ok(())
+    }
+    fn search(&self, q: &[f32], k: usize, ef: usize, st: &mut SearchStats) -> Vec<u32> {
+        let Some(g) = &self.graph else {
+            return Vec::new();
+        };
+        g.search(q, k, ef, st)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(id, _)| id as u32)
+            .collect()
+    }
+    fn memory_bytes(&self) -> usize {
+        self.graph.as_ref().map_or(0, Vamana::memory_bytes)
+    }
+}
+
 /// Variant banao. `None` = abhi implement nahi hua (report mein "n/a"). `hnsw_flat@<spec>` = [`parse_options`],
 /// `ivf_flat@<spec>` = [`Lists::parse`].
 pub fn make(variant: &str, params: &BuildParams, dim: usize) -> Option<Box<dyn VectorIndex>> {
@@ -285,6 +331,11 @@ pub fn make(variant: &str, params: &BuildParams, dim: usize) -> Option<Box<dyn V
             params: params.clone(),
             lists: Lists::parse(spec)?,
             index: None,
+        })),
+        "vamana" | "nsg" => Some(Box::new(Flatten {
+            params: params.clone(),
+            nsg: name == "nsg",
+            graph: None,
         })),
         "hnsw_flat" => {
             let (options, reorder) = parse_spec(spec)?;

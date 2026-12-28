@@ -1,4 +1,4 @@
-//! IVF aur HNSW index par search, transaction ke snapshot ke saath.
+//! IVF, HNSW aur DiskANN index par search, transaction ke snapshot ke saath.
 //!
 //! Index hamesha taaza commits ka hota hai, snapshot kisi bhi waqt ka. Teen tarah ki rows ki index wali jagah is snapshot
 //! ke liye bharose layak nahi:
@@ -14,7 +14,8 @@
 //! bachi ho, to storage par exact search:
 //! dheema, par sahi.
 //!
-//! `nprobe >= nlist` = brute force ka hi jawab, barabari ka kram (pk) samet.
+//! `nprobe >= nlist` = brute force ka hi jawab, barabari ka kram (pk) samet. DiskANN mein `nprobe` ki jagah beam: wo poore data
+//! jitni ho jaaye, ya disk file kharab nikle, to wahi exact search.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -24,9 +25,7 @@ use wisedb_storage::WorkMem;
 use crate::ann::{ann_epoch, AnnIndex, ModelTxn};
 use crate::encoding::{decode_key, encode_key};
 use crate::error::{ModelError, Result};
-use crate::hnsw::SearchStats;
 use crate::indexer::{decode_log_value, log_from, split_log_key, trim_mark, Slot};
-use crate::ivf::nprobe_for_share;
 use crate::keys::{ann_log_prefix, prefix_end, vector_prefix};
 use crate::schema::{TableSchema, VectorColDef};
 use crate::store::{ModelStore, VectorHit};
@@ -83,9 +82,9 @@ pub(crate) struct Aside {
 }
 
 impl ModelTxn {
-    /// Is slot mein IVF index hai? (Schema se nahi: purana transaction purani settings dekh sakta hai.)
+    /// Is slot ka index is module se chalta hai (IVF ya DiskANN)? (Schema se nahi: purana transaction purani settings dekh sakta hai.)
     pub(crate) fn is_ivf(&self, slot: &Slot) -> Result<bool> {
-        self.db.with_graph(slot, |g| Ok(g.engine.ivf().is_some()))
+        self.db.with_graph(slot, |g| Ok(g.engine.hnsw().is_none()))
     }
 
     // Is snapshot ka vector; `None` = row nahi, NULL, ya expire.
@@ -187,7 +186,6 @@ impl ModelTxn {
             let Some(newer) = g.newer_rows(changes) else {
                 return Ok(None);
             };
-            let ivf = g.ivf()?;
             let accept = |id: u64| {
                 g.rev.get(&id).is_some_and(|pk| {
                     q.only.is_none_or(|set| set.contains(pk.as_slice()))
@@ -198,18 +196,12 @@ impl ModelTxn {
             // Aam haal mein kuch chhaantna nahi: tab har candidate par hash lookup bhi nahi.
             let plain = q.only.is_none() && changes.all.is_empty() && newer.is_empty();
             let filter: Option<&dyn Fn(u64) -> bool> = if plain { None } else { Some(&accept) };
-            let full = nprobe >= ivf.nlist();
-            // Saari lists dekhi ja rahi hon tabhi barabari ka faisla exact ho sakta hai.
-            let ids = ivf.probe(
-                q.query,
-                take,
-                nprobe,
-                filter,
-                full,
-                &mut SearchStats::default(),
-            )?;
-            let complete = full && ids.len() < take;
-            let mut found: Vec<Scored> = ids
+            let Some(probed) = g.engine.probe(q.query, take, nprobe, filter)? else {
+                return Ok(None);
+            };
+            let complete = probed.complete;
+            let mut found: Vec<Scored> = probed
+                .ids
                 .into_iter()
                 .filter_map(|(id, d)| Some((d, g.rev.get(&id)?.clone())))
                 .collect();
@@ -243,8 +235,16 @@ impl ModelTxn {
         let (mut take, mut nprobe) = (k, nprobe.max(1));
         if let Some(set) = q.only {
             // Maanne wali rows kam hon to unke paas wale `k` zyada lists mein phaile hote hain.
-            let live = self.db.with_graph(q.slot, |g| Ok(g.len()))?;
-            nprobe = nprobe_for_share(nprobe, set.len() as f64 / live.max(1) as f64);
+            let disk;
+            (nprobe, disk) = self.db.with_graph(q.slot, |g| {
+                let share = set.len() as f64 / g.len().max(1) as f64;
+                let width = g.engine.width_for_share(nprobe, k, share);
+                Ok((width, g.engine.disk().is_some()))
+            })?;
+            // Disk graph mein beam ka har node ek read hai: matching rows itni hi hon to seedhe unhe hi padho.
+            if disk && set.len() <= nprobe {
+                return self.exact(q, k, work);
+            }
         }
         loop {
             let Some(probed) = self.ivf_probe(q, &changes, take, nprobe)? else {

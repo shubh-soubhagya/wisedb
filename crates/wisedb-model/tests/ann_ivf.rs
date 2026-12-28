@@ -560,7 +560,7 @@ fn unusable_files_fall_back_to_a_full_build() {
         b[at] ^= 0x10;
         check(&s, &b, &format!("byte {at}"));
     }
-    for version in [1, 2, 3, 5] {
+    for version in [1, 2, 3, 5, 6] {
         let mut b = good.clone();
         b[8] = version;
         check(&s, &b, &format!("version {version}"));

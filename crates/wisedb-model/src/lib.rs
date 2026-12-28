@@ -29,6 +29,7 @@ pub mod schema;
 pub mod simd;
 pub mod stats;
 pub mod store;
+pub mod vamana;
 pub mod vector;
 
 pub use ann::{ConflictRow, ModelCommitHandle, ModelDb, ModelTxn};
@@ -58,6 +59,10 @@ pub use schema::{
 };
 pub use stats::{stat_value, ColumnStats, TableStats, TermStats};
 pub use store::{Keyed, ModelStore, Spare, VectorHit, WideRow};
+pub use vamana::{
+    prefilter_threshold_disk, DiskAnnMetrics, DiskBuilder, DiskIndex, DiskOptions, DiskSearch,
+    DiskStats, DiskTarget, Vamana, VamanaParams, DEFAULT_SEARCH_LIST,
+};
 /// Commit / table ka durability level (Day 40).
 pub use wisedb_storage::Durability;
 /// Table ki compaction strategy aur column family ke numbers (Day 49-50).

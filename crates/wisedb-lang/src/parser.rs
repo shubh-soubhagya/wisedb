@@ -1098,6 +1098,11 @@ impl Language {
                         nprobe: uint(c, "nprobe")?,
                         recall: uint(c, "recall")?,
                     }
+                } else if cmd.disk_ann {
+                    IndexKind::DiskAnn {
+                        m: uint(c, "m")?,
+                        ef: uint(c, "ef")?,
+                    }
                 } else if first_desc || cmd.unique || !more.is_empty() {
                     IndexKind::Ordered {
                         first_desc,

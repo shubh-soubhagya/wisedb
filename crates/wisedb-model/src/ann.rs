@@ -53,6 +53,7 @@ use crate::schema::{
 };
 use crate::stats::CatalogCache;
 use crate::store::{Keyed, ModelStore, VectorHit, WideRow};
+use crate::vamana::DiskAnnMetrics;
 use crate::Durability;
 use wisedb_storage::CompactionStrategy;
 
@@ -71,7 +72,7 @@ pub(crate) struct Entry {
     pub(crate) ts: u64,
 }
 
-/// Ek vector column ka index (HNSW graph ya IVF lists) + pk <-> node id ka naksha.
+/// Ek vector column ka index (HNSW graph, IVF lists ya DiskANN) + pk <-> node id ka naksha.
 #[derive(Debug)]
 pub struct AnnIndex {
     pub(crate) engine: Engine,
@@ -158,7 +159,7 @@ impl AnnIndex {
         self.indexed_ts = ts;
         self.changed_ts = ts;
         self.recent_from = ts;
-        if !self.engine.link(linkers, stop) {
+        if !self.engine.link(linkers, stop)? {
             return Ok(false);
         }
         let codec = Codec::new(self.quantization, self.engine.dim());
@@ -175,6 +176,7 @@ impl AnnIndex {
     pub(crate) fn needs_retrain(&self) -> bool {
         match &self.engine {
             Engine::Ivf(i) => i.needs_retrain(),
+            Engine::Disk(d) => d.needs_merge(),
             Engine::Hnsw(h) if h.is_quantized() => h.needs_retrain(),
             Engine::Hnsw(h) => !self.quantization.is_none() && h.len() >= QUANTIZE_FROM,
         }
@@ -231,6 +233,7 @@ impl AnnIndex {
                     let lend = |f: &mut dyn FnMut(&Ivf)| f(i);
                     tune_on(&lend, target, TUNE_K, TUNE_SAMPLES, &Work { threads, stop })
                 }
+                Engine::Disk(_) => None, // schema is par recall target leta hi nahi
             };
             if let Some(ef) = tuned {
                 self.set_tuned_ef(ef);
@@ -245,13 +248,13 @@ impl AnnIndex {
 
     /// Graph; ye IVF index ho to `Err`.
     pub(crate) fn hnsw(&self) -> Result<&Hnsw> {
-        let wrong = || ModelError::NotFound("HNSW graph (ye index IVF hai)".into());
+        let wrong = || ModelError::NotFound("HNSW graph (ye index doosri kism ka hai)".into());
         self.engine.hnsw().ok_or_else(wrong)
     }
 
     /// IVF index; ye graph ho to `Err`.
     pub(crate) fn ivf(&self) -> Result<&Ivf> {
-        let wrong = || ModelError::NotFound("IVF index (ye index HNSW hai)".into());
+        let wrong = || ModelError::NotFound("IVF index (ye index doosri kism ka hai)".into());
         self.engine.ivf().ok_or_else(wrong)
     }
 
@@ -487,6 +490,11 @@ impl ModelDb {
     /// IVF index ke drift ke naap. `None` = index abhi bana nahi, ya HNSW hai.
     pub fn ivf_metrics(&self, vector_index_id: u32) -> Option<IvfMetrics> {
         self.indexer.ivf_metrics(vector_index_id)
+    }
+
+    /// DiskANN index mein kitna disk par, kitna RAM mein. `None` = index abhi bana nahi, ya doosri kism ka.
+    pub fn disk_ann_metrics(&self, vector_index_id: u32) -> Option<DiskAnnMetrics> {
+        self.indexer.disk_ann_metrics(vector_index_id)
     }
 
     /// IVF index mein sirf lists tedhi hui hon (ek list bahut badi) to poore retrain ki jagah badi list ko do mein
@@ -1014,7 +1022,7 @@ impl ModelTxn {
         Ok(())
     }
 
-    /// Vector column par ANN (HNSW, ya `settings.ivf` ho to IVF) index chalu karo: schema mein settings likhta hai. Naya schema lautata hai.
+    /// Vector column par ANN (HNSW; `settings.ivf` ho to IVF, `settings.disk_ann` ho to DiskANN) index chalu karo: schema mein settings likhta hai. Naya schema lautata hai.
     /// Pehle se ho to settings badal jaati hain (graph agli baar phir se banta hai).
     pub fn enable_ann(
         &mut self,
@@ -1278,7 +1286,7 @@ impl ModelTxn {
         let slot = self.db.index(vc)?;
         self.db.with_graph(&slot, |g| {
             Ok(g.tuned_ef().map(|tuned| match g.engine {
-                Engine::Hnsw(_) => Hnsw::ef_for_k(tuned, k),
+                Engine::Hnsw(_) | Engine::Disk(_) => Hnsw::ef_for_k(tuned, k),
                 Engine::Ivf(_) => crate::ivf::nprobe_for_k(tuned, k),
             }))
         })
@@ -1296,7 +1304,7 @@ impl ModelTxn {
     }
 
     /// Approximate (HNSW / IVF) search. `ef` beam ki chaudai (bada = behtar recall, dheema; `max(ef, k)` use hota hai).
-    /// IVF index par `ef` = `nprobe`, kitni lists dekhni hain; saari lists ho to jawab [`Self::vector_search`] wala hi.
+    /// DiskANN par `ef` = beam ke candidates. IVF index par `ef` = `nprobe`, kitni lists dekhni hain; saari lists ho to jawab [`Self::vector_search`] wala hi.
     ///
     /// Graph pehli baar storage ke vectors se banta hai (bade table par kuch der). Nateeje is transaction ke snapshot
     /// par verify hote hain (upar module doc dekho). Barabari par pk order.

@@ -138,10 +138,10 @@ pub struct IvfSettings {
     pub nprobe: Option<usize>,
 }
 
-/// ANN index ke settings: HNSW, ya `ivf` ho to IVF. `None` fields = default.
+/// ANN index ke settings: HNSW; `ivf` ho to IVF, `disk_ann` ho to DiskANN. `None` fields = default.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HnswSettings {
-    /// Graph ka `M` (neighbours).
+    /// Graph ka `M` (neighbours). DiskANN: har node ke zyada se zyada padosi (`R`).
     pub m: Option<usize>,
     /// Search ka default `ef` (beam ki chaudai).
     pub ef: Option<usize>,
@@ -157,6 +157,9 @@ pub struct HnswSettings {
     /// Day 64: `Some` = graph ki jagah IVF index. Tab `m`, `ef`, `quantization` aur `partition` nahi.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ivf: Option<IvfSettings>,
+    /// Day 65: graph aur vectors SSD par, RAM mein sirf PQ codes. `m` aur `ef` (search ki beam) ke alawa kuch nahi.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disk_ann: bool,
 }
 
 /// Vector column ka index-setting.
@@ -171,7 +174,7 @@ pub struct VectorColDef {
     /// Vector key space ka id (catalog table banate waqt bharta hai; naya schema banate waqt 0 rakho).
     #[serde(default)]
     pub index_id: u32,
-    /// `Some` = is column par ANN (HNSW ya IVF) index bana hai; `None` = sirf exact (brute-force) search.
+    /// `Some` = is column par ANN (HNSW, IVF ya DiskANN) index bana hai; `None` = sirf exact (brute-force) search.
     #[serde(default)]
     pub hnsw: Option<HnswSettings>,
 }
@@ -185,6 +188,11 @@ impl VectorColDef {
     /// IVF index ho to uski settings.
     pub fn ivf(&self) -> Option<IvfSettings> {
         self.hnsw.and_then(|h| h.ivf)
+    }
+
+    /// DiskANN index?
+    pub fn is_disk_ann(&self) -> bool {
+        self.hnsw.is_some_and(|h| h.disk_ann)
     }
 }
 
@@ -288,6 +296,8 @@ pub struct TableSchema {
 
 /// IVF ki lists ki upari seema (isse aage centroids dhoondhna hi list scan se mehnga).
 const MAX_NLIST: usize = 1 << 20;
+/// DiskANN ke padosi: isse zyada par node ke links hi kai sectors le lete.
+const MAX_DEGREE: usize = 512;
 
 fn invalid(msg: impl Into<String>) -> ModelError {
     ModelError::InvalidSchema(msg.into())
@@ -471,6 +481,21 @@ impl TableSchema {
             }
             if !seen.insert(v.col) {
                 return Err(invalid(format!("`{}` do baar vector_cols mein", col.name)));
+            }
+            if let Some(h) = v.hnsw.filter(|h| h.disk_ann) {
+                if h.ivf.is_some() || h.partition.is_some() || !h.quantization.is_none() {
+                    return Err(invalid(
+                        "disk_ann index par ivf / partition column / quantization nahi",
+                    ));
+                }
+                if h.recall.is_some() {
+                    return Err(invalid("disk_ann index par recall target nahi, ef do"));
+                }
+                if h.m.is_some_and(|m| !(2..=MAX_DEGREE).contains(&m)) || h.ef == Some(0) {
+                    return Err(invalid(format!(
+                        "disk_ann: m 2..={MAX_DEGREE} aur ef kam se kam 1"
+                    )));
+                }
             }
             if let (Some(h), Some(ivf)) = (v.hnsw, v.ivf()) {
                 if h.partition.is_some() {

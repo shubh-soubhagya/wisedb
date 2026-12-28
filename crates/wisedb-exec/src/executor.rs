@@ -12,11 +12,11 @@ use std::sync::Arc;
 use serde_json::Value;
 use wisedb_lang::{Expr, IndexKind, KeySpec, Op, OrderKey, PathAssign, Projection, ReadCheck};
 use wisedb_model::{
-    default_nlist, prefilter_threshold, prefilter_threshold_ivf, CheckedOptions, ColType,
-    ColumnDef, ConflictMode, DataModel, Datum, Filter, FilterEstimate, HnswSettings, HybridOptions,
-    HybridResult, HybridStrategy, IndexDef, IvfSettings, JsonPath, MergeKind, Metric, ModelDb,
-    ModelTxn, PathSeg, Spare, TableSchema, VectorColDef, DEFAULT_NPROBE, LIST_KEY_US,
-    MAX_JSON_DEPTH, SCAN_ROW_US,
+    default_nlist, prefilter_threshold, prefilter_threshold_disk, prefilter_threshold_ivf,
+    CheckedOptions, ColType, ColumnDef, ConflictMode, DataModel, Datum, Filter, FilterEstimate,
+    HnswSettings, HybridOptions, HybridResult, HybridStrategy, IndexDef, IvfSettings, JsonPath,
+    MergeKind, Metric, ModelDb, ModelTxn, PathSeg, Spare, TableSchema, VectorColDef,
+    DEFAULT_NPROBE, LIST_KEY_US, MAX_JSON_DEPTH, SCAN_ROW_US,
 };
 use wisedb_storage::{Component, MemoryAccountant, MemoryUsage, Reservation, Ts, WorkMem};
 
@@ -694,7 +694,17 @@ impl Executor {
                             recall: recall_target(recall, ef.map(|_| "ef"))?,
                             quantization,
                             partition,
-                            ivf: None,
+                            ..HnswSettings::default()
+                        };
+                        txn.enable_ann(&table, &col, settings)?;
+                    }
+                    IndexKind::DiskAnn { m, ef } => {
+                        self.table(txn, &table)?;
+                        let settings = HnswSettings {
+                            m,
+                            ef,
+                            disk_ann: true,
+                            ..HnswSettings::default()
                         };
                         txn.enable_ann(&table, &col, settings)?;
                     }
@@ -1648,6 +1658,7 @@ impl Executor {
             prefilter_threshold: match in_graph.or(stats.map(|s| s.rows)) {
                 Some(rows) => match vc.ivf() {
                     Some(ivf) => prefilter_threshold_ivf(rows, k, ef, lists(ivf, rows)),
+                    None if vc.is_disk_ann() => prefilter_threshold_disk(rows, k, ef),
                     None => prefilter_threshold(rows, ef),
                 },
                 None => HybridOptions::default().prefilter_threshold,

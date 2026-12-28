@@ -305,6 +305,8 @@ pub struct Command {
     pub hnsw: bool,
     /// `CreateIndex` IVF vector index hai (`index = "ivf"`).
     pub ivf: bool,
+    /// `CreateIndex` DiskANN vector index hai (`index = "disk_ann"`).
+    pub disk_ann: bool,
     /// `CreateIndex` unique hai (`index = "unique"`).
     pub unique: bool,
     /// `CreateIndex` inverted (JSON) index hai (`index = "inverted"`).
@@ -721,8 +723,9 @@ impl Language {
             let unique = rc.index.as_deref() == Some("unique");
             let inverted = rc.index.as_deref() == Some("inverted");
             let ivf = rc.index.as_deref() == Some("ivf");
+            let disk_ann = rc.index.as_deref() == Some("disk_ann");
             let hnsw = match rc.index.as_deref() {
-                None | Some("secondary" | "unique" | "inverted" | "ivf") => false,
+                None | Some("secondary" | "unique" | "inverted" | "ivf" | "disk_ann") => false,
                 Some("hnsw") => true,
                 Some(x) => return Err(invalid(format!("command `{name}`: anjaana index `{x}`"))),
             };
@@ -734,7 +737,7 @@ impl Language {
             // Vector index ke options: kaunsa kis kism par.
             for (n, _, _) in &present {
                 let (allowed, on) = match n.as_str() {
-                    "m" | "ef" => (hnsw, "\"hnsw\""),
+                    "m" | "ef" => (hnsw || disk_ann, "\"hnsw\" / \"disk_ann\""),
                     // `partition` naam ka slot wide-column `CreateTable` mein bhi hai
                     "partition" => (hnsw || kind != OpKind::CreateIndex, "\"hnsw\""),
                     "nlist" | "nprobe" => (ivf, "\"ivf\""),
@@ -766,7 +769,7 @@ impl Language {
                         "command `{name}`: zaroori slot `col` ya `cols` (dono nahi) chahiye"
                     )));
                 }
-                if (hnsw || ivf) && any("cols") {
+                if (hnsw || ivf || disk_ann) && any("cols") {
                     return Err(invalid(format!(
                         "command `{name}`: vector index ek hi `col` leta hai"
                     )));
@@ -926,6 +929,7 @@ impl Language {
                 model,
                 hnsw,
                 ivf,
+                disk_ann,
                 unique,
                 inverted,
                 levels,

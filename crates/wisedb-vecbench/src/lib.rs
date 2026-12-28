@@ -3,6 +3,7 @@
 pub mod ab;
 pub mod chart;
 pub mod data;
+pub mod disk;
 pub mod drift;
 pub mod filter;
 pub mod index;

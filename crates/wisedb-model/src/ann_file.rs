@@ -16,6 +16,9 @@
 //! Version 4 (Day 64) = IVF index (`ivf/persist.rs`): META, CENTROIDS, LISTS, KEYS, VECTORS, END. META ke aakhri do
 //! khaali bytes mein se pehla index ki kism hai (HNSW = 0, isliye purani files wahi).
 //!
+//! Version 5 (Day 65) = DiskANN index (`vamana/live.rs`): META, DISK (kaunsi `.dann` file, uske tombstones), phir RAM wale naye
+//! vectors ka graph: NODES, LINKS0, UPPER, KEYS (sab rows ki), VECTORS, END.
+//!
 //! File sirf **cache** hai: source of truth storage ke vectors hain. Isliye kuch bhi shak ho (version, crc, lambai,
 //! params, epoch) to file chhod di jaati hai aur graph vectors se dobara banta hai.
 
@@ -36,6 +39,8 @@ const FORMAT_V2: u8 = 2;
 const FORMAT_V3: u8 = 3;
 /// IVF index ki file.
 const FORMAT_V4: u8 = 4;
+/// DiskANN index ki file.
+const FORMAT_V5: u8 = 5;
 // Disk IO itne bade tukdon mein.
 const IO_BUFFER: usize = 1 << 20;
 
@@ -54,6 +59,7 @@ pub(crate) mod tag {
     pub(crate) const PARTS: u8 = 11;
     pub(crate) const CENTROIDS: u8 = 12;
     pub(crate) const LISTS: u8 = 13;
+    pub(crate) const DISK: u8 = 14;
 }
 
 /// Kharab / na samajh aane wali file ka error.
@@ -101,6 +107,7 @@ pub(crate) struct Meta {
     pub(crate) nodes: u64,
     /// Entry node aur uska level (`nodes == 0` par bekaar).
     pub(crate) entry: (u32, u32),
+    /// HNSW ka rng; DiskANN mein uski `.dann` file ka number (0 = file nahi).
     pub(crate) rng_state: u64,
     pub(crate) next_node: u64,
     /// `ef` kis recall target (percent) ke liye tune hua; 0 = koi target nahi.
@@ -113,8 +120,16 @@ pub(crate) struct Meta {
     pub(crate) coded: bool,
     /// Partition column (`columns` mein jagah).
     pub(crate) partition: Option<u32>,
-    /// IVF index? (`false` = HNSW)
-    pub(crate) ivf: bool,
+    /// Index ki kism.
+    pub(crate) kind: Kind,
+}
+
+/// META mein index ki kism; number file mein jaata hai.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Hnsw = 0,
+    Ivf = 1,
+    Disk = 2,
 }
 
 /// Metric ka file wala number.
@@ -158,7 +173,9 @@ impl Meta {
 
     // Is index ki file ka version.
     fn version(&self) -> u8 {
-        if self.ivf {
+        if self.kind == Kind::Disk {
+            FORMAT_V5
+        } else if self.kind == Kind::Ivf {
             FORMAT_V4
         } else if self.partition.is_some() {
             FORMAT_V3
@@ -191,7 +208,7 @@ impl Meta {
         w.u8(u8::from(self.coded))?;
         // 0 = partition nahi (purani files mein yahan zero hi hain), warna column + 1.
         w.u32(self.partition.map_or(0, |c| c + 1))?;
-        w.u8(u8::from(self.ivf))?;
+        w.u8(self.kind as u8)?;
         w.u8(0)?; // aage ke liye khaali jagah
         w.end()
     }
@@ -219,7 +236,12 @@ impl Meta {
             quantization: quantization_of(r.u8()?)?,
             coded: r.u8()? != 0,
             partition: r.u32()?.checked_sub(1),
-            ivf: r.u8()? != 0,
+            kind: match r.u8()? {
+                0 => Kind::Hnsw,
+                1 => Kind::Ivf,
+                2 => Kind::Disk,
+                _ => return Err(bad("anjaani index ki kism")),
+            },
         };
         r.u8()?; // khaali jagah
         r.end()?;
@@ -323,7 +345,7 @@ impl Reader {
         if &head[..8] != MAGIC {
             return Err(bad("magic galat"));
         }
-        if !(FORMAT_V1..=FORMAT_V4).contains(&head[8]) {
+        if !(FORMAT_V1..=FORMAT_V5).contains(&head[8]) {
             return Err(bad(format!("anjaana format version {}", head[8])));
         }
         let meta = Meta::read(&mut r)?;

@@ -217,6 +217,29 @@ fn every_op_type_parses() {
     ] {
         assert!(l.parse(bad).is_err(), "{bad}");
     }
+    // Day 65: DiskANN index, sirf `m` aur `ef` ke saath.
+    for (text, m, ef) in [
+        ("kw_make kw_ann docs.emb kw_on_disk", None, None),
+        (
+            "kw_make kw_ann docs.emb kw_on_disk kw_m 48 kw_ef 90",
+            Some(48),
+            Some(90),
+        ),
+    ] {
+        let (col, got) = ivf(text);
+        assert_eq!((col.as_str(), &got), ("emb", &IndexKind::DiskAnn { m, ef }));
+        let json = serde_json::to_string(&got).unwrap();
+        assert_eq!(serde_json::from_str::<IndexKind>(&json).unwrap(), got);
+    }
+    for bad in [
+        "kw_recall 90",
+        "kw_count 8",
+        "kw_split_by team",
+        "kw_quant kw_sq",
+    ] {
+        let text = format!("kw_make kw_ann docs.emb kw_on_disk {bad}");
+        assert!(l.parse(&text).is_err(), "{bad}");
+    }
     // Day 63 tak ke Raft entry ke bytes.
     let old = r#"{"Hnsw":{"m":8,"ef":50,"recall":95,"partition":"team"}}"#;
     let old: IndexKind = serde_json::from_str(old).unwrap();

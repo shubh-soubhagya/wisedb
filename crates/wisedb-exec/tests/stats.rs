@@ -382,6 +382,53 @@ fn an_ivf_index_answers_like_an_exact_search() {
     }
 }
 
+// Day 65: DiskANN index DDL se. Beam poori table jitni: jawab bina index wali table jaisa, har planner raaste par; default
+// beam par bhi ginti poori aur filter sahi.
+#[test]
+fn a_disk_ann_index_answers_like_an_exact_search() {
+    let env = Env::new(&[
+        "kw_make kw_tbl v (id t_int, n t_int, c t_int, e t_vec(4)) kw_key (id)",
+        "kw_make kw_idx v . c",
+        "kw_make kw_tbl w (id t_int, n t_int, c t_int, e t_vec(4)) kw_key (id)",
+    ]);
+    for table in ["v", "w"] {
+        env.fill(&format!("kw_put {table} (id, n, c, e)"), 3000, |i| {
+            format!("({i}, {i}, {}, {})", i64::from(i % 300 == 0), point(i))
+        });
+    }
+    let ask = |table: &str, cond: &str| {
+        let cond = if cond.is_empty() {
+            String::new()
+        } else {
+            format!("kw_when {cond}")
+        };
+        format!("kw_near 5 kw_in {table} . e kw_to [50, 50, 50, 50] {cond}")
+    };
+    let conds = ["", "n < 1200", "n < 3", "c == 0", "c == 1", "n > 5000"];
+    for (ddl, all) in [("kw_m 16 kw_ef 3000", true), ("", false)] {
+        env.auto(&format!("kw_make kw_ann v . e kw_on_disk {ddl}"));
+        for stats in [false, true] {
+            if stats {
+                env.auto("kw_analyze v");
+            }
+            for cond in conds {
+                let (got, want) = (near(&env, &ask("v", cond)), near(&env, &ask("w", cond)));
+                assert_eq!(got.len(), want.len(), "{ddl} {cond}");
+                if all {
+                    assert_eq!(got, want, "{cond}");
+                }
+                let (used, _, _) = env.explain(&ask("v", cond));
+                assert!(used.starts_with("Nearest"), "{cond}: {used}");
+            }
+        }
+    }
+    let mut s = Session::new();
+    for bad in ["kw_m 1", "kw_ef 0", "kw_m 100000"] {
+        let ddl = format!("kw_make kw_ann v . e kw_on_disk {bad}");
+        assert!(env.run(&mut s, &ddl).is_err(), "{bad}");
+    }
+}
+
 #[test]
 fn a_partitioned_vector_index_is_used_for_its_column() {
     let env = Env::new(&[

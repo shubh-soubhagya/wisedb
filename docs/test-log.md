@@ -31574,3 +31574,8 @@ stress test se nahi pakda jaata (race bahut kam milti hai); wahi badlav `flush_w
 
 Day 68 wala main merge karne ke baad 1 poora run: passed=851 failed=0 ignored=8. fmt, clippy aur doc -D warnings saaf. Naya test
 `an_install_waits_for_an_insert_that_is_still_on_its_way`: `swap_in` se `settle` hatane par fail hota hai.
+
+## Day 65 (DiskANN / Vamana, decision 0065)
+
+Main merge ke baad 1 poora run: passed=875 failed=0 ignored=8. fmt, clippy aur doc -D warnings saaf. Mutation checks 19/19 pakde
+gaye (pehli baar 5 bache the, tests sudhaare). Naap: `docs/vector-research.md` "Day 65".

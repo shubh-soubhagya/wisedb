@@ -886,3 +886,49 @@ recall aur distance ginti wahi. SIFT 200k (3 + 3, "ab" hamesha baad mein): 3553 
 farq nahi dikha, isliye wajah kram / garmi lagti hai, pakka nahi. DB raasta (SIFT 20k, 2 + 2): farq shor ke andar.
 
 **Naapa nahi:** GloVe-100, poora DBpedia 100k, DB ke andar 1M rows aur kai threads, `k` 10 ke alawa, filter ke saath IVF ki raftaar, IVF-PQ (bana nahi).
+
+## Day 65: DiskANN / Vamana vs HNSW
+
+SIFT1M (128d, L2), `k` 10, `scripts/vecbench/diskann.ps1`, build 6 threads. Windows laptop, ek SSD. Kachcha data:
+`docs/vector-results/day65/`. DiskANN: `R` 64, `L` 100, `alpha` 1.2, PQ 32 bytes, file 811 MB.
+
+### DiskANN (beam width 1, 3 runs, 200 queries)
+
+| `L` | recall@10 | reads/query | OS cache: QPS 1 / 6 threads, p99 ms | cache bina (`direct`): QPS 1 / 6, p99 ms |
+|---|---|---|---|---|
+| 20 | 0.879 | 22 | 1655 / 2949, 0.9 | 186 / 1031, 8.9 |
+| 60 | 0.986 | 61 | 1055 / 1294, 1.5 | 74 / 335, 18.9 |
+| 160 | 0.9995 | 160 | 313 / 401, 4.9 | 29 / 122, 61 |
+
+"OS cache" wale numbers SSD ki raftaar nahi batate (file RAM mein aa jaati hai). Data RAM se bada ho to haal `direct` ke paas hoga.
+
+### HNSW (`M` 16, efC 200, 3 runs, 1000 queries)
+
+| `ef` | recall@10 | f32: QPS 1 / 6 | sq8 rerank x4: QPS 1 / 6 |
+|---|---|---|---|
+| 40 | 0.929 | 5092 / 25165 | 5784 / 30955 |
+| 80 | 0.974 | 3024 / 14318 | 3791 / 18758 |
+| 160 | 0.993 | 1715 / 8600 | 2215 / 11145 |
+
+Build 162 s. RAM: f32 689 bytes/vector, sq8 305. DiskANN: 40 (database ka pk naksha alag).
+
+### RAM mein graph: Vamana vs NSG jaisa vs HNSW (`M` 32, efC 100, 3 runs)
+
+| graph | build s | padosi (ausat) | `ef` 40: recall, QPS 1 / 6 | `ef` 80: recall, QPS 1 / 6 |
+|---|---|---|---|---|
+| vamana (`alpha` 1.2) | 247 | 42.8 | 0.981, 3076 / 13732 | 0.995, 1766 / 8126 |
+| nsg jaisa (`alpha` 1) | 106 | 24.3 | 0.934, 4348 / 14928 | 0.979, 2487 / 9530 |
+| hnsw_flat | 178 | | 0.965, 3248 / 12104 | 0.990, 1949 / 9145 |
+
+Vamana barabar `ef` par sabse ooncha recall; NSG jaisa sabse sasta build. Farq itna bada nahi ki database ka default badle.
+
+### Shards wala build (`--build-mb` 400, 7 shards; 1 run, 200 queries)
+
+| build | time | peak RSS (vecbench) | recall `L` 20 / 60 / 160 |
+|---|---|---|---|
+| ek saath | 520 s | 1606 MB | 0.879 / 0.986 / 0.9995 |
+| 7 shards | 655 s | 873 MB | 0.883 / 0.987 / 0.998 |
+
+Aadhi RAM, ~26% zyada waqt, recall lagbhag wahi.
+
+**Naapa nahi:** 10M+, SATA, tez NVMe, 768d / 1536d, database ke andar DiskANN ki raftaar, merge ke dauran latency.

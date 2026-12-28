@@ -84,6 +84,25 @@ pub struct Point {
     pub heap: f64,
 }
 
+/// Build aur naap ke beech ka thehraav. Env `VECBENCH_READY=<file>` ho to wo file banao aur uske hatne tak (zyada se zyada
+/// ek ghanta) ruko: script tab tak PC khaali kara le, build ke dauran nahi. Env na ho to kuch nahi.
+pub fn wait_ready() -> io::Result<()> {
+    let Some(path) = std::env::var_os("VECBENCH_READY").map(PathBuf::from) else {
+        return Ok(());
+    };
+    fs::write(&path, "build ho gaya")?;
+    println!("ruka: {} hatao to naap shuru", path.display());
+    let started = Instant::now();
+    while path.exists() {
+        if started.elapsed().as_secs() > 3_600 {
+            fs::remove_file(&path)?;
+            return Err(io::Error::other("ek ghante mein ijaazat nahi mili"));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    Ok(())
+}
+
 /// Ek index par ek `ef` naapo. `queries` mein se pehle `nq`, ground truth `gt`.
 pub fn measure(
     index: &dyn VectorIndex,
@@ -239,6 +258,7 @@ pub fn sweep(cfg: &Config, base: &Matrix, queries: &Matrix, gt: &[Vec<u32>]) -> 
                     "{variant} M={m} efc={efc}: {} vectors {build_s:.1}s mein",
                     base.len()
                 );
+                wait_ready()?;
                 let name = if graph {
                     format!("M{m}_efc{efc}.csv")
                 } else if index.uses_ef() {

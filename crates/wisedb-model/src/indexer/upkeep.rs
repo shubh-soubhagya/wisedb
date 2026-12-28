@@ -22,6 +22,11 @@
 //! Quantized index ka codec purana pad jaaye (naye vectors ka error 1.5 guna), ya index ab itna bada ho gaya ho ki codec
 //! train ho sake: wahi cleanup wala rasta, naya graph naye codec ke saath. Codes aur codec hamesha ek saath badalte hain.
 //!
+//! # DiskANN (Day 65)
+//! Graph ki asli file (`<index_id>.<number>.dann`) build ke waqt hi ban jaati hai aur phir badalti nahi; checkpoint file mein
+//! sirf uska number, tombstones aur RAM wale naye vectors. Jis `.dann` ka zikr checkpoint mein nahi wo bekaar hai: naya
+//! checkpoint dikhne ke baad purani wali hatti hai, aur khulte waqt baaki sab. Merge = retrain wala rasta.
+//!
 //! # IVF (Day 64)
 //! Retrain wahi, bas wajah drift hai (`ivf/upkeep.rs`). Cleanup ko naya index nahi chahiye: [`Indexer::tidy_lists`].
 
@@ -35,13 +40,14 @@ use std::time::{Duration, Instant};
 
 use super::{all_cores, lock, stopped, trim_mark, Indexer, Slot};
 use crate::ann::{ann_epoch, rd, wr, AnnIndex, Entry};
-use crate::ann_file::{self, bad, metric_code, recall_code, tag, Meta, Reader, Writer};
+use crate::ann_file::{self, bad, metric_code, recall_code, tag, Kind, Meta, Reader, Writer};
 use crate::catalog::decode_schema;
 use crate::engine::{Engine, Rows};
 use crate::error::Result;
 use crate::ivf::{Ivf, Rework};
 use crate::keys::{catalog_prefix, prefix_end};
 use crate::schema::VectorColDef;
+use crate::vamana::{is_disk_file, remove_disk_files};
 
 // Itne badlavon ke baad checkpoint (bade graph par: graph ka 10%).
 const DEFAULT_EVERY: usize = 50_000;
@@ -146,6 +152,10 @@ impl AnnIndex {
                 let p = i.params();
                 ((p.nlist as u32, 0, p.seed), (0, 0), 0)
             }
+            Engine::Disk(d) => {
+                let (p, number) = d.meta();
+                ((p.r as u32, p.l as u32, p.seed), (0, 0), number)
+            }
         };
         Meta {
             index_id: vc.index_id,
@@ -166,7 +176,11 @@ impl AnnIndex {
             quantization: self.quantization,
             coded: self.engine.is_quantized(),
             partition: vc.partition().map(|c| c as u32), // columns 1024 tak
-            ivf: self.engine.ivf().is_some(),
+            kind: match &self.engine {
+                Engine::Hnsw(_) => Kind::Hnsw,
+                Engine::Ivf(_) => Kind::Ivf,
+                Engine::Disk(_) => Kind::Disk,
+            },
         }
     }
 
@@ -282,6 +296,7 @@ impl Indexer {
         if let Err(e) = ann_file::remove(&ann_file::path_of(&self.dir, id)) {
             tracing::warn!(index_id = id, error = %e, "ann graph file nahi hati");
         }
+        remove_disk_files(&self.dir, id, None);
     }
 
     /// Khulte waqt: crash mein bachi `.tmp` aur hati hui tables ki files saaf, aur har bachi file ka ts yaad (uske baad
@@ -294,6 +309,7 @@ impl Indexer {
                 }
             }
         }
+        self.drop_stray_disk_files();
         let files = self.files();
         if files.is_empty() {
             return;
@@ -314,6 +330,24 @@ impl Indexer {
                     .store(meta.last_applied_ts, Ordering::Release);
             }
             // Header hi kharab: log bachane ka fayda nahi. Warning load ke waqt.
+        }
+    }
+
+    // Wo disk graph files jinka zikr kisi checkpoint mein nahi (checkpoint se pehle crash, ya merge ke baad ki purani).
+    fn drop_stray_disk_files(&self) {
+        let Ok(entries) = std::fs::read_dir(&self.dir) else {
+            return;
+        };
+        let ids: HashSet<u32> = entries
+            .flatten()
+            .filter_map(|e| Some(is_disk_file(e.file_name().to_str()?)?.0))
+            .collect();
+        for id in ids {
+            let used = match Reader::open(&ann_file::path_of(&self.dir, id)) {
+                Ok((_, meta)) if meta.kind == Kind::Disk => Some(meta.rng_state),
+                _ => None,
+            };
+            remove_disk_files(&self.dir, id, used);
         }
     }
 
@@ -344,6 +378,7 @@ impl Indexer {
             Ok(opened) => opened,
         };
         let mut ix = AnnIndex::new(vc, self.params_for(vc))?;
+        ix.engine.set_home(&self.dir, vc.index_id);
         let txn = self.manager.begin();
         ix.epoch = ann_epoch(&txn)?;
         // Jo bhi is graph ka matlab badalta hai wo barabar hona chahiye.
@@ -353,7 +388,7 @@ impl Indexer {
             && meta.metric == want.metric
             && meta.quantization == want.quantization
             && meta.partition == want.partition
-            && meta.ivf == want.ivf
+            && meta.kind == want.kind
             && (meta.m, meta.ef_construction, meta.seed)
                 == (want.m, want.ef_construction, want.seed);
         let problem = if !same {
@@ -623,6 +658,10 @@ impl Indexer {
         }
         ann_file::publish(tmp, &ann_file::path_of(&self.dir, id))?;
         slot.file_ts.store(ts, Ordering::Release);
+        // Nayi checkpoint file dikh chuki: ab uski disk graph file rahegi aur purani wali bekaar.
+        if let Some(d) = rd(graph).engine.disk() {
+            remove_disk_files(&self.dir, id, d.checkpointed());
+        }
         Ok(true)
     }
 

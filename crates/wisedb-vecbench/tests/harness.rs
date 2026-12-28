@@ -1,11 +1,11 @@
 //! Harness end-to-end (10k synthetic) aur recall ka unit test.
 
-use wisedb_model::{FlatIndex, Metric, SearchStats};
+use wisedb_model::{FlatIndex, Metric, SearchStats, VamanaParams};
 use wisedb_vecbench::data::{read_fvecs, recall, synthetic, write_fvecs};
 use wisedb_vecbench::index::{make, BuildParams};
 use wisedb_vecbench::quant;
 use wisedb_vecbench::run::{sweep, Config};
-use wisedb_vecbench::{drift, index::Lists};
+use wisedb_vecbench::{disk, drift, index::Lists};
 
 #[test]
 fn recall_counts_only_the_first_k() {
@@ -256,4 +256,72 @@ fn quant_sweep_shows_what_rerank_gives_back() {
         .collect();
     assert_eq!(sizes.len(), 4);
     assert!(sizes[1..].iter().all(|&b| b < sizes[0]), "{sizes:?}");
+}
+
+// Day 65: ek layer wale graph (RAM) aur DiskANN ka sweep, wahi data.
+#[test]
+fn graph_variants_and_the_disk_sweep_find_the_neighbours() {
+    let base = synthetic(4_000, 16, 40, 7);
+    let queries = synthetic(40, 16, 40, 7);
+    let mut flat = FlatIndex::new(16, Metric::L2);
+    for i in 0..base.len() {
+        flat.insert(i as u64, base.row(i).to_vec()).expect("insert");
+    }
+    let gt: Vec<Vec<u32>> = (0..queries.len())
+        .map(|q| {
+            let hits = flat.search(queries.row(q), 10, None).expect("search");
+            hits.into_iter().map(|h| h.0 as u32).collect()
+        })
+        .collect();
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cfg = Config {
+        dataset: "syn".into(),
+        metric: Metric::L2,
+        variants: ["vamana", "nsg"].map(String::from).to_vec(),
+        ms: vec![8],
+        efcs: vec![60],
+        efs: vec![10, 80],
+        threads: 2,
+        runs: 1,
+        flat_queries: 0,
+        recall100: false,
+        out: dir.path().to_path_buf(),
+        build_threads: 2,
+        targets: vec![],
+    };
+    sweep(&cfg, &base, &queries, &gt).expect("sweep");
+    let rows = |p: &str| -> Vec<Vec<String>> {
+        let text = std::fs::read_to_string(dir.path().join("syn").join(p)).expect(p);
+        let split = |l: &str| l.split(',').map(String::from).collect();
+        text.lines().skip(1).map(split).collect()
+    };
+    let num = |s: &String| s.parse::<f64>().expect("number");
+    for name in ["vamana", "nsg"] {
+        let got = rows(&format!("{name}/M8_efc60.csv"));
+        assert!(num(&got[1][8]) > 0.95, "{name}: {got:?}");
+    }
+    let plan = disk::Plan {
+        beams: vec![1, 4],
+        direct: false,
+        cache_nodes: Some(10),
+        memory: None,
+    };
+    let params = VamanaParams {
+        r: 16,
+        l: 60,
+        ..VamanaParams::default()
+    };
+    let at = dir.path().join("ix");
+    let run = || disk::sweep(&cfg, &at, params, &plan, &base, &queries, &gt).expect("disk");
+    run();
+    let file = || std::fs::read_dir(&at).expect("dir").count();
+    let (files, got) = (file(), rows("disk/ix.csv"));
+    // beam 1 (L 10, 80), phir beam 4: recall theek; reads L ke saath badhein, rounds beam ke saath ghatein.
+    assert_eq!(got.len(), 4);
+    assert!(num(&got[1][8]) > 0.95 && num(&got[3][8]) > 0.95, "{got:?}");
+    assert!(num(&got[1][14]) > num(&got[0][14]), "reads: {got:?}");
+    assert!(num(&got[3][15]) < num(&got[1][15]) / 2.0, "rounds: {got:?}");
+    // Doosri baar wahi file khulti hai, wahi recall.
+    run();
+    assert_eq!((file(), &rows("disk/ix.csv")[1][8]), (files, &got[1][8]));
 }

@@ -9,6 +9,8 @@
 //! vecbench run ... --filter none,sq8 --gamma 2,4 --m 16 --efc 200   # filtered search ke modes (Day 63)
 //! vecbench run ... --variants ivf_flat@x1,ivf_flat@x4 --ef 1,2,4,8   # IVF: lists = guna * sqrt(n), ef = nprobe (Day 64)
 //! vecbench run ... --drift x4 --ef 4,8,16   # IVF: aadhe data par train, baaki insert, split, retrain
+//! vecbench run ... --variants vamana,nsg,hnsw_flat --m 16 --efc 100   # ek layer ke graph RAM mein, R = 2M (Day 65)
+//! vecbench run ... --disk <folder> --r 64 --l 100 --beams 1,2,4,8 --direct 1 [--cache N] [--build-mb N]   # DiskANN (Day 65)
 //! vecbench chart <out.svg> <title> <label=file.csv>... [--col qps_1t|qps_mt]
 //! ```
 //! `<dir>` mein `base.fvecs`, `query.fvecs`, `gt.ivecs`. `--limit` se base chhota karo to ground truth yahin
@@ -19,12 +21,12 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use rayon::prelude::*;
-use wisedb_model::{FlatIndex, Metric, Quantization};
+use wisedb_model::{FlatIndex, Metric, Quantization, VamanaParams};
 use wisedb_vecbench::ab::ab;
 use wisedb_vecbench::data::{read_fvecs, read_ivecs, Matrix};
 use wisedb_vecbench::index::{Lists, ALL_VARIANTS};
 use wisedb_vecbench::run::{sweep, Config};
-use wisedb_vecbench::{chart, drift, filter, quant, sys};
+use wisedb_vecbench::{chart, disk, drift, filter, quant, sys};
 
 // "10,20" -> [10, 20].
 fn list(s: &str) -> Result<Vec<usize>, String> {
@@ -150,6 +152,23 @@ fn run(args: &[String]) -> Result<(), String> {
         let lists = Lists::parse(spec).ok_or_else(|| format!("lists? {spec}"))?;
         let nlist = lists.count(base.len());
         drift::sweep(&cfg, nlist, &base, &queries, &gt).map_err(io)?;
+        println!("peak RSS {} MB", sys::peak_rss_bytes() >> 20);
+        return Ok(());
+    }
+    if let Some(dir) = opt.get("disk") {
+        let params = VamanaParams {
+            r: num("r", 64)?,
+            l: num("l", 100)?,
+            ..VamanaParams::default()
+        };
+        let given = |k: &str| opt.get(k).map(|_| num(k, 0)).transpose();
+        let plan = disk::Plan {
+            beams: list(&get("beams", "1,2,4,8"))?,
+            direct: num("direct", 0)? != 0,
+            cache_nodes: given("cache")?,
+            memory: given("build-mb")?.map(|mb| mb << 20),
+        };
+        disk::sweep(&cfg, Path::new(dir), params, &plan, &base, &queries, &gt).map_err(io)?;
         println!("peak RSS {} MB", sys::peak_rss_bytes() >> 20);
         return Ok(());
     }

@@ -40,6 +40,7 @@ use crate::keys::{
 };
 use crate::schema::{Metric, TableSchema, VectorColDef};
 use crate::store::decode_row;
+use crate::vamana::DiskAnnMetrics;
 use crate::vector::decode_vector;
 
 mod install;
@@ -236,7 +237,7 @@ impl Slot {
 // Background tune ko graph read lock par udhaar; `owed` = pichhli neend ke baad kitni der lock pakda.
 struct Shared<'a> {
     graph: &'a RwLock<AnnIndex>,
-    none: Hnsw, // khaali; sirf IVF index par, jiska tune yahan aata hi nahi
+    none: Hnsw, // khaali; sirf IVF / disk index par, jinka tune yahan aata hi nahi
     owed: Mutex<Duration>,
 }
 
@@ -454,6 +455,7 @@ impl Indexer {
         stop: &AtomicBool,
     ) -> Result<AnnIndex> {
         let mut ix = AnnIndex::new(vc, self.params_for(vc))?;
+        ix.engine.set_home(&self.dir, vc.index_id);
         ix.engine.reserve(expect);
         let snap = self.manager.begin();
         let ts = snap.read_ts().0;
@@ -530,6 +532,13 @@ impl Indexer {
         let slot = rd(&self.indexes).get(&id).cloned()?;
         let g = rd(slot.graph.get()?);
         g.engine.ivf().map(|i| i.metrics())
+    }
+
+    /// Bane hue DiskANN index ki ginti.
+    pub(crate) fn disk_ann_metrics(&self, id: u32) -> Option<DiskAnnMetrics> {
+        let slot = rd(&self.indexes).get(&id).cloned()?;
+        let g = rd(slot.graph.get()?);
+        g.engine.disk().map(|d| d.metrics())
     }
 
     // Saare graphs ke bytes ka jod (drop hue index ka slot map se nikal chuka hota hai).

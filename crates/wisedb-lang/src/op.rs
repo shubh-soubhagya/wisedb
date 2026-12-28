@@ -73,6 +73,14 @@ pub enum IndexKind {
         /// Recall target percent (`None` = auto-tune band).
         recall: Option<usize>,
     },
+    // Day 65 (aakhir mein, wahi wajah).
+    /// Vector (DiskANN) index: graph aur vectors SSD par.
+    DiskAnn {
+        /// Har node ke padosi (`None` = default).
+        m: Option<usize>,
+        /// Search ki beam (`None` = default).
+        ef: Option<usize>,
+    },
 }
 
 /// Kaun se columns laane hain.
