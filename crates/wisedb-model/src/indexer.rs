@@ -32,6 +32,7 @@ use crate::ann::{ann_epoch, partition_value, rd, wr, AnnIndex, TUNE_K, TUNE_SAMP
 use crate::ann_file;
 use crate::catalog::decode_schema;
 use crate::datum::Datum;
+use crate::engine::Plan;
 use crate::error::{ModelError, Result};
 use crate::hnsw::{tune_on, Hnsw, HnswParams, Lend};
 use crate::ivf::IvfMetrics;
@@ -50,6 +51,11 @@ pub use upkeep::CheckpointHook;
 
 // Ek step mein zyada se zyada itni log entries (beech mein doosre index ko bhi mauka mile).
 const APPLY_BATCH: usize = 256;
+
+// Kaam D: itne inserts ka plan (mehnga graph search) alag threads par saath banta hai. Chhote graph par ek-ek karke:
+// wahan saath wale aapas mein hi padosi hote.
+const PLAN_WIDTH: usize = 8;
+const PLAN_MIN_NODES: usize = 1_000;
 // Ek trim transaction mein zyada se zyada itne delete.
 const TRIM_BATCH: usize = 4096;
 // Backpressure mein ek commit zyada se zyada itni der rukta hai (commit kabhi atakta nahi).
@@ -747,12 +753,22 @@ impl Indexer {
             batch.push(item?);
         }
         drop(txn);
-        for (key, value) in &batch {
-            let (ts, pk) = split_log_key(key, prefix.len())?;
-            let change = decode_log_value(value, dim)?;
+        let width = all_cores().min(PLAN_WIDTH);
+        let mut rest = &batch[..];
+        while !rest.is_empty() {
+            let big = rd(graph).engine.nodes() >= PLAN_MIN_NODES;
+            let (chunk, later) = rest.split_at(if big { width.min(rest.len()) } else { 1 });
+            rest = later;
+            let mut changes = Vec::with_capacity(chunk.len());
+            for (key, value) in chunk {
+                let (ts, pk) = split_log_key(key, prefix.len())?;
+                changes.push((ts, pk, decode_log_value(value, dim)?));
+            }
             // Mehnga hissa read lock mein (searches saath chalti hain), write lock sirf links likhne tak.
-            let plan = rd(graph).plan(pk, change.as_ref(), ts)?;
-            wr(graph).finish(pk, change.as_ref(), plan, ts)?;
+            let plans = plan_all(&rd(graph), &changes)?;
+            for ((ts, pk, change), plan) in changes.iter().zip(plans) {
+                wr(graph).finish(pk, change.as_ref(), plan, *ts)?;
+            }
         }
         let more = batch.len() == APPLY_BATCH;
         let indexed = match batch.last() {
@@ -844,6 +860,32 @@ fn table_of(txn: &Txn, id: u32) -> Result<TableSchema> {
         }
     }
     Err(ModelError::NotFound(format!("vector index {id} ki table")))
+}
+
+// Har change ka plan, ek se zyada hon to har ek apne thread par. Kram wahi rehta hai.
+fn plan_all(
+    graph: &AnnIndex,
+    changes: &[(u64, &[u8], Option<LogVector>)],
+) -> Result<Vec<Option<Plan>>> {
+    let mut ahead = 0;
+    let jobs: Vec<_> = changes
+        .iter()
+        .map(|(ts, pk, change)| {
+            let at = ahead;
+            ahead += usize::from(change.is_some());
+            move || graph.plan_ahead(pk, change.as_ref(), *ts, at)
+        })
+        .collect();
+    if jobs.len() == 1 {
+        return jobs.into_iter().map(|job| job()).collect();
+    }
+    std::thread::scope(|scope| {
+        let running: Vec<_> = jobs.into_iter().map(|job| scope.spawn(job)).collect();
+        running
+            .into_iter()
+            .map(|t| t.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
+            .collect()
+    })
 }
 
 fn all_cores() -> usize {

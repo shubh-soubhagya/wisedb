@@ -522,3 +522,8 @@ Decision 0042 wala ~21% ab nahi dikhta. Wahi laptop, battery par, 3 runs median 
 
 Strict par p50 2681 -> 2682 us; p99 ka median 3415 -> 4284 us, par runs 3164-4593 tak hilte hain (disk). 5% ki seema ke
 andar, isliye E1 / E2 ka code nahi joda. 1 thread ke Async runs khud ~20% hilte hain.
+
+## Phase P, Kaam D: vector ingest
+
+`cargo run --release -p wisedb-bench --bin bench_ann_ingest -- <base.fvecs> 100000 <writers>`. Indexer ab plan saath banata hai:
+SIFT 100k par searchable raftaar 1.7-1.9 guna, 8 writers par lag 17.7 -> 0.5 s, recall barabar. Table aur kami: decision 0067.

@@ -271,16 +271,30 @@ impl AnnIndex {
     }
 
     /// `pk` ko `ts` par badalne ka mehnga hissa (graph search), index badle bina: read lock kaafi hai. `None` = delete.
+    #[cfg(test)]
     pub(crate) fn plan(
         &self,
         pk: &[u8],
         change: Option<&LogVector>,
         ts: u64,
     ) -> Result<Option<Plan>> {
+        self.plan_ahead(pk, change, ts, 0)
+    }
+
+    /// [`Self::plan`], jab isse pehle `ahead` aur inserts saath mein plan ho rahe hon; `finish` usi kram mein karo.
+    pub(crate) fn plan_ahead(
+        &self,
+        pk: &[u8],
+        change: Option<&LogVector>,
+        ts: u64,
+        ahead: usize,
+    ) -> Result<Option<Plan>> {
         match change {
             Some(c) if !self.is_stale(pk, ts) => {
                 let group = self.group_for(&c.part);
-                Ok(Some(self.engine.plan_insert(&c.vector, group)?))
+                Ok(Some(
+                    self.engine.plan_insert_ahead(&c.vector, group, ahead)?,
+                ))
             }
             _ => Ok(None),
         }

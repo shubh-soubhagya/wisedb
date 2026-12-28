@@ -361,6 +361,85 @@ mod tests {
         (h.ids.len() - seen.len(), small)
     }
 
+    // Kaam D: indexer ki tarah 8 plan saath, phir ek-ek likhna. Kram mein aaye clusters sabse mushkil haalat.
+    #[test]
+    fn inserts_planned_together_keep_the_graph_as_good() {
+        let items = clustered(20, 200);
+        let mut flat = FlatIndex::new(DIM, Metric::L2);
+        for (id, v) in &items {
+            flat.insert(*id, v.clone()).unwrap();
+        }
+        let mut one = index();
+        let mut many = index();
+        for (id, v) in &items {
+            one.insert(*id, v.clone()).unwrap();
+        }
+        let (first, rest) = items.split_at(1_000);
+        for (id, v) in first {
+            many.insert(*id, v.clone()).unwrap();
+        }
+        for chunk in rest.chunks(8) {
+            let plans: Vec<_> = chunk
+                .iter()
+                .enumerate()
+                .map(|(ahead, (_, v))| many.plan_insert_ahead(v, 0, ahead).unwrap())
+                .collect();
+            for ((id, _), plan) in chunk.iter().zip(plans) {
+                many.finish_insert(*id, plan).unwrap();
+            }
+        }
+        many.check_invariants().unwrap();
+        let ((lost1, small1), (lost, small)) = (weak_nodes(&one), weak_nodes(&many));
+        assert!(lost <= lost1 + 4, "na pahunchne wale: {lost} vs {lost1}");
+        assert!(small <= small1 + 4, "chhoti lists: {small} vs {small1}");
+        let recall = |h: &Hnsw| {
+            let mut found = 0;
+            for (_, q) in items.iter().step_by(20) {
+                let want: HashSet<u64> = flat
+                    .search(q, 10, None)
+                    .unwrap()
+                    .iter()
+                    .map(|x| x.0)
+                    .collect();
+                let got = h.search(q, 10, 64, None).unwrap();
+                found += got.iter().filter(|x| want.contains(&x.0)).count();
+            }
+            found as f64 / (items.len() / 20 * 10) as f64
+        };
+        let (r1, r) = (recall(&one), recall(&many));
+        assert!(r >= r1 - 0.01, "recall {r} vs {r1}");
+    }
+
+    // Do paas ke points saath plan: beech wale node ki list bhari hai. Doosra likhte waqt pehle wale ka link na mite.
+    #[test]
+    fn a_planned_insert_does_not_erase_its_peers_link() {
+        let params = HnswParams {
+            m: 2,
+            ..HnswParams::default()
+        };
+        let mut h = Hnsw::new(2, Metric::L2, params).unwrap();
+        // Beech ka node (id 0, andar ka index 0) aur chaaron taraf door ke: uski list (max 4) bhar jaati hai.
+        for (id, v) in [
+            [0.0, 0.0],
+            [10.0, 0.0],
+            [-10.0, 0.0],
+            [0.0, 10.0],
+            [0.0, -10.0],
+        ]
+        .iter()
+        .enumerate()
+        {
+            h.insert(id as u64, v.to_vec()).unwrap();
+        }
+        assert_eq!(h.links.get(0, 0).len(), 4);
+        let a = h.plan_insert_ahead(&[1.0, 0.0], 0, 0).unwrap();
+        let b = h.plan_insert_ahead(&[0.0, 1.0], 0, 1).unwrap();
+        h.finish_insert(5, a).unwrap();
+        h.finish_insert(6, b).unwrap();
+        let links = h.links.get(0, 0);
+        assert!(links.contains(&5) && links.contains(&6), "{links:?}");
+    }
+
     // Kram mein aaye clusters, 8 threads: graph ek thread wale jitna hi juda hua aur utna hi sahi.
     #[test]
     fn parallel_build_of_ordered_clusters_is_as_good_as_sequential() {

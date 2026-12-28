@@ -311,14 +311,20 @@ impl Adjacency for Links {
 struct LayerPlan {
     layer: usize,
     own: Vec<u32>,
-    full: Vec<(u32, Vec<u32>)>,
+    // (padosi, plan ke waqt uski list, naya roop). List beech mein badli ho to likhte waqt dobara chunte hain.
+    full: Vec<(u32, Vec<u32>, Vec<u32>)>,
 }
+
+/// Saath mein plan hue inserts (Kaam D) mein se ek ka plan itne nodes purana ho to bhi chalta hai.
+const PLAN_WINDOW: u32 = 16;
 
 /// [`Hnsw::plan_insert`] ka nateeja: insert ka saara hisaab, bas likhna baaki.
 #[derive(Debug)]
 #[must_use = "`finish_insert` ke bina vector graph mein nahi jaata"]
 pub(crate) struct PlannedInsert {
     idx: u32,
+    // Is se pehle kitne aur inserts saath mein plan hue the (0 = akela).
+    ahead: usize,
     group: u32,
     level: usize,
     rng_state: u64,
@@ -454,7 +460,11 @@ impl Hnsw {
 
     // Agle node ka level aur uske baad ki rng state (state badalta nahi: caller likhta hai).
     fn draw_level(&self) -> (usize, u64) {
-        let mut rng = Rng(self.rng_state);
+        self.draw_level_from(self.rng_state)
+    }
+
+    fn draw_level_from(&self, state: u64) -> (usize, u64) {
+        let mut rng = Rng(state);
         let u = rng.unit();
         let ml = 1.0 / (self.params.m as f64).ln();
         let level = ((-u.ln() * ml).floor() as usize).min(MAX_LEVEL);
@@ -727,13 +737,31 @@ impl Hnsw {
         self.check_vec(vector)?;
         let mut q = Vec::new();
         self.prepare(vector, &mut q);
-        self.plan_prepared(q, group)
+        self.plan_prepared(q, group, 0)
+    }
+
+    /// [`Self::plan_insert`], par maan kar ki isse pehle `ahead` aur inserts likhe jaayenge (Kaam D: kai plan saath).
+    pub(crate) fn plan_insert_ahead(
+        &self,
+        vector: &[f32],
+        group: u32,
+        ahead: usize,
+    ) -> Result<PlannedInsert> {
+        self.check_vec(vector)?;
+        let mut q = Vec::new();
+        self.prepare(vector, &mut q);
+        self.plan_prepared(q, group, ahead)
     }
 
     // `q` = andar wala (normalize ho chuka) vector.
-    fn plan_prepared(&self, v: Vec<f32>, group: u32) -> Result<PlannedInsert> {
-        let idx = self.next_index()?;
-        let (level, rng_state) = self.draw_level();
+    fn plan_prepared(&self, v: Vec<f32>, group: u32, ahead: usize) -> Result<PlannedInsert> {
+        let idx = self.next_index()?.saturating_add(ahead as u32);
+        // Har insert ek baar rng aage badhata hai: `ahead` wale ka level wahi jo ek-ek daalne par milta.
+        let mut rng = self.rng_state;
+        for _ in 0..ahead {
+            rng = self.draw_level_from(rng).1;
+        }
+        let (level, rng_state) = self.draw_level_from(rng);
         let mut q = Query {
             v,
             ..Query::default()
@@ -744,6 +772,7 @@ impl Hnsw {
         });
         Ok(PlannedInsert {
             idx,
+            ahead,
             group,
             level,
             rng_state,
@@ -755,12 +784,26 @@ impl Hnsw {
 
     /// Insert ka chhota hissa: sirf memory mein likhna (koi distance nahi). Bas isi ke liye write lock chahiye.
     pub(crate) fn finish_insert(&mut self, id: u64, plan: PlannedInsert) -> Result<()> {
-        // Plan ke baad koi aur node jud gaya ho to purana plan us node ko nahi jaanta: dobara banao.
-        let plan = if plan.idx == self.next_index()? {
+        // Plan ke baad koi aur node jud gaya ho to purana plan us node ko nahi jaanta: dobara banao. Saath mein plan hue
+        // (`ahead` > 0) aapas mein na judein to chalta hai; khaali plan (tab graph khaali tha) nahi.
+        let next = self.next_index()?;
+        let usable = plan.idx == next
+            || (plan.ahead > 0 && !plan.layers.is_empty() && plan.idx.abs_diff(next) < PLAN_WINDOW);
+        let mut plan = if usable {
             plan
         } else {
-            self.plan_prepared(plan.q, plan.group)?
+            self.plan_prepared(plan.q, plan.group, 0)?
         };
+        if plan.idx != next {
+            for layer in &mut plan.layers {
+                for (_, _, list) in &mut layer.full {
+                    for n in list.iter_mut().filter(|n| **n == plan.idx) {
+                        *n = next;
+                    }
+                }
+            }
+            plan.idx = next;
+        }
         self.rng_state = plan.rng_state;
         self.push_prepared(id, plan.group, &plan.q, plan.code, plan.level);
         self.install_links(plan.idx, plan.group, plan.level, plan.layers);
@@ -887,7 +930,7 @@ impl Hnsw {
                     // Jagah nahi: naye node samet heuristic se dobara chuno.
                     let mut all = list.to_vec();
                     all.push(idx);
-                    full.push((from, self.shrink(from, &all, max, &pair)));
+                    full.push((from, list.to_vec(), self.shrink(from, &all, max, &pair)));
                 }
             }
             plan.push(LayerPlan { layer, own, full });
@@ -901,13 +944,24 @@ impl Hnsw {
             self.links.set(idx, layer, &own);
             let max = self.max_links(layer);
             for &from in &own {
-                if !self.links.get(from, layer).contains(&idx) {
-                    // List bhari ho to `push` kuch nahi karta: uska naya roop `full` mein hai.
-                    self.links.push(from, layer, idx, max);
+                let list = self.links.get(from, layer);
+                if list.contains(&idx) {
+                    continue;
                 }
-            }
-            for (from, list) in full {
-                self.links.set(from, layer, &list);
+                if list.len() < max {
+                    self.links.push(from, layer, idx, max);
+                    continue;
+                }
+                // Bhari list: plan wala roop tabhi jab list tab se badli nahi, warna abhi wali se dobara chuno.
+                let new = match full.iter().find(|(n, seen, _)| *n == from && seen == list) {
+                    Some((_, _, new)) => new.clone(),
+                    None => {
+                        let mut all = list.to_vec();
+                        all.push(idx);
+                        self.shrink(from, &all, max, &|a, b| self.score_nodes(a, b))
+                    }
+                };
+                self.links.set(from, layer, &new);
             }
         }
         if self.entry_of(group).is_none_or(|(_, top)| level > top) {

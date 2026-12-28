@@ -210,11 +210,18 @@ impl Engine {
         })
     }
 
-    pub(crate) fn plan_insert(&self, vector: &[f32], group: u32) -> Result<Plan> {
+    /// Insert ka mehnga hissa, index badle bina. `ahead` = isse pehle kitne inserts saath mein plan ho rahe hain
+    /// (Kaam D). IVF par uska farq nahi.
+    pub(crate) fn plan_insert_ahead(
+        &self,
+        vector: &[f32],
+        group: u32,
+        ahead: usize,
+    ) -> Result<Plan> {
         Ok(match self {
-            Self::Hnsw(h) => Plan::Hnsw(h.plan_insert(vector, group)?),
+            Self::Hnsw(h) => Plan::Hnsw(h.plan_insert_ahead(vector, group, ahead)?),
             Self::Ivf(i) => Plan::Ivf(i.plan_insert(vector)?),
-            Self::Disk(d) => Plan::Hnsw(d.fresh().plan_insert(vector, 0)?),
+            Self::Disk(d) => Plan::Hnsw(d.fresh().plan_insert_ahead(vector, 0, ahead)?),
         })
     }
 
